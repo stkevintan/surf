@@ -1238,13 +1238,19 @@ impl AudioEngine {
         self.last_mismatch = None;
         self.last_reopen_error = None;
 
-        // Drain anything queued before the device died (including any waiting
-        // `SetSlot` ack), then pause playback while keeping playhead and pedals.
-        self.reclaim();
+        // Drain everything queued before the device died (including any waiting
+        // `SetSlot` ack and any commands deferred while retirement storage was
+        // full), then pause playback while keeping playhead and pedals.
         {
             let mut driver = self.driver.lock();
             let Driver { core, rx } = &mut *driver;
-            core.drain(rx);
+            loop {
+                self.reclaim();
+                core.drain(rx);
+                if core.deferred.is_none() {
+                    break;
+                }
+            }
             core.pause();
         }
         self.reclaim();
@@ -1307,6 +1313,9 @@ impl AudioEngine {
     fn try_reopen(&mut self, out: &mut Vec<OutputEvent>) {
         // Stop NullClock first so it never competes with the new stream.
         self.null_clock = None;
+        // Clear any stale mismatch label before attempting to reopen; the
+        // mismatch branch restores it if a mismatch is confirmed again.
+        self.output = NO_OUTPUT_LABEL.to_string();
 
         // Allocate a fresh generation up front so even a failed stream's late
         // events can never collide with a future stream.
@@ -1345,6 +1354,7 @@ impl AudioEngine {
             }
             ReopenResult::Failed(message) => {
                 self.start_silent_clock();
+                self.last_mismatch = None;
                 if self.last_reopen_error.as_deref() != Some(message.as_str()) {
                     self.last_reopen_error = Some(message.clone());
                     out.push(OutputEvent::Error(message));
@@ -1867,7 +1877,7 @@ impl OutputBackend for CpalBackend {
                         sample_rate,
                         name,
                     }),
-                    Err(err) => ReopenResult::Failed(err.to_string()),
+                    Err(err) => ReopenResult::Failed(format!("{err:#}")),
                 }
             }
             MatchedConfig::SampleRateMismatch { default_rate } => {
@@ -3401,5 +3411,62 @@ mod tests {
             })
         );
         assert!(!engine.is_silent());
+    }
+
+    /// Review (M5): a burst of timeline updates that fills retirement storage
+    /// followed by a transport command before device loss must still be fully
+    /// drained before `core.pause()`, so `NullClock` does not restart playback.
+    #[test]
+    fn loss_drains_deferred_retiring_commands_before_pausing() {
+        let backend = FakeBackend::with_initial("DAC", 48_000);
+        let mut engine = AudioEngine::with_backend(backend.clone(), Duration::from_secs(60));
+        let timeline = Timeline {
+            notes: vec![],
+            duration: 5.0,
+        };
+        // Seed an initial timeline and then burst more updates than trash (8) +
+        // RETIRED_CAP (64) can hold, followed by Play, all before device loss.
+        engine.play(timeline.clone(), 0.0);
+        for _ in 0..(8 + RETIRED_CAP + 8) {
+            engine.update(timeline.clone());
+        }
+        engine.play(timeline, 1.0);
+
+        let _ = backend.lose_current();
+        assert_eq!(engine.drain_output_events(), vec![OutputEvent::Lost]);
+        assert!(!engine.status().playing);
+
+        // Give NullClock several ticks to drain anything that might have been
+        // left behind; playback must stay paused.
+        thread::sleep(Duration::from_millis(60));
+        assert!(!engine.status().playing);
+        assert!((engine.status().position - 1.0).abs() < 0.05);
+    }
+
+    /// Review (M5): when a compatible device replaces a mismatched device and
+    /// fails to open, the stale mismatch label is cleared instead of lingering.
+    #[test]
+    fn reopen_failure_clears_stale_mismatch_label() {
+        let backend = FakeBackend::with_initial("Studio 48k", 48_000);
+        let mut engine = AudioEngine::with_backend(backend.clone(), Duration::from_millis(20));
+        let _ = backend.lose_current();
+        assert_eq!(engine.drain_output_events(), vec![OutputEvent::Lost]);
+
+        backend.set_mismatch("Headset 44.1k", 44_100);
+        let mismatch = wait_for_event(&mut engine, Duration::from_secs(1), |e| {
+            matches!(e, OutputEvent::SampleRateMismatch { .. })
+        });
+        assert!(matches!(
+            mismatch,
+            Some(OutputEvent::SampleRateMismatch { .. })
+        ));
+        assert_eq!(engine.status().output, SILENT_MISMATCH_LABEL);
+
+        backend.set_reopen_error("Studio 48k", 48_000, "device busy");
+        let err = wait_for_event(&mut engine, Duration::from_secs(1), |e| {
+            matches!(e, OutputEvent::Error(_))
+        });
+        assert_eq!(err, Some(OutputEvent::Error("device busy".to_string())));
+        assert_eq!(engine.status().output, NO_OUTPUT_LABEL);
     }
 }
