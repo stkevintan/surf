@@ -20,6 +20,13 @@ use surf_core::song::{TimedNote, Timeline};
 const CHUNK: usize = 64;
 const MAX_BLOCK: usize = 8192;
 const SILENT_BLOCK: usize = 240; // 5 ms at 48 kHz
+const SILENT_TICK: Duration = Duration::from_millis(5);
+const MAX_SILENT_CATCHUP_BLOCKS: usize = 8;
+const PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const RAW_EVENT_CAP: usize = 64;
+const NO_OUTPUT_LABEL: &str = "No output device";
+const SILENT_NO_DEVICE_LABEL: &str = "Silent (no audio device)";
+const SILENT_MISMATCH_LABEL: &str = "Silent (sample rate mismatch)";
 
 /// Instrument slots the engine mixes. Slot 0 is the shared built-in piano
 /// that tracks fall back to; the session assigns the others.
@@ -119,8 +126,21 @@ pub enum OutputEvent {
     /// example, a USB MIDI keyboard that is also an audio interface was
     /// plugged in). `device` is the new output's name.
     Rerouted { device: String },
-    /// The output device went away and no default replaced it.
+    /// The output device went away or the stream was invalidated. Playback is
+    /// paused and the silent clock takes over while Surf watches for a device
+    /// to return.
     Lost,
+    /// A real output stream was opened again after running on the silent
+    /// clock. Playback stays paused until the user resumes it.
+    Recovered { device: String },
+    /// A default output device is available, but it does not support the
+    /// engine's sample rate (loaded plugins are fixed at `engine_rate`). Surf
+    /// stays silent until a matching device appears or the app is restarted.
+    SampleRateMismatch {
+        device: String,
+        device_rate: u32,
+        engine_rate: u32,
+    },
     /// The device asked for audio faster than it was produced; a click is
     /// possible. Counted rather than reported one by one.
     Glitch,
@@ -879,14 +899,168 @@ impl Core {
     }
 }
 
+/// Shared state driven by either the live audio stream or [`NullClock`].
+///
+/// Keeping `Core` and `CommandRx` together lets ownership pass cleanly between
+/// a real output stream and the silent fallback when a device is lost and later
+/// recovered, without rebuilding slots, routes, or the playhead.
+struct Driver {
+    core: Core,
+    rx: CommandRx,
+}
+
+trait ActiveStream: Send {}
+impl ActiveStream for cpal::Stream {}
+
+struct OpenedStream {
+    stream: Box<dyn ActiveStream>,
+    sample_rate: u32,
+    name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Unavailable,
+    Ready,
+    SampleRateMismatch { device: String, default_rate: u32 },
+}
+
+enum ReopenResult {
+    Opened(OpenedStream),
+    Unavailable,
+    SampleRateMismatch { device: String, default_rate: u32 },
+    Failed(String),
+}
+
+struct EventSink {
+    stream_gen: u64,
+    shared: Arc<Shared>,
+    lost: Arc<AtomicBool>,
+    tx: crossbeam_channel::Sender<(u64, OutputEvent)>,
+}
+
+impl EventSink {
+    fn emit(&self, event: OutputEvent) {
+        if event == OutputEvent::Glitch {
+            self.shared.glitches.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if event == OutputEvent::Lost {
+            self.lost.store(true, Ordering::Release);
+        }
+        let _ = self.tx.try_send((self.stream_gen, event));
+    }
+}
+
+trait OutputBackend: Send + Sync {
+    fn open_initial(&self, driver: Arc<Mutex<Driver>>, sink: EventSink) -> Result<OpenedStream>;
+
+    fn probe(&self, sample_rate: u32) -> ProbeOutcome;
+
+    fn open_at_rate(
+        &self,
+        sample_rate: u32,
+        driver: Arc<Mutex<Driver>>,
+        sink: EventSink,
+    ) -> ReopenResult;
+}
+
 struct NullClock {
-    stop: Arc<AtomicBool>,
+    stop_tx: crossbeam_channel::Sender<()>,
     handle: Option<JoinHandle<()>>,
+}
+
+impl NullClock {
+    fn start(driver: Arc<Mutex<Driver>>, sample_rate: u32) -> Self {
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
+        let handle = thread::Builder::new()
+            .name("surf-silent-clock".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let mut produced_frames = 0u64;
+                loop {
+                    {
+                        let mut driver = driver.lock();
+                        let Driver { core, rx } = &mut *driver;
+                        core.drain(rx);
+                    }
+                    let elapsed = start.elapsed().as_secs_f64();
+                    let target = (elapsed * sample_rate as f64) as u64;
+                    let max_catchup = (SILENT_BLOCK * MAX_SILENT_CATCHUP_BLOCKS) as u64;
+                    if target.saturating_sub(produced_frames) > max_catchup {
+                        produced_frames = target.saturating_sub(SILENT_BLOCK as u64);
+                    }
+                    let mut blocks = 0;
+                    while produced_frames < target && blocks < MAX_SILENT_CATCHUP_BLOCKS {
+                        produced_frames += SILENT_BLOCK as u64;
+                        let mut driver = driver.lock();
+                        let Driver { core, rx } = &mut *driver;
+                        core.drain(rx);
+                        core.render(SILENT_BLOCK);
+                        blocks += 1;
+                    }
+                    match stop_rx.recv_timeout(SILENT_TICK) {
+                        Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            })
+            .expect("failed to spawn silent clock");
+        Self {
+            stop_tx,
+            handle: Some(handle),
+        }
+    }
 }
 
 impl Drop for NullClock {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        let _ = self.stop_tx.try_send(());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct DeviceProbe {
+    stop_tx: crossbeam_channel::Sender<()>,
+    handle: Option<JoinHandle<()>>,
+    latest: Arc<Mutex<Option<ProbeOutcome>>>,
+}
+
+impl DeviceProbe {
+    fn start(backend: Arc<dyn OutputBackend>, sample_rate: u32, interval: Duration) -> Self {
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
+        let latest = Arc::new(Mutex::new(None));
+        let thread_latest = latest.clone();
+        let handle = thread::Builder::new()
+            .name("surf-audio-probe".into())
+            .spawn(move || {
+                loop {
+                    match stop_rx.recv_timeout(interval) {
+                        Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    }
+                    let outcome = backend.probe(sample_rate);
+                    *thread_latest.lock() = Some(outcome);
+                }
+            })
+            .expect("failed to spawn audio device probe");
+        Self {
+            stop_tx,
+            handle: Some(handle),
+            latest,
+        }
+    }
+
+    fn take(&self) -> Option<ProbeOutcome> {
+        self.latest.lock().take()
+    }
+}
+
+impl Drop for DeviceProbe {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.try_send(());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -896,21 +1070,44 @@ impl Drop for NullClock {
 pub struct AudioEngine {
     shared: Arc<Shared>,
     tx: CommandTx,
-    _stream: Option<cpal::Stream>,
-    _null_clock: Option<NullClock>,
+    driver: Arc<Mutex<Driver>>,
+    backend: Arc<dyn OutputBackend>,
+    probe_interval: Duration,
+    probe: Option<DeviceProbe>,
+    stream: Option<Box<dyn ActiveStream>>,
+    null_clock: Option<NullClock>,
+    stream_gen: u64,
+    stream_lost: Option<Arc<AtomicBool>>,
     sample_rate: u32,
-    output: parking_lot::Mutex<String>,
-    sample_accurate: bool,
-    events: crossbeam_channel::Receiver<OutputEvent>,
+    output: String,
+    raw_event_tx: crossbeam_channel::Sender<(u64, OutputEvent)>,
+    raw_events: crossbeam_channel::Receiver<(u64, OutputEvent)>,
+    queued_events: Vec<OutputEvent>,
+    last_mismatch: Option<(String, u32)>,
+    last_reopen_error: Option<String>,
     trash: crossbeam_channel::Receiver<Retired>,
     /// How many `TogglePlay` / `StopOrRewind` were sent (see `transport_done`).
     transport_sent: AtomicU64,
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        // Stop background drivers explicitly before `driver` and channels drop
+        // so no thread outlives the engine or races teardown.
+        self.probe = None;
+        self.stream = None;
+        self.null_clock = None;
+    }
 }
 
 impl AudioEngine {
     /// Open the default output. Every instrument slot starts empty; fill
     /// them with [`AudioEngine::set_slot`].
     pub fn new() -> Self {
+        Self::with_backend(Arc::new(CpalBackend), PROBE_INTERVAL)
+    }
+
+    fn with_backend(backend: Arc<dyn OutputBackend>, probe_interval: Duration) -> Self {
         let shared = Arc::new(Shared {
             position_frames: AtomicU64::new(0),
             duration_frames: AtomicU64::new(0),
@@ -921,106 +1118,78 @@ impl AudioEngine {
             glitches: AtomicU32::new(0),
             transport_done: AtomicU64::new(0),
         });
-        let (event_tx, events) = crossbeam_channel::unbounded();
-        let (tx, mut rx) = command_channel(COMMAND_CAP);
+        let (raw_event_tx, raw_events) = crossbeam_channel::bounded(RAW_EVENT_CAP);
+        let (tx, rx) = command_channel(COMMAND_CAP);
         let (trash_tx, trash) = crossbeam_channel::bounded::<Retired>(8);
+        let driver = Arc::new(Mutex::new(Driver {
+            core: Core::new(48_000, shared.clone(), trash_tx),
+            rx,
+        }));
+
+        let initial_gen = 1;
+        let initial_lost = Arc::new(AtomicBool::new(false));
+        let sink = EventSink {
+            stream_gen: initial_gen,
+            shared: shared.clone(),
+            lost: initial_lost.clone(),
+            tx: raw_event_tx.clone(),
+        };
 
         // Try the default output device first.
-        match open_output() {
-            Ok((device, sample_rate, channels, name)) => {
-                shared.sample_rate.store(sample_rate, Ordering::Relaxed);
-                let core = Arc::new(Mutex::new(Core::new(
-                    sample_rate,
-                    shared.clone(),
-                    trash_tx.clone(),
-                )));
-                let callback_core = core.clone();
-                let err_shared = shared.clone();
-                let err_fn = move |err: cpal::Error| {
-                    let event = classify(&err);
-                    if event == OutputEvent::Glitch {
-                        err_shared.glitches.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    let _ = event_tx.send(event);
-                };
-                let config = cpal::StreamConfig {
-                    channels,
-                    sample_rate,
-                    buffer_size: cpal::BufferSize::Default,
-                };
-                let stream = device
-                    .build_output_stream(
-                        config,
-                        move |data: &mut [f32], _| {
-                            let Some(mut core) = callback_core.try_lock() else {
-                                data.fill(0.0);
-                                return;
-                            };
-                            core.drain(&mut rx);
-                            core.fill_output(data, channels as usize);
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .expect("failed to build output stream");
-                stream.play().expect("failed to start audio stream");
+        match backend.open_initial(driver.clone(), sink) {
+            Ok(opened) => {
+                shared
+                    .sample_rate
+                    .store(opened.sample_rate, Ordering::Relaxed);
                 Self {
                     shared,
                     tx,
-                    _stream: Some(stream),
-                    _null_clock: None,
-                    sample_rate,
-                    output: parking_lot::Mutex::new(name),
-                    sample_accurate: true,
-                    events,
+                    driver,
+                    backend,
+                    probe_interval,
+                    probe: None,
+                    stream: Some(opened.stream),
+                    null_clock: None,
+                    stream_gen: initial_gen,
+                    stream_lost: Some(initial_lost),
+                    sample_rate: opened.sample_rate,
+                    output: opened.name,
+                    raw_event_tx,
+                    raw_events,
+                    queued_events: Vec::new(),
+                    last_mismatch: None,
+                    last_reopen_error: None,
                     trash,
                     transport_sent: AtomicU64::new(0),
                 }
             }
             Err(err) => {
-                // No device: keep a real-time clock and run the synth silently.
+                // No device: keep a real-time clock, run the synth silently,
+                // and watch for a device to come back.
                 eprintln!("no audio output device ({err}); running silent clock");
                 let sample_rate = 48_000;
                 shared.sample_rate.store(sample_rate, Ordering::Relaxed);
-                let core = Arc::new(Mutex::new(Core::new(
-                    sample_rate,
-                    shared.clone(),
-                    trash_tx.clone(),
-                )));
-                let stop = Arc::new(AtomicBool::new(false));
-                let thread_core = core.clone();
-                let thread_stop = stop.clone();
-                let handle = thread::Builder::new()
-                    .name("surf-silent-clock".into())
-                    .spawn(move || {
-                        let start = Instant::now();
-                        let mut produced_frames = 0u64;
-                        while !thread_stop.load(Ordering::Acquire) {
-                            thread_core.lock().drain(&mut rx);
-                            let elapsed = start.elapsed().as_secs_f64();
-                            let target = (elapsed * sample_rate as f64) as u64;
-                            while produced_frames < target {
-                                produced_frames += SILENT_BLOCK as u64;
-                                let mut core = thread_core.lock();
-                                core.render(SILENT_BLOCK);
-                            }
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                    })
-                    .expect("failed to spawn silent clock");
+                driver.lock().core.sample_rate = sample_rate as f64;
+                let null_clock = NullClock::start(driver.clone(), sample_rate);
+                let probe = DeviceProbe::start(backend.clone(), sample_rate, probe_interval);
                 Self {
                     shared,
                     tx,
-                    _stream: None,
-                    _null_clock: Some(NullClock {
-                        stop,
-                        handle: Some(handle),
-                    }),
+                    driver,
+                    backend,
+                    probe_interval,
+                    probe: Some(probe),
+                    stream: None,
+                    null_clock: Some(null_clock),
+                    stream_gen: initial_gen + 1,
+                    stream_lost: None,
                     sample_rate,
-                    output: parking_lot::Mutex::new("Silent (no audio device)".to_string()),
-                    sample_accurate: false,
-                    events,
+                    output: SILENT_NO_DEVICE_LABEL.to_string(),
+                    raw_event_tx,
+                    raw_events,
+                    queued_events: Vec::new(),
+                    last_mismatch: None,
+                    last_reopen_error: None,
                     trash,
                     transport_sent: AtomicU64::new(0),
                 }
@@ -1028,9 +1197,166 @@ impl AudioEngine {
         }
     }
 
-    /// Try to open a real device again after starting in silent mode.
+    fn make_event_sink(&self, stream_gen: u64, lost: Arc<AtomicBool>) -> EventSink {
+        EventSink {
+            stream_gen,
+            shared: self.shared.clone(),
+            lost,
+            tx: self.raw_event_tx.clone(),
+        }
+    }
+
+    fn stream_is_lost(&self) -> bool {
+        self.stream_lost
+            .as_ref()
+            .is_some_and(|lost| lost.load(Ordering::Acquire))
+    }
+
+    fn start_silent_clock(&mut self) {
+        if self.null_clock.is_none() {
+            self.null_clock = Some(NullClock::start(self.driver.clone(), self.sample_rate));
+        }
+    }
+
+    fn start_probe(&mut self) {
+        if self.probe.is_none() {
+            self.probe = Some(DeviceProbe::start(
+                self.backend.clone(),
+                self.sample_rate,
+                self.probe_interval,
+            ));
+        }
+    }
+
+    fn enter_silent_after_loss(&mut self) {
+        // Drop the dead stream before touching `driver` or starting NullClock
+        // so the two never overlap.
+        self.stream = None;
+        self.stream_lost = None;
+        self.stream_gen += 1;
+        self.output = NO_OUTPUT_LABEL.to_string();
+        self.last_mismatch = None;
+        self.last_reopen_error = None;
+
+        // Drain anything queued before the device died (including any waiting
+        // `SetSlot` ack), then pause playback while keeping playhead and pedals.
+        self.reclaim();
+        {
+            let mut driver = self.driver.lock();
+            let Driver { core, rx } = &mut *driver;
+            core.drain(rx);
+            core.pause();
+        }
+        self.reclaim();
+
+        self.start_silent_clock();
+        self.start_probe();
+    }
+
+    fn handle_stream_lost(&mut self) {
+        if self.stream.is_none() {
+            return;
+        }
+        self.enter_silent_after_loss();
+        self.queued_events.push(OutputEvent::Lost);
+    }
+
+    fn report_rate_mismatch(
+        &mut self,
+        device: String,
+        default_rate: u32,
+        out: &mut Vec<OutputEvent>,
+    ) {
+        self.output = SILENT_MISMATCH_LABEL.to_string();
+        let key = (device.clone(), default_rate);
+        if self.last_mismatch.as_ref() != Some(&key) {
+            self.last_mismatch = Some(key);
+            out.push(OutputEvent::SampleRateMismatch {
+                device,
+                device_rate: default_rate,
+                engine_rate: self.sample_rate,
+            });
+        }
+    }
+
+    fn poll_probe(&mut self, out: &mut Vec<OutputEvent>) {
+        let Some(outcome) = self.probe.as_ref().and_then(DeviceProbe::take) else {
+            return;
+        };
+        match outcome {
+            ProbeOutcome::Unavailable => {
+                self.last_mismatch = None;
+                self.last_reopen_error = None;
+                if self.output == SILENT_MISMATCH_LABEL {
+                    self.output = NO_OUTPUT_LABEL.to_string();
+                }
+            }
+            ProbeOutcome::SampleRateMismatch {
+                device,
+                default_rate,
+            } => {
+                self.last_reopen_error = None;
+                self.report_rate_mismatch(device, default_rate, out);
+            }
+            ProbeOutcome::Ready => {
+                self.try_reopen(out);
+            }
+        }
+    }
+
+    fn try_reopen(&mut self, out: &mut Vec<OutputEvent>) {
+        // Stop NullClock first so it never competes with the new stream.
+        self.null_clock = None;
+
+        // Allocate a fresh generation up front so even a failed stream's late
+        // events can never collide with a future stream.
+        self.stream_gen += 1;
+        let stream_gen = self.stream_gen;
+        let lost_flag = Arc::new(AtomicBool::new(false));
+        let sink = self.make_event_sink(stream_gen, lost_flag.clone());
+
+        match self
+            .backend
+            .open_at_rate(self.sample_rate, self.driver.clone(), sink)
+        {
+            ReopenResult::Opened(opened) => {
+                self.stream_lost = Some(lost_flag);
+                self.stream = Some(opened.stream);
+                self.probe = None;
+                self.last_mismatch = None;
+                self.last_reopen_error = None;
+                self.output = opened.name.clone();
+                out.push(OutputEvent::Recovered {
+                    device: opened.name,
+                });
+            }
+            ReopenResult::SampleRateMismatch {
+                device,
+                default_rate,
+            } => {
+                self.start_silent_clock();
+                self.last_reopen_error = None;
+                self.report_rate_mismatch(device, default_rate, out);
+            }
+            ReopenResult::Unavailable => {
+                self.start_silent_clock();
+                self.last_mismatch = None;
+                self.last_reopen_error = None;
+            }
+            ReopenResult::Failed(message) => {
+                self.start_silent_clock();
+                if self.last_reopen_error.as_deref() != Some(message.as_str()) {
+                    self.last_reopen_error = Some(message.clone());
+                    out.push(OutputEvent::Error(message));
+                }
+            }
+        }
+    }
+
+    /// Whether the engine is currently running on the silent clock (no live
+    /// output stream).
     pub fn is_silent(&self) -> bool {
-        self._stream.is_none()
+        self.stream.is_none()
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -1049,24 +1375,43 @@ impl AudioEngine {
                 f32::from_bits(self.shared.slot_peaks[i].load(Ordering::Relaxed))
             }),
             sample_rate,
-            output: self.output.lock().clone(),
-            sample_accurate: self.sample_accurate,
+            output: self.output.clone(),
+            sample_accurate: self.stream.is_some(),
             glitches: self.shared.glitches.load(Ordering::Relaxed),
         }
     }
 
-    /// Output events since the last call. Updates the reported output name
-    /// when the stream was rerouted. Call once per UI frame.
-    pub fn drain_output_events(&self) -> Vec<OutputEvent> {
-        let events: Vec<OutputEvent> = self.events.try_iter().collect();
-        for event in &events {
+    /// Output events since the last call. Handles device loss (switching to the
+    /// silent clock), automatic recovery when a matching device returns, and
+    /// route changes. Call once per UI frame.
+    pub fn drain_output_events(&mut self) -> Vec<OutputEvent> {
+        let mut out = std::mem::take(&mut self.queued_events);
+        let mut saw_lost = self.stream_is_lost();
+
+        for (event_gen, event) in self.raw_events.try_iter() {
+            if event_gen != self.stream_gen {
+                continue;
+            }
             match event {
-                OutputEvent::Rerouted { device } => *self.output.lock() = device.clone(),
-                OutputEvent::Lost => *self.output.lock() = "No output device".to_string(),
-                _ => {}
+                OutputEvent::Lost => saw_lost = true,
+                OutputEvent::Rerouted { ref device } => {
+                    self.output = device.clone();
+                    out.push(event);
+                }
+                other => out.push(other),
             }
         }
-        events
+
+        if saw_lost && self.stream.is_some() {
+            self.enter_silent_after_loss();
+            out.push(OutputEvent::Lost);
+        }
+
+        if self.stream.is_none() {
+            self.poll_probe(&mut out);
+        }
+
+        out
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -1166,7 +1511,10 @@ impl AudioEngine {
     /// Put `instrument` in `slot` (None empties it). Waits for the audio
     /// thread to release the previous one, so the caller may then drop the
     /// last reference to its plugin host on the UI thread.
-    pub fn set_slot(&self, slot: u8, instrument: Option<Box<dyn Instrument>>) {
+    pub fn set_slot(&mut self, slot: u8, instrument: Option<Box<dyn Instrument>>) {
+        if self.stream_is_lost() {
+            self.handle_stream_lost();
+        }
         let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
         let command = Command::SetSlot {
             slot,
@@ -1181,6 +1529,9 @@ impl AudioEngine {
         let deadline = Instant::now() + Duration::from_millis(750);
         while Instant::now() < deadline {
             self.reclaim();
+            if self.stream_is_lost() {
+                self.handle_stream_lost();
+            }
             match ack_rx.recv_timeout(Duration::from_millis(5)) {
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 // Acknowledged, or dropped unapplied with the audio thread.
@@ -1340,7 +1691,9 @@ fn classify(err: &cpal::Error) -> OutputEvent {
         ErrorKind::DeviceChanged => OutputEvent::Rerouted {
             device: default_output_name().unwrap_or_else(|| "default output".to_string()),
         },
-        ErrorKind::DeviceNotAvailable => OutputEvent::Lost,
+        ErrorKind::DeviceNotAvailable
+        | ErrorKind::StreamInvalidated
+        | ErrorKind::HostUnavailable => OutputEvent::Lost,
         ErrorKind::Xrun => OutputEvent::Glitch,
         _ => OutputEvent::Error(err.to_string()),
     }
@@ -1351,26 +1704,181 @@ fn default_output_name() -> Option<String> {
     device.description().ok().map(|d| d.name().to_string())
 }
 
-fn open_output() -> Result<(cpal::Device, u32, u16, String)> {
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .context("no default audio output device")?;
-    let name = device
+fn device_name(device: &cpal::Device) -> String {
+    device
         .description()
         .map(|d| d.name().to_string())
-        .unwrap_or_else(|_| "Default output".to_string());
-    let supported = device
-        .default_output_config()
-        .context("no default output config")?;
-    if supported.sample_format() != cpal::SampleFormat::F32 {
-        anyhow::bail!("default output does not support f32 samples");
+        .unwrap_or_else(|_| "Default output".to_string())
+}
+
+enum MatchedConfig {
+    Matched { channels: u16 },
+    SampleRateMismatch { default_rate: u32 },
+    Unsupported,
+}
+
+fn choose_config_at_rate(device: &cpal::Device, target_rate: u32) -> MatchedConfig {
+    let mut fallback_rate = None;
+    if let Ok(default) = device.default_output_config()
+        && default.sample_format() == cpal::SampleFormat::F32
+        && default.channels() >= 1
+    {
+        if default.sample_rate() == target_rate {
+            return MatchedConfig::Matched {
+                channels: default.channels(),
+            };
+        }
+        fallback_rate = Some(default.sample_rate());
     }
-    if supported.channels() < 1 {
-        anyhow::bail!("output device has no channels");
+
+    if let Ok(configs) = device.supported_output_configs() {
+        let mut best_channels: Option<u16> = None;
+        let mut any_f32_rate: Option<u32> = None;
+        for range in configs {
+            if range.sample_format() != cpal::SampleFormat::F32 || range.channels() < 1 {
+                continue;
+            }
+            if any_f32_rate.is_none() {
+                any_f32_rate = Some(range.max_sample_rate());
+            }
+            if range.min_sample_rate() <= target_rate && target_rate <= range.max_sample_rate() {
+                let ch = range.channels();
+                let better = match best_channels {
+                    None => true,
+                    Some(cur) => (ch != 2, ch < 2, ch) < (cur != 2, cur < 2, cur),
+                };
+                if better {
+                    best_channels = Some(ch);
+                }
+            }
+        }
+        if let Some(channels) = best_channels {
+            return MatchedConfig::Matched { channels };
+        }
+        if fallback_rate.is_none() {
+            fallback_rate = any_f32_rate;
+        }
     }
-    let sample_rate = supported.sample_rate();
-    Ok((device, sample_rate, supported.channels(), name))
+
+    match fallback_rate {
+        Some(default_rate) => MatchedConfig::SampleRateMismatch { default_rate },
+        None => MatchedConfig::Unsupported,
+    }
+}
+
+fn build_cpal_stream(
+    device: &cpal::Device,
+    sample_rate: u32,
+    channels: u16,
+    driver: Arc<Mutex<Driver>>,
+    sink: EventSink,
+) -> Result<cpal::Stream> {
+    let config = cpal::StreamConfig {
+        channels,
+        sample_rate,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let err_fn = move |err: cpal::Error| {
+        sink.emit(classify(&err));
+    };
+    let stream = device
+        .build_output_stream(
+            config,
+            move |data: &mut [f32], _| {
+                let Some(mut driver) = driver.try_lock() else {
+                    data.fill(0.0);
+                    return;
+                };
+                let Driver { core, rx } = &mut *driver;
+                core.drain(rx);
+                core.fill_output(data, channels as usize);
+            },
+            err_fn,
+            None,
+        )
+        .context("failed to build output stream")?;
+    stream.play().context("failed to start audio stream")?;
+    Ok(stream)
+}
+
+struct CpalBackend;
+
+impl OutputBackend for CpalBackend {
+    fn open_initial(&self, driver: Arc<Mutex<Driver>>, sink: EventSink) -> Result<OpenedStream> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .context("no default audio output device")?;
+        let name = device_name(&device);
+        let supported = device
+            .default_output_config()
+            .context("no default output config")?;
+        if supported.sample_format() != cpal::SampleFormat::F32 {
+            anyhow::bail!("default output does not support f32 samples");
+        }
+        if supported.channels() < 1 {
+            anyhow::bail!("output device has no channels");
+        }
+        let sample_rate = supported.sample_rate();
+        let channels = supported.channels();
+        driver.lock().core.sample_rate = sample_rate as f64;
+        let stream = build_cpal_stream(&device, sample_rate, channels, driver, sink)?;
+        Ok(OpenedStream {
+            stream: Box::new(stream),
+            sample_rate,
+            name,
+        })
+    }
+
+    fn probe(&self, sample_rate: u32) -> ProbeOutcome {
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            return ProbeOutcome::Unavailable;
+        };
+        let name = device_name(&device);
+        match choose_config_at_rate(&device, sample_rate) {
+            MatchedConfig::Matched { .. } => ProbeOutcome::Ready,
+            MatchedConfig::SampleRateMismatch { default_rate } => {
+                ProbeOutcome::SampleRateMismatch {
+                    device: name,
+                    default_rate,
+                }
+            }
+            MatchedConfig::Unsupported => ProbeOutcome::Unavailable,
+        }
+    }
+
+    fn open_at_rate(
+        &self,
+        sample_rate: u32,
+        driver: Arc<Mutex<Driver>>,
+        sink: EventSink,
+    ) -> ReopenResult {
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            return ReopenResult::Unavailable;
+        };
+        let name = device_name(&device);
+        match choose_config_at_rate(&device, sample_rate) {
+            MatchedConfig::Matched { channels } => {
+                match build_cpal_stream(&device, sample_rate, channels, driver, sink) {
+                    Ok(stream) => ReopenResult::Opened(OpenedStream {
+                        stream: Box::new(stream),
+                        sample_rate,
+                        name,
+                    }),
+                    Err(err) => ReopenResult::Failed(err.to_string()),
+                }
+            }
+            MatchedConfig::SampleRateMismatch { default_rate } => {
+                ReopenResult::SampleRateMismatch {
+                    device: name,
+                    default_rate,
+                }
+            }
+            MatchedConfig::Unsupported => ReopenResult::Unavailable,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1520,6 +2028,14 @@ mod tests {
         ));
         assert_eq!(
             classify(&cpal::Error::new(ErrorKind::DeviceNotAvailable)),
+            OutputEvent::Lost
+        );
+        assert_eq!(
+            classify(&cpal::Error::new(ErrorKind::StreamInvalidated)),
+            OutputEvent::Lost
+        );
+        assert_eq!(
+            classify(&cpal::Error::new(ErrorKind::HostUnavailable)),
             OutputEvent::Lost
         );
         assert_eq!(
@@ -2434,5 +2950,456 @@ mod tests {
         run(&mut c, 48_000);
         let offs = log.lock().iter().filter(|e| !e.2).count();
         assert_eq!(offs, ons, "no stuck notes");
+    }
+
+    /// Controllable backend for testing device loss, silent fallback, and
+    /// automatic recovery without touching OS audio devices.
+    struct FakeState {
+        initial: Result<(String, u32), String>,
+        reopen_rate: Option<u32>,
+        reopen_name: String,
+        reopen_error: Option<String>,
+        probe_calls: usize,
+        reopen_rates: Vec<u32>,
+        dropped_streams: usize,
+        current_alive: Option<Arc<AtomicBool>>,
+        current_sink: Option<Arc<EventSink>>,
+    }
+
+    struct FakeStream {
+        stop_tx: crossbeam_channel::Sender<()>,
+        handle: Option<JoinHandle<()>>,
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    impl Drop for FakeStream {
+        fn drop(&mut self) {
+            let _ = self.stop_tx.try_send(());
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            self.state.lock().dropped_streams += 1;
+        }
+    }
+
+    impl ActiveStream for FakeStream {}
+
+    struct FakeBackend {
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    impl FakeBackend {
+        fn with_initial(name: &str, rate: u32) -> Arc<Self> {
+            Arc::new(Self {
+                state: Arc::new(Mutex::new(FakeState {
+                    initial: Ok((name.to_string(), rate)),
+                    reopen_rate: None,
+                    reopen_name: name.to_string(),
+                    reopen_error: None,
+                    probe_calls: 0,
+                    reopen_rates: Vec::new(),
+                    dropped_streams: 0,
+                    current_alive: None,
+                    current_sink: None,
+                })),
+            })
+        }
+
+        fn silent_start() -> Arc<Self> {
+            Arc::new(Self {
+                state: Arc::new(Mutex::new(FakeState {
+                    initial: Err("no device".to_string()),
+                    reopen_rate: None,
+                    reopen_name: String::new(),
+                    reopen_error: None,
+                    probe_calls: 0,
+                    reopen_rates: Vec::new(),
+                    dropped_streams: 0,
+                    current_alive: None,
+                    current_sink: None,
+                })),
+            })
+        }
+
+        fn spawn_stream(&self, driver: Arc<Mutex<Driver>>, sink: EventSink) -> FakeStream {
+            let alive = Arc::new(AtomicBool::new(true));
+            let sink = Arc::new(sink);
+            {
+                let mut st = self.state.lock();
+                st.current_alive = Some(alive.clone());
+                st.current_sink = Some(sink);
+            }
+            let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
+            let handle = thread::Builder::new()
+                .name("fake-audio-stream".into())
+                .spawn(move || {
+                    let mut buf = [0.0f32; 128 * 2];
+                    loop {
+                        if alive.load(Ordering::Acquire)
+                            && let Some(mut d) = driver.try_lock()
+                        {
+                            let Driver { core, rx } = &mut *d;
+                            core.drain(rx);
+                            core.fill_output(&mut buf, 2);
+                        }
+                        match stop_rx.recv_timeout(Duration::from_millis(2)) {
+                            Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                                break;
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                        }
+                    }
+                })
+                .expect("spawn fake stream");
+            FakeStream {
+                stop_tx,
+                handle: Some(handle),
+                state: self.state.clone(),
+            }
+        }
+
+        /// Simulate the active output device disappearing: callbacks stop and
+        /// `OutputEvent::Lost` is reported. Returns the old stream's sink so
+        /// callers can also test late/stale events after drop.
+        fn lose_current(&self) -> Arc<EventSink> {
+            let (alive, sink) = {
+                let st = self.state.lock();
+                (
+                    st.current_alive.clone().expect("active stream"),
+                    st.current_sink.clone().expect("active sink"),
+                )
+            };
+            alive.store(false, Ordering::Release);
+            sink.emit(OutputEvent::Lost);
+            sink
+        }
+
+        fn set_available(&self, name: &str, rate: u32) {
+            let mut st = self.state.lock();
+            st.reopen_name = name.to_string();
+            st.reopen_rate = Some(rate);
+            st.reopen_error = None;
+        }
+
+        fn set_mismatch(&self, name: &str, device_rate: u32) {
+            let mut st = self.state.lock();
+            st.reopen_name = name.to_string();
+            st.reopen_rate = Some(device_rate);
+            st.reopen_error = None;
+        }
+
+        fn set_reopen_error(&self, name: &str, rate: u32, message: &str) {
+            let mut st = self.state.lock();
+            st.reopen_name = name.to_string();
+            st.reopen_rate = Some(rate);
+            st.reopen_error = Some(message.to_string());
+        }
+    }
+
+    impl OutputBackend for FakeBackend {
+        fn open_initial(
+            &self,
+            driver: Arc<Mutex<Driver>>,
+            sink: EventSink,
+        ) -> Result<OpenedStream> {
+            let (name, sample_rate) = self
+                .state
+                .lock()
+                .initial
+                .clone()
+                .map_err(anyhow::Error::msg)?;
+            driver.lock().core.sample_rate = sample_rate as f64;
+            let stream = self.spawn_stream(driver, sink);
+            Ok(OpenedStream {
+                stream: Box::new(stream),
+                sample_rate,
+                name,
+            })
+        }
+
+        fn probe(&self, sample_rate: u32) -> ProbeOutcome {
+            let mut st = self.state.lock();
+            st.probe_calls += 1;
+            match st.reopen_rate {
+                None => ProbeOutcome::Unavailable,
+                Some(r) if r == sample_rate => ProbeOutcome::Ready,
+                Some(r) => ProbeOutcome::SampleRateMismatch {
+                    device: st.reopen_name.clone(),
+                    default_rate: r,
+                },
+            }
+        }
+
+        fn open_at_rate(
+            &self,
+            sample_rate: u32,
+            driver: Arc<Mutex<Driver>>,
+            sink: EventSink,
+        ) -> ReopenResult {
+            let (reopen_rate, name, err) = {
+                let mut st = self.state.lock();
+                st.reopen_rates.push(sample_rate);
+                (
+                    st.reopen_rate,
+                    st.reopen_name.clone(),
+                    st.reopen_error.clone(),
+                )
+            };
+            if let Some(msg) = err {
+                return ReopenResult::Failed(msg);
+            }
+            match reopen_rate {
+                None => ReopenResult::Unavailable,
+                Some(r) if r == sample_rate => {
+                    let stream = self.spawn_stream(driver, sink);
+                    ReopenResult::Opened(OpenedStream {
+                        stream: Box::new(stream),
+                        sample_rate,
+                        name,
+                    })
+                }
+                Some(r) => ReopenResult::SampleRateMismatch {
+                    device: name,
+                    default_rate: r,
+                },
+            }
+        }
+    }
+
+    fn wait_for_event(
+        engine: &mut AudioEngine,
+        timeout: Duration,
+        mut pred: impl FnMut(&OutputEvent) -> bool,
+    ) -> Option<OutputEvent> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            for ev in engine.drain_output_events() {
+                if pred(&ev) {
+                    return Some(ev);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    /// Review (M5): when the output device disappears mid-playback, the engine
+    /// pauses in place, drops the dead stream, falls back to the silent clock
+    /// so `set_slot` does not stall 750 ms, and automatically reopens at the
+    /// original sample rate (staying paused) when a matching device returns.
+    #[test]
+    fn device_loss_falls_back_to_silent_and_recovers_at_same_rate() {
+        let backend = FakeBackend::with_initial("Built-in", 48_000);
+        let mut engine = AudioEngine::with_backend(backend.clone(), Duration::from_millis(20));
+        let log: Log = Default::default();
+        engine.set_slot(0, Some(Box::new(Probe(log.clone()))));
+        engine.play(
+            Timeline {
+                notes: vec![long(0, 60, 0.0, 5.0)],
+                duration: 10.0,
+            },
+            1.0,
+        );
+        // Wait for the fake stream to start playback and advance past 1.0 s.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && !engine.status().playing {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(engine.status().playing);
+
+        let old_sink = backend.lose_current();
+        let events = engine.drain_output_events();
+        assert_eq!(events, vec![OutputEvent::Lost]);
+        assert!(engine.is_silent());
+        let st = engine.status();
+        assert!(!st.sample_accurate);
+        assert!(!st.playing, "playback pauses on device loss");
+        assert!(st.position >= 1.0, "playhead stays where it paused");
+        assert_eq!(st.output, NO_OUTPUT_LABEL);
+        assert_eq!(backend.state.lock().dropped_streams, 1);
+
+        // `set_slot` while silent must be drained by NullClock quickly (not 750 ms).
+        let t0 = Instant::now();
+        let log2: Log = Default::default();
+        engine.set_slot(0, Some(Box::new(Probe(log2.clone()))));
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "set_slot stalled: {:?}",
+            t0.elapsed()
+        );
+
+        // Bring a matching 48 kHz device back.
+        backend.set_available("USB DAC", 48_000);
+        let recovered = wait_for_event(&mut engine, Duration::from_secs(1), |ev| {
+            matches!(ev, OutputEvent::Recovered { .. })
+        });
+        assert_eq!(
+            recovered,
+            Some(OutputEvent::Recovered {
+                device: "USB DAC".to_string()
+            })
+        );
+        assert!(!engine.is_silent());
+        let st = engine.status();
+        assert!(st.sample_accurate);
+        assert_eq!(st.output, "USB DAC");
+        assert!(!st.playing, "recovery must not auto-resume playback");
+        assert_eq!(backend.state.lock().reopen_rates, vec![48_000]);
+
+        // Stale events from the previously dropped stream must be ignored.
+        old_sink.emit(OutputEvent::Lost);
+        old_sink.emit(OutputEvent::Error("stale".into()));
+        assert!(engine.drain_output_events().is_empty());
+        assert!(!engine.is_silent());
+
+        // Existing slot instrument is still intact and driven by the new stream.
+        engine.note_on(64, 100);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && log2.lock().is_empty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*log2.lock(), vec![(0, 64, true)]);
+    }
+
+    /// Review (M5): if `set_slot` is called after the device died but before the
+    /// UI frame calls `drain_output_events`, `set_slot` hands off to NullClock
+    /// instead of waiting 750 ms, and `OutputEvent::Lost` is still delivered once.
+    #[test]
+    fn set_slot_does_not_stall_when_device_dies_before_drain() {
+        let backend = FakeBackend::with_initial("Speakers", 48_000);
+        let mut engine = AudioEngine::with_backend(backend.clone(), Duration::from_secs(60));
+        let _ = backend.lose_current();
+
+        let t0 = Instant::now();
+        engine.set_slot(0, Some(Box::new(Probe(Default::default()))));
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "set_slot stalled: {:?}",
+            t0.elapsed()
+        );
+        assert!(engine.is_silent());
+        assert_eq!(engine.drain_output_events(), vec![OutputEvent::Lost]);
+        assert!(engine.drain_output_events().is_empty());
+    }
+
+    /// Review (M5): when a returning device only supports a different sample
+    /// rate, Surf stays silent, reports `SampleRateMismatch` once (no spam),
+    /// and recovers automatically once a matching device appears.
+    #[test]
+    fn sample_rate_mismatch_stays_silent_reports_once_and_recovers_later() {
+        let backend = FakeBackend::with_initial("Studio 48k", 48_000);
+        let mut engine = AudioEngine::with_backend(backend.clone(), Duration::from_millis(20));
+        let _ = backend.lose_current();
+        assert_eq!(engine.drain_output_events(), vec![OutputEvent::Lost]);
+
+        backend.set_mismatch("Headset 44.1k", 44_100);
+        let ev = wait_for_event(&mut engine, Duration::from_secs(1), |e| {
+            matches!(e, OutputEvent::SampleRateMismatch { .. })
+        });
+        assert_eq!(
+            ev,
+            Some(OutputEvent::SampleRateMismatch {
+                device: "Headset 44.1k".to_string(),
+                device_rate: 44_100,
+                engine_rate: 48_000,
+            })
+        );
+        assert!(engine.is_silent());
+        assert!(!engine.status().sample_accurate);
+        assert_eq!(engine.status().output, SILENT_MISMATCH_LABEL);
+
+        // Wait for several additional probes: mismatch must not spam.
+        let calls_before = backend.state.lock().probe_calls;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && backend.state.lock().probe_calls < calls_before + 3 {
+            assert!(
+                engine.drain_output_events().is_empty(),
+                "mismatch should not repeat for the same device and rate"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Switching to a 48 kHz device recovers cleanly.
+        backend.set_available("Studio 48k", 48_000);
+        let recovered = wait_for_event(&mut engine, Duration::from_secs(1), |e| {
+            matches!(e, OutputEvent::Recovered { .. })
+        });
+        assert_eq!(
+            recovered,
+            Some(OutputEvent::Recovered {
+                device: "Studio 48k".to_string()
+            })
+        );
+        assert!(!engine.is_silent());
+        assert!(engine.status().sample_accurate);
+    }
+
+    /// Review (M5): starting with no audio device runs the silent clock and
+    /// recovers automatically when a matching device becomes available.
+    #[test]
+    fn silent_start_recovers_when_device_appears() {
+        let backend = FakeBackend::silent_start();
+        let mut engine = AudioEngine::with_backend(backend.clone(), Duration::from_millis(20));
+        assert!(engine.is_silent());
+        assert_eq!(engine.sample_rate(), 48_000);
+        assert_eq!(engine.status().output, SILENT_NO_DEVICE_LABEL);
+
+        backend.set_available("Monitor Speakers", 48_000);
+        let recovered = wait_for_event(&mut engine, Duration::from_secs(1), |e| {
+            matches!(e, OutputEvent::Recovered { .. })
+        });
+        assert_eq!(
+            recovered,
+            Some(OutputEvent::Recovered {
+                device: "Monitor Speakers".to_string()
+            })
+        );
+        assert!(!engine.is_silent());
+        assert!(engine.status().sample_accurate);
+        assert_eq!(engine.status().output, "Monitor Speakers");
+    }
+
+    /// Review (M5): if reopening a returning device fails transiently (e.g.
+    /// exclusive-mode busy), the silent clock keeps running, the error is
+    /// reported once rather than spammed, and a later attempt still recovers.
+    #[test]
+    fn transient_reopen_failure_keeps_silent_clock_and_retries() {
+        let backend = FakeBackend::with_initial("DAC", 48_000);
+        let mut engine = AudioEngine::with_backend(backend.clone(), Duration::from_millis(20));
+        let _ = backend.lose_current();
+        assert_eq!(engine.drain_output_events(), vec![OutputEvent::Lost]);
+
+        backend.set_reopen_error("DAC", 48_000, "device busy");
+        let err = wait_for_event(&mut engine, Duration::from_secs(1), |e| {
+            matches!(e, OutputEvent::Error(_))
+        });
+        assert_eq!(err, Some(OutputEvent::Error("device busy".to_string())));
+        assert!(engine.is_silent());
+
+        // Silent clock must still be alive so `set_slot` does not stall.
+        let t0 = Instant::now();
+        engine.set_slot(0, Some(Box::new(Probe(Default::default()))));
+        assert!(t0.elapsed() < Duration::from_millis(250));
+
+        // Same error must not spam on subsequent probes.
+        let calls_before = backend.state.lock().probe_calls;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && backend.state.lock().probe_calls < calls_before + 3 {
+            assert!(engine.drain_output_events().is_empty());
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Once the device is free, recovery succeeds.
+        backend.set_available("DAC", 48_000);
+        let recovered = wait_for_event(&mut engine, Duration::from_secs(1), |e| {
+            matches!(e, OutputEvent::Recovered { .. })
+        });
+        assert_eq!(
+            recovered,
+            Some(OutputEvent::Recovered {
+                device: "DAC".to_string()
+            })
+        );
+        assert!(!engine.is_silent());
     }
 }

@@ -103,7 +103,7 @@ pub struct Session {
 
 impl Session {
     pub fn new() -> Self {
-        let audio = AudioEngine::new();
+        let mut audio = AudioEngine::new();
         // The spare piano, for tracks that find no slot of their own.
         audio.set_slot(0, Some(Box::new(piano(audio.sample_rate()))));
         // Live notes go straight from the MIDI driver thread to the audio
@@ -1202,6 +1202,16 @@ impl Session {
             self.status = match event {
                 OutputEvent::Rerouted { device } => format!("Audio output switched to {device}"),
                 OutputEvent::Lost => "Audio output device lost — sound is paused".to_string(),
+                OutputEvent::Recovered { device } => format!("Audio output restored: {device}"),
+                OutputEvent::SampleRateMismatch {
+                    device,
+                    device_rate,
+                    engine_rate,
+                } => format!(
+                    "Audio device {device} is {} kHz (Surf is {} kHz) — restart Surf to use it",
+                    device_rate as f32 / 1000.0,
+                    engine_rate as f32 / 1000.0,
+                ),
                 OutputEvent::Error(message) => format!("Audio output: {message}"),
                 OutputEvent::Glitch => continue,
             };
