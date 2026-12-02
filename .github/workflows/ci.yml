@@ -57,10 +57,13 @@ jobs:
         include:
           - name: Linux
             os: ubuntu-24.04
+            exe: ""
           - name: macOS
             os: macos-15
+            exe: ""
           - name: Windows
             os: windows-2025
+            exe: .exe
     steps:
       - uses: actions/checkout@v5
 
@@ -84,6 +87,19 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
+
+      # Verify that `surf` + `surf-vst-host` copied into an isolated directory
+      # outside `target/` still discover each other and pass the end-to-end
+      # IPC / shared-memory / state / WAV render smoke check.
+      - name: Smoke test standalone package layout
+        shell: bash
+        run: |
+          stage="${RUNNER_TEMP}/surf-smoke"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "target/debug/surf${{ matrix.exe }}" "target/debug/surf-vst-host${{ matrix.exe }}" "$stage/"
+          (cd "$stage" && "./surf${{ matrix.exe }}" --version && "./surf${{ matrix.exe }}" --self-check)
+          rm -rf "$stage"
 
   # Release binaries for every commit that lands on main, uploaded as workflow artifacts.
   release:
@@ -150,6 +166,26 @@ jobs:
             echo "ARCHIVE=dist/$name.tar.gz" >> "$GITHUB_ENV"
           fi
           echo "PACKAGE=$name" >> "$GITHUB_ENV"
+
+      # Extract the finished archive into a clean directory and verify the
+      # shipped release binaries actually discover each other and run.
+      - name: Smoke test packaged archive
+        shell: bash
+        run: |
+          stage="${RUNNER_TEMP}/surf-release-smoke"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z x -y "$ARCHIVE" "-o$stage" > /dev/null
+          else
+            tar -xzf "$ARCHIVE" -C "$stage"
+          fi
+          extracted="$stage/$PACKAGE"
+          test -f "$extracted/README.md"
+          test -f "$extracted/LICENSE-MIT"
+          test -f "$extracted/LICENSE-APACHE"
+          (cd "$extracted" && "./surf${{ matrix.exe }}" --version && "./surf${{ matrix.exe }}" --self-check)
+          rm -rf "$stage"
 
       - uses: actions/upload-artifact@v4
         with:

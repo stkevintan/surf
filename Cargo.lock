@@ -5685,15 +5685,18 @@ name = "surf-plugin-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hound",
  "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "serde",
  "serde_json",
  "surf-audio",
  "surf-core",
  "surf-platform",
  "surf-plugin",
+ "surf-ui",
  "vst3-host",
  "windows 0.61.3",
 ]

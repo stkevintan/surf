@@ -12,6 +12,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// File extension for opt-in synthetic test plugins handled by `surf-vst-host`
+/// when [`ALLOW_TEST_PLUGIN_ENV`] is set to `"1"` in the helper's environment.
+pub const TEST_PLUGIN_EXTENSION: &str = "surf-test";
+
+/// Environment variable that enables the `.surf-test` backend in `surf-vst-host`.
+/// Only set on child helpers spawned via `VstClient::load_test`, so normal
+/// production sessions never activate the test backend.
+pub const ALLOW_TEST_PLUGIN_ENV: &str = "SURF_ALLOW_TEST_PLUGIN";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RenderNote {
     pub key: u8,

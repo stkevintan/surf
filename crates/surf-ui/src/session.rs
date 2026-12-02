@@ -223,7 +223,14 @@ pub struct Session {
 
 impl Session {
     pub fn new() -> Self {
-        Self::with_plugin_backend(Arc::new(VstBackend))
+        Self::with_plugin_backend(Arc::new(VstBackend::production()))
+    }
+
+    /// Create a session backed by real `surf-vst-host` child processes with the
+    /// opt-in `.surf-test` backend enabled on spawned helpers. Intended for
+    /// out-of-process acceptance tests.
+    pub fn new_with_test_plugin_host() -> Self {
+        Self::with_plugin_backend(Arc::new(VstBackend::with_test_plugins()))
     }
 
     pub(crate) fn with_plugin_backend(plugin_backend: Arc<dyn PluginBackend>) -> Self {
