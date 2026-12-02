@@ -190,8 +190,12 @@ fn run() -> Result<bool> {
 
     let surf_bin = resolve_surf_bin(args.surf_bin.as_deref())?;
     // Pin out-of-process VST helper resolution to the binary beside `--surf-bin`
-    // so both standalone `VstClient::load` and `Session` test the same release.
+    // and enforce `--load-timeout-secs` inside `VstClient::load` so timed-out
+    // helpers are killed and reaped instead of left orphaned.
     surf_plugin::client::set_helper_path_override(Some(helper_beside_surf(&surf_bin)));
+    surf_plugin::client::set_load_timeout_override(Some(Duration::from_secs(
+        args.load_timeout_secs,
+    )));
     let mut cases = Vec::new();
 
     // Stage 1: Binary health (`--version`, `--self-check`) + hardware survey.
@@ -244,6 +248,7 @@ fn run() -> Result<bool> {
             scan_dirs: args.scan_dirs.clone(),
             out_dir: args.out_dir.clone(),
             allow_silence: args.allow_silence,
+            has_audio_output: !audio_devices.is_empty(),
             open_editor: !args.no_editor,
             load_timeout: Duration::from_secs(args.load_timeout_secs),
         };
@@ -489,19 +494,25 @@ fn survey_midi_ports() -> (Vec<String>, CaseResult) {
     let start = Instant::now();
     let hub = MidiHub::new(Arc::new(|_| {}));
     let ports = hub.ports();
-    let detail = if let Some(err) = hub.error() {
-        format!("MIDI backend warning: {err} ({} ports)", ports.len())
+    let (status, detail) = if let Some(err) = hub.error() {
+        (
+            CaseStatus::Fail,
+            format!("MIDI backend error: {err} ({} ports)", ports.len()),
+        )
     } else if ports.is_empty() {
-        "0 MIDI input ports connected".to_string()
+        (CaseStatus::Pass, "0 MIDI input ports connected".to_string())
     } else {
-        format!("{} MIDI input ports: {}", ports.len(), ports.join(", "))
+        (
+            CaseStatus::Pass,
+            format!("{} MIDI input ports: {}", ports.len(), ports.join(", ")),
+        )
     };
     (
         ports,
         CaseResult {
             id: "env.midi_ports".into(),
             stage: "binary".into(),
-            status: CaseStatus::Pass,
+            status,
             duration_ms: start.elapsed().as_millis() as u64,
             detail,
             artifact: None,

@@ -35,6 +35,7 @@ pub struct PluginSuiteConfig {
     pub scan_dirs: Vec<PathBuf>,
     pub out_dir: PathBuf,
     pub allow_silence: bool,
+    pub has_audio_output: bool,
     pub open_editor: bool,
     pub load_timeout: Duration,
 }
@@ -316,7 +317,13 @@ fn run_one_plugin(
     // 6. Multi-track Session sharing, `.surf` save, and helper crash recovery.
     let session_start = Instant::now();
     let surf_path = tmp_dir.join("multi-track.surf");
-    match run_session_multi_track_and_crash_check(plugin, &surf_path, cfg.load_timeout) {
+    match run_session_multi_track_and_crash_check(
+        plugin,
+        &surf_path,
+        cfg.load_timeout,
+        cfg.allow_silence,
+        cfg.has_audio_output,
+    ) {
         Ok(detail) => out.push(CaseResult {
             id: format!("{prefix}.session_and_crash_recovery"),
             stage: "plugin".into(),
@@ -343,15 +350,20 @@ fn run_live_audio_check(client: &mut VstClient, allow_silence: bool) -> Result<(
     let mut inst = client.instrument();
     let mut buf = vec![0.0f32; BLOCK_FRAMES * 2];
 
-    // Warm up two blocks, trigger C-major triad, then render 2 seconds of audio.
+    // Warm up two blocks, trigger C-major triad, then render 1 second paced at
+    // real-time sample rate so plugins keep up without artificial underruns.
     for _ in 0..2 {
         inst.process(&mut buf, BLOCK_FRAMES);
+        std::thread::sleep(Duration::from_secs_f64(
+            BLOCK_FRAMES as f64 / SAMPLE_RATE as f64,
+        ));
     }
     for &key in &[60u8, 64, 67] {
         inst.note_on(0, key, 100);
     }
 
-    let blocks = (SAMPLE_RATE as usize * 2) / BLOCK_FRAMES;
+    let blocks = (SAMPLE_RATE as usize) / BLOCK_FRAMES;
+    let loop_start = Instant::now();
     let mut peak = 0.0f32;
     for i in 0..blocks {
         if i == blocks / 2 {
@@ -364,8 +376,11 @@ fn run_live_audio_check(client: &mut VstClient, allow_silence: bool) -> Result<(
         for &s in &buf {
             peak = peak.max(s.abs());
         }
-        // Pace lightly so the out-of-process SHM thread processes every block in step.
-        std::thread::sleep(Duration::from_millis(2));
+        let next_tick = loop_start
+            + Duration::from_secs_f64(((i + 1) * BLOCK_FRAMES) as f64 / SAMPLE_RATE as f64);
+        if let Some(remaining) = next_tick.checked_duration_since(Instant::now()) {
+            std::thread::sleep(remaining);
+        }
     }
 
     let beats_after = client.heartbeat_count();
@@ -447,9 +462,17 @@ fn run_wav_render_check(
         })
         .collect();
     let duration = notes.iter().map(|n| n.end).fold(1.0_f64, f64::max).min(6.0);
+    const TAIL_SECS: f64 = 0.5;
 
     let (_out, rendered_secs, reported_peak) = client
-        .render(wav_path, notes, duration, SAMPLE_RATE, 0.5, Vec::new())
+        .render(
+            wav_path,
+            notes,
+            duration,
+            SAMPLE_RATE,
+            TAIL_SECS,
+            Vec::new(),
+        )
         .with_context(|| format!("offline render to {}", wav_path.display()))?;
 
     let mut reader = hound::WavReader::open(wav_path)
@@ -484,8 +507,16 @@ fn run_wav_render_check(
         }
     }
 
-    if sample_count == 0 {
-        bail!("rendered WAV contains 0 samples");
+    let channels = spec.channels as usize;
+    if sample_count == 0 || !sample_count.is_multiple_of(channels) {
+        bail!("rendered WAV has invalid sample count ({sample_count} samples for {channels} ch)");
+    }
+    let decoded_frames = sample_count / channels;
+    let expected_frames = ((duration + TAIL_SECS) * SAMPLE_RATE as f64).ceil() as usize;
+    if decoded_frames < expected_frames {
+        bail!(
+            "rendered WAV truncated: decoded {decoded_frames} frames < expected {expected_frames} frames ({duration:.2}s + {TAIL_SECS:.2}s tail @ {SAMPLE_RATE} Hz)"
+        );
     }
     // Judge the WAV artifact strictly by the independently decoded samples so a
     // helper-reported peak cannot mask a silent output file.
@@ -501,8 +532,15 @@ fn run_session_multi_track_and_crash_check(
     plugin: &Path,
     surf_path: &Path,
     load_timeout: Duration,
+    allow_silence: bool,
+    has_audio_output: bool,
 ) -> Result<String> {
     let mut session = Session::new();
+    if session.audio.is_silent() && (!allow_silence || has_audio_output) {
+        bail!(
+            "Session audio engine fell back to silent clock (usable audio output stream failed to open); check your audio output device or driver"
+        );
+    }
     session.load_demo();
 
     // Ensure at least two tracks exist and assign both to the same plugin.
@@ -525,12 +563,16 @@ fn run_session_multi_track_and_crash_check(
     session.set_instrument(track0, Some(plugin_buf.clone()));
     session.set_instrument(track1, Some(plugin_buf.clone()));
 
-    let deadline = Instant::now() + load_timeout;
+    // `VstClient::load` enforces `load_timeout` via `set_load_timeout_override`
+    // and kills/reaps the helper before returning an error; give `Session` a
+    // short grace window beyond `load_timeout` so the background loader finishes
+    // reaping the helper cleanly before we return.
+    let deadline = Instant::now() + load_timeout + Duration::from_secs(5);
     while session.is_loading_plugins() {
         session.tick();
         if Instant::now() >= deadline {
             bail!(
-                "timed out after {:.1}s waiting for Session async plugin load",
+                "timed out after {:.1}s waiting for Session async plugin load to finish",
                 load_timeout.as_secs_f64()
             );
         }

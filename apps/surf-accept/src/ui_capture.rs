@@ -132,19 +132,23 @@ fn capture_single_view(
         .with_context(|| format!("create isolated state dir {}", state_dir.display()))?;
     let _ = fs::remove_file(shot_path);
 
+    let stderr_path = state_dir.join("stderr.log");
+    let stderr_file = fs::File::create(&stderr_path)
+        .with_context(|| format!("create stderr log {}", stderr_path.display()))?;
+
     let mut cmd = Command::new(&cfg.surf_bin);
     cmd.env("SURF_UI", view)
         .env("SURF_STATE_DIR", state_dir)
         .env("SURF_NO_EDITOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::from(stderr_file));
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("launch {}", cfg.surf_bin.display()))?;
 
-    let result = drive_and_capture(&mut child, cfg, shot_path);
+    let result = drive_and_capture(&mut child, cfg, shot_path, &stderr_path);
 
     // Ensure the child never leaks if capture or close failed.
     if matches!(child.try_wait(), Ok(None)) {
@@ -159,16 +163,17 @@ fn drive_and_capture(
     child: &mut Child,
     cfg: &UiCaptureConfig,
     shot_path: &Path,
+    stderr_path: &Path,
 ) -> Result<ImageMetrics> {
     let pid = child.id();
 
-    let window_id = wait_for_window(child, pid, cfg.window_timeout)?;
+    let window_id = wait_for_window(child, pid, cfg.window_timeout, stderr_path)?;
 
     // Let the first few GPUI frames render and settle while checking for early panics.
     let settle_deadline = Instant::now() + cfg.settle;
     while Instant::now() < settle_deadline {
         if let Some(status) = child.try_wait().context("poll surf process")? {
-            let stderr = drain_stderr(child);
+            let stderr = read_stderr_log(stderr_path);
             bail!("surf exited prematurely ({status}) during settle: {stderr}");
         }
         std::thread::sleep(Duration::from_millis(80));
@@ -179,7 +184,7 @@ fn drive_and_capture(
 
     // Confirm the process is still healthy right after capture, then ask it to close cleanly.
     if let Some(status) = child.try_wait().context("poll surf after capture")? {
-        let stderr = drain_stderr(child);
+        let stderr = read_stderr_log(stderr_path);
         bail!("surf exited unexpectedly ({status}) after capture: {stderr}");
     }
 
@@ -188,7 +193,7 @@ fn drive_and_capture(
     loop {
         if let Some(status) = child.try_wait().context("wait for clean close")? {
             if !status.success() {
-                let stderr = drain_stderr(child);
+                let stderr = read_stderr_log(stderr_path);
                 bail!("surf exited with non-zero status {status} on close: {stderr}");
             }
             break;
@@ -214,12 +219,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn drain_stderr(child: &mut Child) -> String {
-    use std::io::Read;
-    let mut buf = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut buf);
-    }
+fn read_stderr_log(path: &Path) -> String {
+    let buf = fs::read_to_string(path).unwrap_or_default();
     let trimmed = buf.trim();
     if trimmed.is_empty() {
         "(no stderr)".into()
@@ -417,14 +418,19 @@ fn command_available(bin: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn wait_for_window(child: &mut Child, pid: u32, timeout: Duration) -> Result<WindowHandle> {
+fn wait_for_window(
+    child: &mut Child,
+    pid: u32,
+    timeout: Duration,
+    stderr_path: &Path,
+) -> Result<WindowHandle> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child
             .try_wait()
             .context("poll surf while waiting for window")?
         {
-            let stderr = drain_stderr(child);
+            let stderr = read_stderr_log(stderr_path);
             bail!("surf exited ({status}) before opening a window: {stderr}");
         }
         if let Some(hwnd) = find_main_window_for_pid(pid) {
@@ -601,14 +607,19 @@ fn request_clean_close(hwnd_raw: WindowHandle, _pid: u32) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn wait_for_window(child: &mut Child, pid: u32, timeout: Duration) -> Result<WindowHandle> {
+fn wait_for_window(
+    child: &mut Child,
+    pid: u32,
+    timeout: Duration,
+    stderr_path: &Path,
+) -> Result<WindowHandle> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child
             .try_wait()
             .context("poll surf while waiting for window")?
         {
-            let stderr = drain_stderr(child);
+            let stderr = read_stderr_log(stderr_path);
             bail!("surf exited ({status}) before opening a window: {stderr}");
         }
         if let Some(wid) = find_macos_window_id(pid) {
@@ -663,11 +674,16 @@ fn capture_window_png(window_id: WindowHandle, out_path: &Path) -> Result<()> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn wait_for_window(child: &mut Child, pid: u32, timeout: Duration) -> Result<WindowHandle> {
+fn wait_for_window(
+    child: &mut Child,
+    pid: u32,
+    timeout: Duration,
+    stderr_path: &Path,
+) -> Result<WindowHandle> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait().context("poll surf during startup")? {
-            let stderr = drain_stderr(child);
+            let stderr = read_stderr_log(stderr_path);
             bail!("surf exited ({status}) before opening a window: {stderr}");
         }
         if let Some(wid) = find_x11_window_id(pid)? {
