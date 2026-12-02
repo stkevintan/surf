@@ -351,7 +351,7 @@ A pure `wgpu` renderer exposing `render(&SceneState, &TextureView)`. It runs as 
 
 ### 2.9 `surf-score` — notation & engraving bridge *(phase 5, planned)*
 
-Bridges `surf-core`'s linked `Score` (MusicXML) to the reserved `Score` editor tab in `surf-ui` using **Verovio** (Apache 2.0, MusicXML → SVG with per-note IDs) for live playhead highlighting, click-to-seek, and vector PDF export. Keeps engraving completely out of `surf-core` and off the real-time audio path.
+Bridges `surf-core`'s linked `Score` (MusicXML) to the reserved `Score` editor tab in `surf-ui` using **Verovio** (LGPLv3, MusicXML → SVG with per-note IDs) packaged as a dynamically linked library or isolated worker/Wasm module (subject to an LGPLv3 compliance review before distribution) for live playhead highlighting, click-to-seek, and vector PDF export. Keeps engraving completely out of `surf-core` and off the real-time audio path.
 
 ### 2.10 `surf-cloud` — optional cloud client *(phases 5–7, planned)*
 
