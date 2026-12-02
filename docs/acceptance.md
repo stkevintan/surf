@@ -116,7 +116,7 @@ Complete these **8 checks** (5–10 minutes) on the target release build before 
 
 - [ ] **7. Exported WAV & MIDI listening check**
   Export both `.wav` and `.mid` from a project (at least one built-in piano track and, if available, one real plugin track). Play the `.wav` in an external audio player and re-import the `.mid` into Surf.
-  *Pass:* WAV sounds clean with natural stereo balance, full tail decay, no clicks/clipping/timing drift; re-imported `.mid` preserves tempo, notes, and MIDI-channel grouping (note that SMF import groups notes by MIDI channel, so tracks sharing a channel legitimately merge).
+  *Pass:* WAV sounds clean with natural stereo balance, clean decay within the fixed 3 s render tail (use a test patch whose release fits within 3 s), no clicks/clipping/timing drift; re-imported `.mid` preserves tempo, notes, and MIDI-channel grouping (note that SMF import groups notes by MIDI channel, so tracks sharing a channel legitimately merge).
 
 - [ ] **8. Clean-folder packaged release launch**
   Extract the built release archive (`.zip` on Windows, `.tar.gz` on macOS/Linux) into a fresh folder outside the repository. On Windows, launch `surf.exe` directly by double-clicking (no terminal); on macOS/Linux (where archives ship bare `surf` and `surf-vst-host` binaries without a `.app` bundle or `.desktop` entry), run `./surf` from the extracted folder (clearing quarantine on downloaded macOS archives first with `xattr -d com.apple.quarantine surf surf-vst-host` if Gatekeeper prompts). Open Demo and run `SCAN`.

@@ -43,7 +43,7 @@ Check off each item from [`docs/acceptance.md`](https://github.com/stkevintan/su
 - [ ] **4. Real plugin native editor & high-DPI interaction** — open editor, load patch, move/resize at normal display scaling, native `×` close updates state & reopens
 - [ ] **5. Plugin state & `.surf` project round-trip** — save `.surf`, restart Surf, reopen `.surf`, verify notes + exact plugin patch restore
 - [ ] **6. Unsaved-changes close & open guard** — dirty indicator works, close/open prompts Save / Don't Save / Cancel, Cancel preserves session, Save completes cleanly
-- [ ] **7. Exported WAV & MIDI listening check** — WAV sounds clean in external player (stereo, tail, sync); re-imported `.mid` preserves tempo, notes, and MIDI-channel grouping
+- [ ] **7. Exported WAV & MIDI listening check** — WAV sounds clean in external player (stereo, clean decay within the 3 s tail, sync); re-imported `.mid` preserves tempo, notes, and MIDI-channel grouping
 - [ ] **8. Clean-folder packaged release launch** — extracted archive launches cleanly outside repo (double-click `surf.exe` on Windows; `./surf` on macOS/Linux, clearing quarantine on downloaded macOS binaries if prompted), `SCAN` finds plugins, no crash/panic logs
 
 ---
