@@ -75,7 +75,7 @@ Surf's moat is not competing feature-for-feature with Logic as a DAW or Dorico a
 
 #### Pillar 5 — Online Community & Sharing (Growth Flywheel)
 - **Staged rollout to avoid cold-start and scope explosion:**
-  1. **Stage 1 — Shareable Interactive Web Pages (Figma/Loom style):** one-click "Publish" from Surf desktop uploads a lightweight bundle (MIDI + MusicXML + optional preview audio/thumbnail, never gigabyte VST libraries or opaque commercial plugin state blobs) and returns a public or unlisted URL. Anyone can play it in the browser with falling notes + synced score and click "Open in Surf".
+  1. **Stage 1 — Shareable Interactive Web Pages (Figma/Loom style):** one-click "Publish" from Surf desktop uploads a lightweight bundle (MIDI + MusicXML + optional preview audio/thumbnail, never gigabyte VST libraries, opaque commercial plugin state blobs, or local filesystem plugin paths) and returns a public or unlisted URL. Anyone can play it in the browser with falling notes + synced score and click "Open in Surf".
   2. **Stage 2 — Community Hub:** creator profiles, discovery feed, tags/difficulty filters, likes/bookmarks, remix/fork into Surf, and structured copyright/DMCA takedown tooling.
 
 ---
@@ -120,7 +120,7 @@ Today (`crates/surf-core/src/document.rs`), `.surf` is JSON (`format: "surf-proj
   - **Controller / Pedal lanes:** `Region` gains editable CC events (starting with CC 64 sustain; extensible to CC 67 soft pedal and expression) so playback, VST hosting, AI notation, and visuals all share exact pedal timing.
   - **Dual Performance ↔ Score representation:** optional `score` block storing MusicXML (or structured notation data) plus a beat/measure-to-tick alignment map. Performance MIDI stays the source of truth for expressive playback/video; Score stays clean and readable for engraving.
   - **Visual preset metadata:** optional `visual` config (theme, note/hand colors, glow/particle parameters, aspect ratio 16:9 / 9:16, score-strip toggle).
-  - **Share export profile:** publishing strips `plugins[].state` (large, non-portable, machine-specific VST blobs) and emits only portable musical data (`project` + `score` + optional rendered audio preview).
+  - **Share export profile:** publishing drops `plugins[]` entirely (both opaque `state` blobs and machine-specific `path` entries) and strips or replaces local filesystem paths in `project.tracks[].instrument` with portable instrument identifiers (so user directories like `HOME`/`LOCALAPPDATA` are never leaked), emitting only portable musical data (`project` + `score` + optional rendered audio preview).
 
 ---
 
@@ -133,7 +133,7 @@ Builds directly on completed **Phase 1** (workspace/platform), **Phase 2** (`sur
 | **Phase 4 — Piano DAW Polish & SeeMusic Engine** | Best-in-class free piano DAW + viral visual video export (zero GPU server cost) | CC 64 sustain lane in `surf-core` & Piano Roll; bundled permissively licensed sampled piano (SF2/SFZ); hand/color tagging; `surf-visual` `wgpu` renderer (glow, particles, bloom) + deterministic 1080p/4K60 & 9:16 MP4 export via `ffmpeg` | Gate 1 unit/E2E green; Gate 2 adds `surf-visual` offscreen frame + MP4 smoke check; Gate 3 verifies visual quality & A/V sync on real hardware |
 | **Phase 5 — Cloud Foundation + AI MIDI → Score** | Launch Pro subscription + first AI pillar | Cloud auth, billing (Stripe/Paddle), quota API, async job worker; `surf-cloud` desktop client; AI MIDI → MusicXML service; `surf-score` (Verovio) embedded in the `Score` tab with playhead highlight & PDF export | End-to-end recorded take → readable piano grand staff + PDF export verified across test repertoire (classical + pop rubato) |
 | **Phase 6 — AI PDF → Editable MIDI (OMR)** | Complete the PDF ↔ MIDI ↔ Score ↔ Video loop | Cloud OMR pipeline returning MusicXML + measure confidence; side-by-side PDF vs. Piano Roll / Score correction UI; direct import into tracks with instant audition | Clean printed piano PDFs import cleanly; low-confidence measures highlight and can be fixed + played through Kontakt in < 2 min |
-| **Phase 7 — Web Share Pages → Community** | Turn every project and video into an organic acquisition loop | One-click "Publish" stripping VST blobs; Web interactive player (audio + falling notes + synced Verovio score + "Open in Surf" deep link); then expand to profiles, discovery feed, remixing, and DMCA/moderation tools | Published `.surf` opens reliably in desktop/mobile browsers; deep link opens project in Surf desktop; takedown workflow operational before public feed launch |
+| **Phase 7 — Web Share Pages → Community** | Turn every project and video into an organic acquisition loop | One-click "Publish" stripping VST blobs and local plugin paths; Web interactive player (audio + falling notes + synced Verovio score + "Open in Surf" deep link); then expand to profiles, discovery feed, remixing, and DMCA/moderation tools | Published `.surf` opens reliably in desktop/mobile browsers; deep link opens project in Surf desktop; takedown workflow operational before public feed launch |
 
 ---
 
