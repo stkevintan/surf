@@ -53,17 +53,18 @@ Loading plugins, saving their state, and the Kontakt workflow are covered in [do
 ## Development
 
 ```sh
-cargo test --workspace --lib                  # unit tests
+cargo test --workspace                        # unit, state-machine, and host E2E tests
 cargo run --example render_demo -- out.wav    # render the demo with the built-in piano
 cargo run --example vst_scan_list             # print what SCAN finds
 ```
 
-The `examples/` folder also has probes for each step of plugin loading and audio transport. They are listed in [docs/troubleshooting.md](docs/troubleshooting.md#diagnostic-examples).
+The `examples/` folder also has probes for each step of plugin loading and audio transport. They are listed in [docs/troubleshooting.md](docs/troubleshooting.md#diagnostic-examples). For the full three-gate CI, real-machine (`surf-accept`), and pre-release acceptance workflow, see [docs/acceptance.md](docs/acceptance.md).
 
 ### Documentation
 
 | Document | Contents |
 |---|---|
+| [docs/acceptance.md](docs/acceptance.md) | Three-gate acceptance process: CI, `surf-accept` real-machine runner, and pre-release manual checklist |
 | [docs/architecture.md](docs/architecture.md) | System, module, and feature-level architecture, current and target |
 | [docs/design/](docs/design/README.md) | UI design spec, design tokens, interactive prototype |
 | [docs/plugins.md](docs/plugins.md) | Using VST instruments and Kontakt |
@@ -83,6 +84,7 @@ crates/
   surf-plugin/           plugin host client, protocol, shared-memory rings, scan
   surf-ui/               GPUI interface
 apps/surf-plugin-host/   the surf-vst-host binary, one plugin per process
+apps/surf-accept/        Gate 2 real-machine acceptance runner (`surf-accept`)
 vendor/                  patched forks of vst3-host and vst (see docs/vendor-patches.md)
 examples/                smoke tests and diagnostic probes
 ```
@@ -91,7 +93,7 @@ Dependencies only point downward: `surf-ui` uses everything, `surf-core` uses no
 
 ### Contributing
 
-Issues and pull requests are welcome. Before opening a PR, run `cargo fmt`, `cargo clippy`, and `cargo test --workspace --lib`. For larger changes, check [docs/architecture.md](docs/architecture.md) first so new code lands in the right crate.
+Issues and pull requests are welcome. Before opening a PR, run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings`, and `cargo test --workspace --locked` (see [docs/acceptance.md](docs/acceptance.md) for Gate 2/3 guidance). For larger changes, check [docs/architecture.md](docs/architecture.md) first so new code lands in the right crate.
 
 ## License
 
