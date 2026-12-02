@@ -54,7 +54,7 @@ impl Default for CliArgs {
             scan_dirs: Vec::new(),
             allow_silence: false,
             no_editor: false,
-            load_timeout_secs: 60,
+            load_timeout_secs: 240,
             show_help: false,
         }
     }
@@ -149,7 +149,7 @@ OPTIONS:
   --scan-dir <DIR>           Extra folder to include in plugin scan (repeatable)
   --allow-silence            Accept 0% peak in live/WAV checks (useful for empty sampler racks like Kontakt)
   --no-editor                Skip opening the plugin's native editor window
-  --load-timeout-secs <SEC>  Timeout for async Session plugin load (default: 60)
+  --load-timeout-secs <SEC>  Timeout for each VST plugin helper load handshake (default: 240)
   -h, --help                 Show this help message"
 }
 
@@ -490,23 +490,34 @@ fn survey_audio_devices() -> (String, Vec<AudioDeviceInfo>, CaseResult) {
     }
 }
 
+fn classify_midi_survey(ports: &[String], error: Option<&str>) -> (CaseStatus, String) {
+    match (ports.is_empty(), error) {
+        (true, Some(err)) => (CaseStatus::Fail, format!("MIDI backend error: {err}")),
+        (true, None) => (CaseStatus::Pass, "0 MIDI input ports connected".to_string()),
+        (false, None) => (
+            CaseStatus::Pass,
+            format!("{} MIDI input ports: {}", ports.len(), ports.join(", ")),
+        ),
+        // `MidiHub::new` auto-opens port 0 after enumeration; on Windows WinMM
+        // exclusive ports held by another app set `hub.error()` even though
+        // MIDI enumeration succeeded, so report that as a warning rather than a
+        // backend failure.
+        (false, Some(err)) => (
+            CaseStatus::Pass,
+            format!(
+                "{} MIDI input ports: {} (port open warning: {err})",
+                ports.len(),
+                ports.join(", ")
+            ),
+        ),
+    }
+}
+
 fn survey_midi_ports() -> (Vec<String>, CaseResult) {
     let start = Instant::now();
     let hub = MidiHub::new(Arc::new(|_| {}));
     let ports = hub.ports();
-    let (status, detail) = if let Some(err) = hub.error() {
-        (
-            CaseStatus::Fail,
-            format!("MIDI backend error: {err} ({} ports)", ports.len()),
-        )
-    } else if ports.is_empty() {
-        (CaseStatus::Pass, "0 MIDI input ports connected".to_string())
-    } else {
-        (
-            CaseStatus::Pass,
-            format!("{} MIDI input ports: {}", ports.len(), ports.join(", ")),
-        )
-    };
+    let (status, detail) = classify_midi_survey(&ports, hub.error());
     (
         ports,
         CaseResult {
@@ -553,12 +564,28 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn classify_midi_survey_distinguishes_backend_error_from_busy_port() {
+        let (status, detail) = classify_midi_survey(&[], Some("WinMM init failed"));
+        assert_eq!(status, CaseStatus::Fail);
+        assert!(detail.contains("MIDI backend error"));
+
+        let (status, _) = classify_midi_survey(&[], None);
+        assert_eq!(status, CaseStatus::Pass);
+
+        let ports = vec!["USB MIDI".to_string()];
+        let (status, detail) = classify_midi_survey(&ports, Some("device already in use"));
+        assert_eq!(status, CaseStatus::Pass);
+        assert!(detail.contains("port open warning"));
+    }
+
+    #[test]
     fn parse_args_defaults_and_overrides() {
         let defaults = parse_args::<[&str; 0], &str>([]).unwrap();
         assert!(!defaults.skip_ui);
         assert!(!defaults.skip_plugin);
         assert_eq!(defaults.ui_views.len(), DEFAULT_UI_VIEWS.len());
         assert_eq!(defaults.settle_ms, 1200);
+        assert_eq!(defaults.load_timeout_secs, 240);
 
         let parsed = parse_args([
             "--surf-bin",
