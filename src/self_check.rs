@@ -164,6 +164,8 @@ fn verify_soundfont_engine(dir: &Path) -> Result<(f32, f32)> {
         .context("failed to instantiate SoundFont instrument")?;
 
     // Exercise live SoundFont playback with CC 64 sustain holding past note-off.
+    // Discard ~170 ms (> the synthetic bank's ~62 ms release) before measuring
+    // so broken CC 64 handling cannot pass on the normal release tail.
     let mut buf = [0.0f32; 512];
     inst.set_sustain(0, true);
     inst.note_on(0, 60, 110);
@@ -171,6 +173,9 @@ fn verify_soundfont_engine(dir: &Path) -> Result<(f32, f32)> {
         inst.process(&mut buf, 256);
     }
     inst.note_off(0, 60);
+    for _ in 0..32 {
+        inst.process(&mut buf, 256);
+    }
     let mut sf_live_peak = 0.0f32;
     for _ in 0..8 {
         inst.process(&mut buf, 256);
@@ -178,9 +183,26 @@ fn verify_soundfont_engine(dir: &Path) -> Result<(f32, f32)> {
             sf_live_peak = sf_live_peak.max(s.abs());
         }
     }
-    inst.all_notes_off();
     if sf_live_peak < 0.01 {
-        bail!("SoundFont live sustain produced silence (peak {sf_live_peak:.4})");
+        bail!("SoundFont live sustain produced silence past release tail (peak {sf_live_peak:.4})");
+    }
+    // Releasing the sustain pedal must let the held note decay cleanly.
+    inst.set_sustain(0, false);
+    for _ in 0..32 {
+        inst.process(&mut buf, 256);
+    }
+    let mut sf_released_peak = 0.0f32;
+    for _ in 0..8 {
+        inst.process(&mut buf, 256);
+        for &s in &buf {
+            sf_released_peak = sf_released_peak.max(s.abs());
+        }
+    }
+    inst.all_notes_off();
+    if sf_released_peak >= sf_live_peak * 0.25 {
+        bail!(
+            "SoundFont sustain pedal release did not decay (sustained={sf_live_peak:.4}, released={sf_released_peak:.4})"
+        );
     }
 
     // Exercise offline WAV render with SoundFont + CC 64 sustain.
