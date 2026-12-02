@@ -1,10 +1,13 @@
 //! Deterministic offline MP4 video export (streaming raw RGBA frames + Surf
 //! 24-bit WAV into `ffmpeg`) and dependency-free PNG frame export.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use surf_core::project::Project;
@@ -210,6 +213,9 @@ pub fn export_video_mp4(
     let duration_secs = (timeline.duration + opts.tail_secs.max(0.0)).max(0.25);
     let total_frames = ((duration_secs * fps as f64).ceil() as u32).max(1);
 
+    if opts.output_mp4.file_name().is_none() {
+        bail!("{} has no file name", opts.output_mp4.display());
+    }
     if let Some(parent) = opts.output_mp4.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -217,18 +223,10 @@ pub fn export_video_mp4(
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
 
-    // Stream into a sibling `.part.mp4` temp file and rename on success so a
-    // cancelled or failed export never leaves a half-written file or clobbers
-    // an existing video.
-    let tmp_mp4 = {
-        let stem = opts
-            .output_mp4
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("surf-export");
-        opts.output_mp4
-            .with_file_name(format!(".{stem}.{}.part.mp4", std::process::id()))
-    };
+    // Exclusively reserve a short, uniquely named sibling `.mp4` so concurrent
+    // exports never collide and a cancelled/failed export never clobbers an
+    // existing video.
+    let mut tmp_guard = TempFileGuard::reserve_sibling_mp4(&opts.output_mp4)?;
 
     let mut renderer = StageRenderer::new(width, height, opts.backend)?;
     let active_backend = renderer.backend().clone();
@@ -237,10 +235,16 @@ pub fn export_video_mp4(
     let mut particles = ParticleSystem::new();
 
     let mut cmd = Command::new(&ffmpeg);
-    cmd.args(ffmpeg_args(width, height, fps, &opts.audio_wav, &tmp_mp4))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.args(ffmpeg_args(
+        width,
+        height,
+        fps,
+        &opts.audio_wav,
+        tmp_guard.path(),
+    ))
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -301,7 +305,6 @@ pub fn export_video_mp4(
     if cancelled {
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_file(&tmp_mp4);
         if let Some(h) = stderr_handle {
             let _ = h.join();
         }
@@ -314,14 +317,12 @@ pub fn export_video_mp4(
         .unwrap_or_default();
 
     if let Some(err) = write_err {
-        let _ = std::fs::remove_file(&tmp_mp4);
         if stderr_text.trim().is_empty() {
             return Err(err);
         }
         bail!("{err} (ffmpeg: {})", stderr_text.trim());
     }
     if !status.success() {
-        let _ = std::fs::remove_file(&tmp_mp4);
         let detail = stderr_text.trim();
         if detail.is_empty() {
             bail!("ffmpeg exited with status {status}");
@@ -329,16 +330,16 @@ pub fn export_video_mp4(
         bail!("ffmpeg failed ({status}): {detail}");
     }
 
-    if opts.output_mp4.exists() {
-        let _ = std::fs::remove_file(&opts.output_mp4);
-    }
-    std::fs::rename(&tmp_mp4, &opts.output_mp4).with_context(|| {
+    // Atomically replace any existing destination directly without deleting it
+    // first so a failed rename preserves the previous export intact.
+    std::fs::rename(tmp_guard.path(), &opts.output_mp4).with_context(|| {
         format!(
             "failed to move encoded video {} -> {}",
-            tmp_mp4.display(),
+            tmp_guard.path().display(),
             opts.output_mp4.display()
         )
     })?;
+    tmp_guard.disarm();
 
     Ok(VideoExportStats {
         output_path: opts.output_mp4.display().to_string(),
@@ -349,6 +350,62 @@ pub fn export_video_mp4(
         duration_secs,
         backend: active_backend,
     })
+}
+
+/// RAII guard for a uniquely reserved sibling temporary file. Removes the temp
+/// file automatically on any early return unless [`Self::disarm`] is called.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn reserve_sibling_mp4(target: &Path) -> Result<Self> {
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let mut last_err = None;
+        for _ in 0..16 {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(NEXT_TMP.fetch_add(1, Ordering::Relaxed));
+            h.write_u32(std::process::id());
+            h.write_u128(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+            );
+            let tmp = target.with_file_name(format!(".surf-{:016x}.mp4", h.finish()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(_file) => return Ok(Self { path: Some(tmp) }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("could not reserve {}", tmp.display()));
+                }
+            }
+        }
+        Err(last_err.expect("16 attempts")).context("could not allocate temporary export file")
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("temp file guard still armed")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -484,6 +541,62 @@ mod tests {
             .unwrap();
         let expected_bytes = u64::from(stats.frames) * 1280 * 720 * 4;
         assert_eq!(received_bytes, expected_bytes);
+
+        // 3. Re-exporting over an existing file preserves the previous export
+        //    on cancellation and atomically replaces it on success, while
+        //    concurrent exports allocate distinct sibling temp files and leave
+        //    no temp artifacts behind.
+        std::fs::write(&out_mp4, b"previous-export").unwrap();
+        let err = export_video_mp4(&project, &opts, &pre_cancel, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "err={err:#}");
+        assert_eq!(
+            std::fs::read(&out_mp4).unwrap(),
+            b"previous-export",
+            "cancelled export must preserve existing output"
+        );
+
+        let g1 = TempFileGuard::reserve_sibling_mp4(&out_mp4).unwrap();
+        let g2 = TempFileGuard::reserve_sibling_mp4(&out_mp4).unwrap();
+        assert_ne!(g1.path(), g2.path(), "concurrent temp paths must be unique");
+        let p1 = g1.path().to_path_buf();
+        let p2 = g2.path().to_path_buf();
+        drop((g1, g2));
+        assert!(
+            !p1.exists() && !p2.exists(),
+            "guards must clean up temp files"
+        );
+
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let project = project.clone();
+                let opts = opts.clone();
+                std::thread::spawn(move || {
+                    let cancel = AtomicBool::new(false);
+                    export_video_mp4(&project, &opts, &cancel, |_| {})
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&out_mp4)
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap(),
+            expected_bytes
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".surf-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover temp files: {leftovers:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

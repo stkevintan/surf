@@ -217,7 +217,7 @@ pub fn render_project_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use surf_core::project::ControlEvent;
+    use surf_core::project::{ControlEvent, Note, Region};
     use surf_core::song::{CC_SUSTAIN, Hand, Song, Tempo};
 
     fn demo_project() -> Project {
@@ -283,6 +283,250 @@ mod tests {
         assert!(scene.sustain_energy > 0.5);
         assert!(scene.hit_line_energy > 0.0);
         assert_eq!(scene.key_instances().len(), 88);
+    }
+
+    #[test]
+    fn fresh_snapshot_particles_match_sequential_advancement() {
+        // Place a note right at t = 0.0 (to test frame-0 onset capture) and a
+        // later note at t = 1.8 s (to test replay beyond PREROLL_SECS).
+        let mut p = Project::empty();
+        let rid = p.alloc();
+        let n0 = p.alloc();
+        let n1 = p.alloc();
+        p.tracks[0].regions.push(Region {
+            id: rid,
+            name: "Part".to_string(),
+            start: 0,
+            len: 3840,
+            notes: vec![
+                Note {
+                    id: n0,
+                    key: 60,
+                    velocity: 112,
+                    start: 0,
+                    len: 240,
+                    hand: None,
+                    voice: 0,
+                },
+                Note {
+                    id: n1,
+                    key: 67,
+                    velocity: 104,
+                    start: 1728, // 1.8 s at 120 bpm, 480 tpb
+                    len: 480,
+                    hand: None,
+                    voice: 0,
+                },
+            ],
+            controls: Vec::new(),
+        });
+        let cfg = VisualConfig {
+            fps: 60,
+            ..VisualConfig::default()
+        };
+        let tl = VisualTimeline::from_project(&p, &cfg);
+        let (hit_y, _) = stage_metrics(640, 360, cfg.aspect);
+        let keys = keyboard_layout(640.0);
+
+        let mut seq = ParticleSystem::new();
+        for target_frame in [6u32, 156] {
+            let start_frame = if target_frame == 6 { 0 } else { 7 };
+            for f in start_frame..=target_frame {
+                seq.advance_to(f as f64 / 60.0, &tl, &cfg, 640.0, hit_y, &keys);
+            }
+            let seq_inst = seq.instances();
+            assert!(
+                !seq_inst.is_empty(),
+                "expected active particles at frame {target_frame}"
+            );
+
+            let mut fresh = ParticleSystem::new();
+            fresh.advance_to(target_frame as f64 / 60.0, &tl, &cfg, 640.0, hit_y, &keys);
+            let fresh_inst = fresh.instances();
+            assert_eq!(
+                fresh_inst.len(),
+                seq_inst.len(),
+                "particle count mismatch at frame {target_frame}"
+            );
+            for (a, b) in fresh_inst.iter().zip(seq_inst.iter()) {
+                assert_eq!(a.pos_size, b.pos_size);
+                assert_eq!(a.color, b.color);
+                assert_eq!(a.params, b.params);
+            }
+        }
+    }
+
+    #[test]
+    fn sustain_grouping_isolates_independent_instruments_and_shares_plugin_channels() {
+        let mut p = Project::empty();
+        // Track 0: built-in piano, ch 0, with CC 64 sustain held 0..1920
+        let r0 = p.alloc();
+        let n0 = p.alloc();
+        let c0 = p.alloc();
+        let c1 = p.alloc();
+        p.tracks[0].channel = 0;
+        p.tracks[0].instrument = None;
+        p.tracks[0].regions.push(Region {
+            id: r0,
+            name: "Piano A".to_string(),
+            start: 0,
+            len: 1920,
+            notes: vec![Note {
+                id: n0,
+                key: 60,
+                velocity: 96,
+                start: 0,
+                len: 240,
+                hand: None,
+                voice: 0,
+            }],
+            controls: vec![
+                ControlEvent {
+                    id: c0,
+                    controller: CC_SUSTAIN,
+                    tick: 0,
+                    value: 127,
+                },
+                ControlEvent {
+                    id: c1,
+                    controller: CC_SUSTAIN,
+                    tick: 1440,
+                    value: 0,
+                },
+            ],
+        });
+
+        // Track 1: separate SoundFont track on the SAME ch 0, no pedal — must NOT inherit Track 0's sustain.
+        let t1_id = p.alloc();
+        let r1 = p.alloc();
+        let n1 = p.alloc();
+        p.tracks.push(surf_core::project::Track {
+            id: t1_id,
+            name: "SF2 B".to_string(),
+            channel: 0,
+            bank: 0,
+            program: 0,
+            color: 1,
+            instrument: Some(std::path::PathBuf::from("A320U.sf2")),
+            hand: None,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            regions: vec![Region {
+                id: r1,
+                name: "SF2".to_string(),
+                start: 0,
+                len: 1920,
+                notes: vec![Note {
+                    id: n1,
+                    key: 64,
+                    velocity: 96,
+                    start: 0,
+                    len: 240,
+                    hand: None,
+                    voice: 0,
+                }],
+                controls: Vec::new(),
+            }],
+        });
+
+        // Track 2 & Track 3: share one external VST plugin on ch 0 — Track 2's pedal MUST sustain Track 3.
+        let vst_path = std::path::PathBuf::from("/Plugins/Kontakt.vst3");
+        let t2_id = p.alloc();
+        let r2 = p.alloc();
+        let c2_on = p.alloc();
+        let c2_off = p.alloc();
+        p.tracks.push(surf_core::project::Track {
+            id: t2_id,
+            name: "Kontakt Pedal".to_string(),
+            channel: 0,
+            bank: 0,
+            program: 0,
+            color: 2,
+            instrument: Some(vst_path.clone()),
+            hand: None,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            regions: vec![Region {
+                id: r2,
+                name: "Pedal".to_string(),
+                start: 0,
+                len: 1920,
+                notes: Vec::new(),
+                controls: vec![
+                    ControlEvent {
+                        id: c2_on,
+                        controller: CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    },
+                    ControlEvent {
+                        id: c2_off,
+                        controller: CC_SUSTAIN,
+                        tick: 960,
+                        value: 0,
+                    },
+                ],
+            }],
+        });
+        let t3_id = p.alloc();
+        let r3 = p.alloc();
+        let n3 = p.alloc();
+        p.tracks.push(surf_core::project::Track {
+            id: t3_id,
+            name: "Kontakt Notes".to_string(),
+            channel: 0,
+            bank: 0,
+            program: 0,
+            color: 3,
+            instrument: Some(vst_path),
+            hand: None,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            regions: vec![Region {
+                id: r3,
+                name: "Notes".to_string(),
+                start: 0,
+                len: 1920,
+                notes: vec![Note {
+                    id: n3,
+                    key: 67,
+                    velocity: 96,
+                    start: 0,
+                    len: 240,
+                    hand: None,
+                    voice: 0,
+                }],
+                controls: Vec::new(),
+            }],
+        });
+
+        let tl = VisualTimeline::from_project(&p, &VisualConfig::default());
+        let piano_note = tl.notes.iter().find(|n| n.key == 60).unwrap();
+        let sf2_note = tl.notes.iter().find(|n| n.key == 64).unwrap();
+        let vst_note = tl.notes.iter().find(|n| n.key == 67).unwrap();
+
+        assert!(
+            tl.sustain_release_for(piano_note).is_some(),
+            "piano note should be sustained by its own track's pedal"
+        );
+        assert!(
+            tl.sustain_release_for(sf2_note).is_none(),
+            "independent SF2 track on ch 0 must not inherit piano track's pedal"
+        );
+        assert!(
+            tl.sustain_release_for(vst_note).is_some(),
+            "tracks sharing one external plugin on the same channel must share sustain"
+        );
+        assert!(
+            (tl.sustain_release_for(piano_note).unwrap()
+                - tl.sustain_release_for(vst_note).unwrap())
+            .abs()
+                > 0.2,
+            "piano pedal (1.5s) and Kontakt pedal (1.0s) must stay independent"
+        );
     }
 
     #[test]

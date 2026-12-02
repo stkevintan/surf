@@ -97,14 +97,42 @@ pub struct VisualNote {
     pub hand: Hand,
     pub track_color: usize,
     pub channel: u8,
+    /// Routing group identifying `(instrument_slot, channel)` so independent
+    /// instruments (e.g. separate built-in pianos or SoundFonts on channel 0)
+    /// do not cross-sustain each other while tracks sharing one plugin host do.
+    pub sustain_group: u32,
 }
 
 /// Time interval during which CC 64 sustain pedal is depressed (`value >= 64`).
 #[derive(Clone, Copy, Debug)]
 pub struct SustainInterval {
     pub channel: u8,
+    pub sustain_group: u32,
     pub start: f64,
     pub end: f64,
+}
+
+/// Routing identity matching `surf-ui::rack`: built-in pianos and SoundFonts
+/// each own a dedicated engine slot per track, while tracks referencing the
+/// same external plugin path share one multi-channel plugin host.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum InstrumentRoute {
+    Track(u64),
+    Plugin(std::path::PathBuf),
+}
+
+fn track_instrument_route(track: &surf_core::project::Track) -> InstrumentRoute {
+    match &track.instrument {
+        Some(path)
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sf2")) =>
+        {
+            InstrumentRoute::Plugin(path.clone())
+        }
+        _ => InstrumentRoute::Track(track.id.0),
+    }
 }
 
 /// Precomputed beat/bar grid line in seconds (variable-tempo aware).
@@ -127,11 +155,24 @@ impl VisualTimeline {
     /// Extract all audible notes, CC 64 sustain intervals, and variable-tempo
     /// beat/bar markers from `project`.
     pub fn from_project(project: &Project, config: &VisualConfig) -> Self {
-        let mut track_meta: std::collections::HashMap<_, (usize, u8, Option<Hand>)> =
+        let mut group_ids: std::collections::HashMap<(InstrumentRoute, u8), u32> =
+            std::collections::HashMap::new();
+        let mut next_group = 0u32;
+        let mut track_meta: std::collections::HashMap<_, (usize, u8, Option<Hand>, u32)> =
+            std::collections::HashMap::new();
+        let mut track_id_to_group: std::collections::HashMap<u64, (u32, u8)> =
             std::collections::HashMap::new();
         for t in &project.tracks {
             if project.audible(t) {
-                track_meta.insert(t.id, (t.color, t.channel.min(15), t.hand));
+                let channel = t.channel.min(15);
+                let route = track_instrument_route(t);
+                let sustain_group = *group_ids.entry((route, channel)).or_insert_with(|| {
+                    let id = next_group;
+                    next_group += 1;
+                    id
+                });
+                track_meta.insert(t.id, (t.color, channel, t.hand, sustain_group));
+                track_id_to_group.insert(t.id.0, (sustain_group, channel));
             }
         }
 
@@ -139,7 +180,8 @@ impl VisualTimeline {
             .timed_notes()
             .into_iter()
             .filter_map(|(track_id, n)| {
-                let &(track_color, channel, track_hand) = track_meta.get(&track_id)?;
+                let &(track_color, channel, track_hand, sustain_group) =
+                    track_meta.get(&track_id)?;
                 if n.key < FIRST_KEY || n.key > LAST_KEY {
                     return None;
                 }
@@ -156,6 +198,7 @@ impl VisualTimeline {
                     hand,
                     track_color,
                     channel,
+                    sustain_group,
                 })
             })
             .collect();
@@ -163,6 +206,7 @@ impl VisualTimeline {
             a.start
                 .total_cmp(&b.start)
                 .then(a.key.cmp(&b.key))
+                .then(a.sustain_group.cmp(&b.sustain_group))
                 .then(a.channel.cmp(&b.channel))
         });
         for (idx, n) in notes.iter_mut().enumerate() {
@@ -176,16 +220,25 @@ impl VisualTimeline {
             .fold(timeline.duration, f64::max)
             .max(0.0);
 
-        // Build per-channel CC 64 sustain intervals.
-        let mut by_channel: [Vec<(f64, u8)>; 16] = std::array::from_fn(|_| Vec::new());
+        // Build per-(instrument_route, channel) CC 64 sustain intervals so
+        // independent instruments on the same MIDI channel stay isolated while
+        // tracks sharing one multi-channel plugin share sustain on that channel.
+        let mut by_group: std::collections::BTreeMap<u32, (u8, Vec<(f64, u8)>)> =
+            std::collections::BTreeMap::new();
         for c in &timeline.controls {
-            if c.controller == CC_SUSTAIN {
-                by_channel[(c.channel.min(15)) as usize].push((c.time, c.value));
+            if c.controller == CC_SUSTAIN
+                && let Some(&(group, ch)) = track_id_to_group.get(&c.track_id)
+            {
+                by_group
+                    .entry(group)
+                    .or_insert_with(|| (ch, Vec::new()))
+                    .1
+                    .push((c.time, c.value));
             }
         }
         let mut sustains = Vec::new();
         let sustain_horizon = duration + 4.0;
-        for (ch, mut events) in by_channel.into_iter().enumerate() {
+        for (group, (ch, mut events)) in by_group {
             events.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut down_at: Option<f64> = None;
             for (t, val) in events {
@@ -197,7 +250,8 @@ impl VisualTimeline {
                     && t > start
                 {
                     sustains.push(SustainInterval {
-                        channel: ch as u8,
+                        channel: ch,
+                        sustain_group: group,
                         start,
                         end: t,
                     });
@@ -205,7 +259,8 @@ impl VisualTimeline {
             }
             if let Some(start) = down_at {
                 sustains.push(SustainInterval {
-                    channel: ch as u8,
+                    channel: ch,
+                    sustain_group: group,
                     start,
                     end: sustain_horizon.max(start + 0.1),
                 });
@@ -234,14 +289,14 @@ impl VisualTimeline {
         }
     }
 
-    /// True if CC 64 sustain pedal is held down on `channel` at `time`.
-    pub fn is_sustained(&self, channel: u8, time: f64) -> bool {
+    /// True if CC 64 sustain pedal is held down on `sustain_group` at `time`.
+    pub fn is_sustained(&self, sustain_group: u32, time: f64) -> bool {
         self.sustains
             .iter()
-            .any(|s| s.channel == channel && time >= s.start && time < s.end)
+            .any(|s| s.sustain_group == sustain_group && time >= s.start && time < s.end)
     }
 
-    /// True if any channel currently has the sustain pedal pressed at `time`.
+    /// True if any instrument currently has the sustain pedal pressed at `time`.
     pub fn any_sustain_active(&self, time: f64) -> bool {
         self.sustains
             .iter()
@@ -249,11 +304,13 @@ impl VisualTimeline {
     }
 
     /// Return the end time of the active sustain interval covering `note.end`,
-    /// if the pedal was down when the note released.
+    /// if the pedal was down on the note's instrument + channel when it released.
     pub fn sustain_release_for(&self, note: &VisualNote) -> Option<f64> {
         self.sustains
             .iter()
-            .find(|s| s.channel == note.channel && note.end >= s.start && note.end < s.end)
+            .find(|s| {
+                s.sustain_group == note.sustain_group && note.end >= s.start && note.end < s.end
+            })
             .map(|s| s.end)
     }
 }

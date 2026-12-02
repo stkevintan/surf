@@ -13,7 +13,10 @@ use crate::palette::{lerp3, note_color, palette};
 use crate::scene::{FIRST_KEY, KEY_COUNT, KeyGeom, VisualTimeline};
 
 const MAX_PARTICLES: usize = 3072;
-const PREROLL_SECS: f64 = 1.6;
+/// Strictly greater than the longest possible particle lifetime (`1.80 s`) so
+/// replaying `PREROLL_SECS` before any timestamp reproduces every still-live
+/// particle identically to continuous sequential rendering.
+const PREROLL_SECS: f64 = 2.0;
 
 /// GPU/CPU shared particle instance (`48` bytes, 16-byte aligned).
 #[repr(C)]
@@ -47,31 +50,35 @@ struct Particle {
 #[derive(Clone, Debug, Default)]
 pub struct ParticleSystem {
     particles: Vec<Particle>,
+    last_frame: Option<u64>,
     last_time: Option<f64>,
-    step_index: u64,
+    last_fps: u32,
 }
 
 impl ParticleSystem {
     pub fn new() -> Self {
         Self {
             particles: Vec::with_capacity(512),
+            last_frame: None,
             last_time: None,
-            step_index: 0,
+            last_fps: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.particles.clear();
+        self.last_frame = None;
         self.last_time = None;
-        self.step_index = 0;
+        self.last_fps = 0;
     }
 
     /// Advance the particle simulation deterministically to `time`.
     ///
-    /// During sequential frame export (`0 < dt <= 0.1s`), takes a single exact
-    /// step `dt = time - prev_time`. On first frame or backward/large seek,
-    /// resets and pre-rolls the preceding 1.6 s at `1 / fps` so single-frame
-    /// snapshots match continuous video frames deterministically.
+    /// Both sequential frame export (`frame = 0, 1, 2, …`) and fresh single-frame
+    /// snapshots / arbitrary seeks advance on the exact same absolute `1 / fps`
+    /// frame grid and per-`(frame_idx, note.id)` deterministic seeds, including
+    /// frame `0` (`(-1/fps, 0.0]`) so `t == 0.0` note onsets are never missed and
+    /// snapshots match sequential video frames at the same timestamp.
     pub fn advance_to(
         &mut self,
         time: f64,
@@ -81,48 +88,89 @@ impl ParticleSystem {
         hit_y: f32,
         keys: &[KeyGeom; KEY_COUNT],
     ) {
+        let time = time.max(0.0);
         if config.particle_density <= 0.01 {
             self.particles.clear();
+            self.last_frame = None;
             self.last_time = Some(time);
+            self.last_fps = config.fps.clamp(24, 120);
             return;
         }
-        let fps = config.fps.clamp(24, 120) as f64;
-        let fixed_dt = 1.0 / fps;
+        let fps = config.fps.clamp(24, 120);
+        let fps_f = fps as f64;
+        let fixed_dt = 1.0 / fps_f;
+        let preroll_frames = (PREROLL_SECS * fps_f).ceil() as u64;
 
-        match self.last_time {
-            Some(prev) if time > prev && (time - prev) <= 0.12 => {
-                self.step_interval(prev, time, timeline, config, width, hit_y, keys);
-                self.last_time = Some(time);
+        let nearest_frame = (time * fps_f).round() as u64;
+        let on_grid = (time - nearest_frame as f64 * fixed_dt).abs() <= 1e-6;
+
+        if on_grid {
+            if self.last_fps == fps && self.last_frame == Some(nearest_frame) {
+                return;
             }
-            Some(prev) if (time - prev).abs() < 1e-9 => {}
-            _ => {
+            if self.last_fps == fps
+                && let Some(prev_frame) = self.last_frame
+                && nearest_frame > prev_frame
+                && nearest_frame - prev_frame <= preroll_frames
+            {
+                for f in (prev_frame + 1)..=nearest_frame {
+                    let t_prev = (f as f64 - 1.0) * fixed_dt;
+                    let t_now = f as f64 * fixed_dt;
+                    self.step_interval(f, t_prev, t_now, timeline, config, width, hit_y, keys);
+                }
+            } else {
                 self.reset();
-                let start = (time - PREROLL_SECS).max(0.0);
-                let steps = ((time - start) / fixed_dt).ceil().max(0.0) as u32;
-                let mut cur = start;
-                for i in 0..steps {
-                    let next = if i + 1 == steps {
-                        time
-                    } else {
-                        (start + (i + 1) as f64 * fixed_dt).min(time)
-                    };
-                    if next > cur {
-                        self.step_interval(cur, next, timeline, config, width, hit_y, keys);
-                        cur = next;
-                    }
+                let start_frame = nearest_frame.saturating_sub(preroll_frames);
+                for f in start_frame..=nearest_frame {
+                    let t_prev = (f as f64 - 1.0) * fixed_dt;
+                    let t_now = f as f64 * fixed_dt;
+                    self.step_interval(f, t_prev, t_now, timeline, config, width, hit_y, keys);
                 }
-                // Even at `t == 0.0`, trigger any notes that start right at 0.0.
-                if steps == 0 {
-                    self.step_interval(-fixed_dt, time, timeline, config, width, hit_y, keys);
-                }
-                self.last_time = Some(time);
             }
+            self.last_frame = Some(nearest_frame);
+            self.last_time = Some(nearest_frame as f64 * fixed_dt);
+            self.last_fps = fps;
+        } else {
+            if self.last_fps == fps
+                && let Some(prev) = self.last_time
+                && (time - prev).abs() < 1e-9
+            {
+                return;
+            }
+            // Off-grid timestamp (e.g. arbitrary interactive scrub): replay the
+            // exact canonical frame grid up to `floor_frame`, then one final
+            // sub-frame step `(floor_frame / fps, time]`.
+            let floor_frame = (time * fps_f).floor() as u64;
+            let start_frame = floor_frame.saturating_sub(preroll_frames);
+            self.reset();
+            for f in start_frame..=floor_frame {
+                let t_prev = (f as f64 - 1.0) * fixed_dt;
+                let t_now = f as f64 * fixed_dt;
+                self.step_interval(f, t_prev, t_now, timeline, config, width, hit_y, keys);
+            }
+            let grid_t = floor_frame as f64 * fixed_dt;
+            if time > grid_t + 1e-9 {
+                self.step_interval(
+                    floor_frame + 1,
+                    grid_t,
+                    time,
+                    timeline,
+                    config,
+                    width,
+                    hit_y,
+                    keys,
+                );
+            }
+            self.last_frame = None;
+            self.last_time = Some(time);
+            self.last_fps = fps;
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn step_interval(
         &mut self,
+        frame_idx: u64,
         t_prev: f64,
         t_now: f64,
         timeline: &VisualTimeline,
@@ -132,7 +180,6 @@ impl ParticleSystem {
         keys: &[KeyGeom; KEY_COUNT],
     ) {
         let dt = (t_now - t_prev).max(1e-4) as f32;
-        self.step_index = self.step_index.wrapping_add(1);
         let density = config.particle_density.clamp(0.0, 2.0);
         let scale = (hit_y / 900.0).clamp(0.45, 2.4);
         let pal = palette(config.theme);
@@ -160,12 +207,6 @@ impl ParticleSystem {
 
         // 2. Spawn impact bursts for notes whose onset falls inside `(t_prev, t_now]`,
         //    plus continuous gentle rising embers for active/sustained notes.
-        let mut seed = splitmix64(
-            self.step_index
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add((t_now * 1000.0) as u64),
-        );
-
         for n in &timeline.notes {
             if n.start > t_now {
                 break;
@@ -243,7 +284,14 @@ impl ParticleSystem {
             }
 
             // Continuous embers while actively sounding (or gently while sustained).
+            // Seed deterministically from `(frame_idx, note.id, note.key)` so
+            // replay/seek produces bit-identical emissions to sequential render.
             if t_now >= n.start && t_now < sustain_end && self.particles.len() < MAX_PARTICLES {
+                let mut seed = splitmix64(
+                    (frame_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (n.id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    .wrapping_add((n.key as u64) << 24),
+                );
                 let is_active = t_now < n.end;
                 let rate = if is_active {
                     (8.0 + 14.0 * vel) * density
