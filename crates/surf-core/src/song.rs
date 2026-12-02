@@ -109,11 +109,7 @@ impl Tempo {
 /// ensure a tempo point exists at tick 0.
 pub fn normalize_tempos(tempos: &mut Vec<Tempo>) {
     for t in tempos.iter_mut() {
-        if !t.bpm.is_finite() {
-            t.bpm = 120.0;
-        } else {
-            t.bpm = t.bpm.clamp(1.0, 1000.0);
-        }
+        t.bpm = sanitize_bpm(t.bpm);
     }
     tempos.sort_by_key(|t| t.tick);
     let mut deduped: Vec<Tempo> = Vec::with_capacity(tempos.len().max(1));
@@ -492,9 +488,32 @@ impl Song {
         prev_bpm
     }
 
+    /// Instantaneous tempo (BPM) at fractional `tick`, interpolating linear ramps.
+    pub fn bpm_at_tick_f64(&self, tick: f64) -> f64 {
+        let tick = if tick.is_finite() { tick.max(0.0) } else { 0.0 };
+        let mut prev_tick = 0.0f64;
+        let mut prev_bpm = 120.0;
+        let mut prev_curve = TempoCurve::Step;
+        for tempo in &self.tempos {
+            let next_tick = tempo.tick as f64;
+            let next_bpm = sanitize_bpm(tempo.bpm);
+            if next_tick > tick {
+                if prev_curve == TempoCurve::Ramp && next_tick > prev_tick {
+                    let frac = ((tick - prev_tick) / (next_tick - prev_tick)).clamp(0.0, 1.0);
+                    return prev_bpm + (next_bpm - prev_bpm) * frac;
+                }
+                return prev_bpm;
+            }
+            prev_tick = next_tick;
+            prev_bpm = next_bpm;
+            prev_curve = tempo.curve;
+        }
+        prev_bpm
+    }
+
     /// Instantaneous tempo (BPM) at wall-clock time `sec`.
     pub fn bpm_at_sec(&self, sec: f64) -> f64 {
-        self.bpm_at_tick(self.sec_to_tick(sec))
+        self.bpm_at_tick_f64(self.sec_to_tick_f64(sec))
     }
 
     /// Convert a tick to wall-clock seconds, integrating every step and ramp
@@ -722,13 +741,41 @@ mod tests {
         let mut tempos = vec![
             Tempo::step(960, 80.0),
             Tempo::ramp(480, f64::NAN),
-            Tempo::step(960, 5000.0),
+            Tempo::step(960, 1200.0),
+            Tempo::step(1440, -10.0),
         ];
         normalize_tempos(&mut tempos);
-        assert_eq!(tempos.len(), 3);
+        assert_eq!(tempos.len(), 4);
         assert_eq!(tempos[0], Tempo::step(0, 120.0));
         assert_eq!(tempos[1], Tempo::ramp(480, 120.0));
-        assert_eq!(tempos[2], Tempo::step(960, 1000.0));
+        // Valid imported tempos above 1000 BPM (e.g. SMF 50,000 us/quarter = 1200 BPM)
+        // must not be clamped down during normalization.
+        assert_eq!(tempos[2], Tempo::step(960, 1200.0));
+        assert_eq!(tempos[3], Tempo::step(1440, 1.0));
+    }
+
+    #[test]
+    fn bpm_at_sec_uses_fractional_tick_for_ramps_and_steps() {
+        // 60 -> 180 BPM ramp over 24 ticks at PPQ 24: fractional tick 6.25 is at
+        // 0.209629215 s and has instantaneous tempo 60 + 120 * (6.25 / 24) = 91.25 BPM.
+        let mut ramp_song = Song::empty();
+        ramp_song.ppq = 24;
+        ramp_song.tempos = vec![Tempo::ramp(0, 60.0), Tempo::step(24, 180.0)];
+        let sec = (60.0 / 24.0) * (24.0 / 120.0) * (91.25f64 / 60.0).ln();
+        assert!(
+            (ramp_song.bpm_at_sec(sec) - 91.25).abs() < 1e-4,
+            "expected 91.25 BPM at fractional tick 6.25, got {}",
+            ramp_song.bpm_at_sec(sec)
+        );
+
+        // Step change at tick 24 (0.5 s at 120 BPM, PPQ 24): just before 0.5 s
+        // (tick 23.75, which would round up to 24), bpm_at_sec must still report 120 BPM.
+        let mut step_song = Song::empty();
+        step_song.ppq = 24;
+        step_song.tempos = vec![Tempo::step(0, 120.0), Tempo::step(24, 180.0)];
+        let just_before = 23.75 / 24.0 * 0.5;
+        assert_eq!(step_song.bpm_at_sec(just_before), 120.0);
+        assert_eq!(step_song.bpm_at_sec(0.5), 180.0);
     }
 
     #[test]

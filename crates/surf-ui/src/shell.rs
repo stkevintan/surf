@@ -837,6 +837,26 @@ impl Render for SurfApp {
     }
 }
 
+impl SurfApp {
+    /// Handle the Delete action, routing to the selected tempo point only when
+    /// the Global Tempo lane is actually visible.
+    pub(crate) fn handle_delete(&mut self) {
+        let tempo_lane_visible = self.ui.main == MainView::Tracks
+            && !(self.ui.show_editor && self.ui.editor_max)
+            && self.ui.show_global_tracks;
+        if tempo_lane_visible
+            && self.ui.edit.focus == editing::Focus::Tracks
+            && self.ui.edit.regions.is_empty()
+            && let Some(tick) = self.ui.selected_tempo
+            && tick > 0
+            && views::tracks::delete_tempo_point(self, tick)
+        {
+            return;
+        }
+        editing::delete(&mut self.session, &mut self.ui.edit);
+    }
+}
+
 /// The menu commands, handled on the window root. A shortcut and a menu
 /// click land here alike.
 fn actions(d: gpui::Stateful<gpui::Div>, cx: &mut Context<SurfApp>) -> gpui::Stateful<gpui::Div> {
@@ -885,18 +905,7 @@ fn actions(d: gpui::Stateful<gpui::Div>, cx: &mut Context<SurfApp>) -> gpui::Sta
         ed::copy(&mut a.session, &mut a.ui.edit);
     });
     let d = on::<menu::Paste>(d, cx, |a| ed::paste(&mut a.session, &mut a.ui.edit));
-    let d = on::<menu::Delete>(d, cx, |a| {
-        if a.ui.edit.focus == editing::Focus::Tracks
-            && a.ui.show_global_tracks
-            && a.ui.edit.regions.is_empty()
-            && let Some(tick) = a.ui.selected_tempo
-            && tick > 0
-            && views::tracks::delete_tempo_point(a, tick)
-        {
-            return;
-        }
-        ed::delete(&mut a.session, &mut a.ui.edit);
-    });
+    let d = on::<menu::Delete>(d, cx, |a| a.handle_delete());
     let d = on::<menu::SelectAll>(d, cx, |a| ed::select_all(&a.session, &mut a.ui.edit));
     let d = on::<menu::Quantize>(d, cx, |a| ed::quantize(&mut a.session, &a.ui.edit));
     let d = on::<menu::SplitAtPlayhead>(d, cx, |a| {

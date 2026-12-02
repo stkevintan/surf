@@ -1194,6 +1194,50 @@ fn global_tempo_lane_add_drag_ramp_delete_and_undo(cx: &mut TestAppContext) {
     app.session.undo();
     app.session.undo();
 
+    // 2d. Inserting a point inside an active ramp via +Pt inherits the Ramp
+    //     curve so endpoint timing is preserved, and switches focus to Tracks
+    //     while clearing stale region selection so Delete removes the point.
+    editing::set_tempos(
+        &mut app.session,
+        "Ramp Segment",
+        vec![Tempo::ramp(0, 60.0), Tempo::step(1920, 120.0)],
+    );
+    let end_before = app.session.project.tick_to_sec(1920);
+    let first_region = app.session.project.tracks[0].regions[0].id;
+    app.ui
+        .edit
+        .select_region(&app.session.project, first_region, false);
+    app.ui.edit.focus = editing::Focus::Roll;
+    app.session.seek(app.session.project.tick_to_sec(960));
+    tracks::add_tempo_at_playhead(&mut app);
+    assert_eq!(app.ui.edit.focus, editing::Focus::Tracks);
+    assert!(app.ui.edit.regions.is_empty());
+    assert_eq!(app.ui.selected_tempo, Some(960));
+    assert_eq!(app.session.project.tempos[1].curve, TempoCurve::Ramp);
+    let end_after = app.session.project.tick_to_sec(1920);
+    assert!(
+        (end_after - end_before).abs() < 1e-6,
+        "inserting on ramp changed end time: before={end_before} after={end_after}"
+    );
+
+    // 2e. Delete must not remove a tempo point when the Global Tempo lane is
+    //     hidden (Perform view or maximized editor), only when it is visible.
+    app.ui.main = crate::shell::MainView::Perform;
+    app.handle_delete();
+    assert_eq!(app.session.project.tempos.len(), 3);
+    app.ui.main = crate::shell::MainView::Tracks;
+    app.ui.show_editor = true;
+    app.ui.editor_max = true;
+    app.handle_delete();
+    assert_eq!(app.session.project.tempos.len(), 3);
+    app.ui.editor_max = false;
+    app.handle_delete();
+    assert_eq!(app.session.project.tempos.len(), 2);
+    assert_eq!(app.session.project.tracks[0].regions.len(), 1);
+    app.session.undo();
+    app.session.undo();
+    app.session.undo();
+
     // 3. Double-clicking a tempo point toggles Step <-> Ramp.
     let hit_pt = point(px(tempo_x(1920)), px(tempo_y(before_bpm)));
     tracks::pointer_down(&mut app, &down(hit_pt, Modifiers::default(), 2));

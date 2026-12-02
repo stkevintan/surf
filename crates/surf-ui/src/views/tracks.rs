@@ -517,6 +517,7 @@ fn tempo_header(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                                 .opacity(if can_delete { 1.0 } else { 0.4 }),
                             cx,
                             move |a| {
+                                focus_tempo_lane(a);
                                 if let Some(tick) = a.ui.selected_tempo
                                     && tick > 0
                                 {
@@ -528,23 +529,44 @@ fn tempo_header(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         )
 }
 
+fn focus_tempo_lane(app: &mut SurfApp) {
+    app.ui.edit.focus = Focus::Tracks;
+    app.ui.edit.regions.clear();
+}
+
+/// Curve to assign to a newly inserted point at `tick` so inserting inside an
+/// active ramp preserves the ramp trajectory rather than flattening its tail.
+fn inherited_curve_at(tempos: &[Tempo], tick: u64) -> TempoCurve {
+    let mut prev_curve = TempoCurve::Step;
+    for t in tempos {
+        if t.tick > tick {
+            return prev_curve;
+        }
+        prev_curve = t.curve;
+    }
+    TempoCurve::Step
+}
+
 fn set_tempo_curve(app: &mut SurfApp, tick: u64, curve: TempoCurve) {
+    focus_tempo_lane(app);
     let mut tempos = app.session.project.tempos.clone();
     normalize_tempos(&mut tempos);
     if let Some(pt) = tempos.iter_mut().find(|t| t.tick == tick) {
+        app.ui.selected_tempo = Some(tick);
         if pt.curve == curve {
             return;
         }
         pt.curve = curve;
         editing::set_tempos(&mut app.session, "Edit Tempo Curve", tempos);
-        app.ui.selected_tempo = Some(tick);
     }
 }
 
 pub(crate) fn nudge_tempo_bpm(app: &mut SurfApp, tick: u64, delta: f64) {
+    focus_tempo_lane(app);
     let mut tempos = app.session.project.tempos.clone();
     normalize_tempos(&mut tempos);
     if let Some(pt) = tempos.iter_mut().find(|t| t.tick == tick) {
+        app.ui.selected_tempo = Some(tick);
         let next = if delta > 0.0 {
             (pt.bpm + delta).min(MAX_BPM.max(pt.bpm))
         } else {
@@ -555,20 +577,22 @@ pub(crate) fn nudge_tempo_bpm(app: &mut SurfApp, tick: u64, delta: f64) {
         }
         pt.bpm = next;
         editing::set_tempos(&mut app.session, "Edit Tempo", tempos);
-        app.ui.selected_tempo = Some(tick);
     }
 }
 
-fn add_tempo_at_playhead(app: &mut SurfApp) {
+pub(crate) fn add_tempo_at_playhead(app: &mut SurfApp) {
+    focus_tempo_lane(app);
     let p = &app.session.project;
     let tick = p.sec_to_tick(app.session.position());
     let bpm = p.bpm_at_tick(tick);
     let mut tempos = p.tempos.clone();
+    normalize_tempos(&mut tempos);
     if tempos.iter().any(|t| t.tick == tick) {
         app.ui.selected_tempo = Some(tick);
         return;
     }
-    tempos.push(Tempo::step(tick, bpm));
+    let curve = inherited_curve_at(&tempos, tick);
+    tempos.push(Tempo { tick, bpm, curve });
     normalize_tempos(&mut tempos);
     editing::set_tempos(&mut app.session, "Add Tempo Point", tempos);
     app.ui.selected_tempo = Some(tick);
@@ -1258,10 +1282,12 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
                 let tick = snap(g.tick_at(x) as f64, grid).max(0) as u64;
                 let bpm = bpm_at_y(y, size::RULER_TRACKS_H, g.tempo_h, e.modifiers.shift);
                 let mut next = p.tempos.clone();
+                normalize_tempos(&mut next);
                 if let Some(existing) = next.iter_mut().find(|t| t.tick == tick) {
                     existing.bpm = bpm;
                 } else {
-                    next.push(Tempo::step(tick, bpm));
+                    let curve = inherited_curve_at(&next, tick);
+                    next.push(Tempo { tick, bpm, curve });
                 }
                 normalize_tempos(&mut next);
                 let index = next.iter().position(|t| t.tick == tick).unwrap_or(0);
