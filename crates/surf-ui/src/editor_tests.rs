@@ -1462,7 +1462,7 @@ fn variable_tempo_seek_bars_follows_steps_and_ramps(cx: &mut TestAppContext) {
 #[gpui::test]
 fn hand_voice_and_tempo_views_render_without_panicking(cx: &mut TestAppContext) {
     use crate::editing::RollColorMode;
-    use crate::shell::{EditorTab, MainView, PerformColorMode};
+    use crate::shell::{EditorTab, MainView};
     use surf_core::edit::TrackField;
     use surf_core::song::{DEFAULT_HAND_SPLIT_KEY, Hand, Tempo};
 
@@ -1509,10 +1509,25 @@ fn hand_voice_and_tempo_views_render_without_panicking(cx: &mut TestAppContext) 
     });
     vcx.run_until_parked();
 
-    // Perform view with Hand color mode and variable-tempo grid renders cleanly.
+    // Perform view with Hand / Velocity color modes and stage presets renders cleanly.
     view.update(vcx, |a, cx| {
         a.ui.main = MainView::Perform;
-        a.ui.perform_color = PerformColorMode::Hand;
+        a.session.set_visual_config(|v| {
+            v.color_mode = surf_core::visual::VisualColorMode::ByHand;
+            v.aspect = surf_core::visual::AspectPreset::Landscape16x9;
+            v.theme = surf_core::visual::VisualTheme::Obsidian;
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    view.update(vcx, |a, cx| {
+        a.session.set_visual_config(|v| {
+            v.color_mode = surf_core::visual::VisualColorMode::ByVelocity;
+            v.aspect = surf_core::visual::AspectPreset::Portrait9x16;
+            v.theme = surf_core::visual::VisualTheme::Aurora;
+            v.resolution = surf_core::visual::VideoResolution::Fhd1080;
+        });
         cx.notify();
     });
     vcx.run_until_parked();

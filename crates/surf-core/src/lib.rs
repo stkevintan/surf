@@ -14,3 +14,4 @@ pub mod gm;
 pub mod project;
 pub mod recorder;
 pub mod song;
+pub mod visual;

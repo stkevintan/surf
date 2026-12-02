@@ -10,12 +10,16 @@ use gpui::{
 };
 
 use surf_core::song::Hand;
+use surf_core::visual::{AspectPreset, VideoResolution, VisualTheme};
 use surf_midi::LiveEvent;
+use surf_visual::palette::{palette as stage_palette, velocity_color};
 
-use crate::shell::{PerformColorMode, SurfApp, on_click, pane_header};
+use crate::shell::{
+    PerformColorMode, SurfApp, export_stage_png, export_video, on_click, on_click_cx, pane_header,
+};
 use crate::theme::{color, radius};
 use crate::views::{self, is_black, mix, tracks};
-use crate::widgets::{label, segment, segmented};
+use crate::widgets::{button, label, segment, segmented, separator};
 
 /// Seconds of song visible above the keyboard.
 const LOOK_AHEAD: f64 = 3.0;
@@ -60,10 +64,14 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let position = s.position();
     let (per_bar, _) = s.time_signature();
     let active = s.active_keys();
-    let color_mode = app.ui.perform_color;
     let split_key = app.ui.edit.hand_split_key;
-    // Song notes with their track or hand color, muted and soloed-out tracks dropped.
+    // Song notes with their track, hand, or velocity color, muted and soloed-out tracks dropped.
     let p = &s.project;
+    let visual = p.visual.clone();
+    let color_mode = PerformColorMode::from_visual(visual.color_mode);
+    let palette = stage_palette(visual.theme);
+    let stage_bg = lin_to_rgba(palette.bg_top);
+    let hit_col = lin_to_rgba(palette.hit_line);
     let tpb = p.ticks_per_beat().max(1);
     let per_bar = per_bar.max(1) as u64;
     let first_beat = (p.sec_to_tick_f64(position) / tpb as f64).ceil().max(0.0) as u64;
@@ -80,6 +88,7 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .map(|t| (t.id, views::track_color(t)))
         .collect();
     let active_hands = active_hands_at(&s.timeline, position, split_key);
+    let active_vels = active_velocities_at(&s.timeline, position);
     let song: Vec<(f64, f64, u8, gpui::Rgba)> = p
         .timed_notes()
         .into_iter()
@@ -90,6 +99,7 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
             let c = match color_mode {
                 PerformColorMode::Track => *track_col,
                 PerformColorMode::Hand => views::hand_color(hand),
+                PerformColorMode::Velocity => lin_to_rgba(velocity_color(n.velocity)),
             };
             Some((n.start, n.end, n.key, c))
         })
@@ -119,7 +129,7 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         let px_per_sec = hit / LOOK_AHEAD as f32;
         let keys = layout(w);
 
-        window.paint_quad(fill(Bounds::new(o, gsize(px(w), px(hit))), color::VOID));
+        window.paint_quad(fill(Bounds::new(o, gsize(px(w), px(hit))), stage_bg));
         // Beat lines fall with the music (variable-tempo aware); bars brighter.
         for &(beat_sec, bar) in &beat_lines {
             let y = hit - ((beat_sec - position) as f32) * px_per_sec;
@@ -186,7 +196,7 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         // Hit line
         window.paint_quad(fill(
             Bounds::new(point(o.x, o.y + px(hit - 1.0)), gsize(px(w), px(1.5))),
-            color::ACCENT_FG,
+            hit_col,
         ));
         // Keyboard: whites, then blacks on top.
         window.paint_quad(fill(
@@ -207,6 +217,10 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                         .copied()
                         .unwrap_or_else(|| Hand::for_key_at(key, split_key));
                     views::hand_color(hand)
+                }
+                PerformColorMode::Velocity => {
+                    let vel = active_vels.get(&key).copied().unwrap_or(96);
+                    lin_to_rgba(velocity_color(vel))
                 }
             };
             window.paint_quad(fill(
@@ -254,6 +268,19 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                         0.25,
                     )
                 }
+                PerformColorMode::Velocity => {
+                    let vel = active_vels.get(&key).copied().unwrap_or(96);
+                    mix(
+                        lin_to_rgba(velocity_color(vel)),
+                        gpui::Rgba {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        },
+                        0.2,
+                    )
+                }
             };
             window.paint_quad(fill(
                 Bounds::new(
@@ -263,6 +290,19 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 if on { active_col } else { color::KEY_BLACK },
             ));
         }
+    };
+
+    let can_cancel = s.can_cancel_render();
+    let export_btn = if can_cancel {
+        on_click(button("Cancel").id("perform-cancel-export"), cx, |a| {
+            a.session.cancel_render()
+        })
+    } else {
+        on_click_cx(
+            button("Export MP4").id("perform-export-mp4"),
+            cx,
+            export_video,
+        )
     };
 
     div()
@@ -279,10 +319,50 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                         segment(m.label(), color_mode == m)
                             .id(gpui::SharedString::from(format!("pc-{}", m.label()))),
                         cx,
-                        move |a| a.ui.perform_color = m,
+                        move |a| {
+                            a.session
+                                .set_visual_config(|v| v.color_mode = m.to_visual());
+                        },
+                    )
+                })))
+                .child(separator())
+                .child(segmented().children(AspectPreset::ALL.iter().map(|a| {
+                    let a = *a;
+                    on_click(
+                        segment(a.label(), visual.aspect == a)
+                            .id(gpui::SharedString::from(format!("va-{}", a.label()))),
+                        cx,
+                        move |app| app.session.set_visual_config(|v| v.aspect = a),
+                    )
+                })))
+                .child(separator())
+                .child(segmented().children(VisualTheme::ALL.iter().map(|t| {
+                    let t = *t;
+                    on_click(
+                        segment(t.label(), visual.theme == t)
+                            .id(gpui::SharedString::from(format!("vt-{}", t.label()))),
+                        cx,
+                        move |app| app.session.set_visual_config(|v| v.theme = t),
+                    )
+                })))
+                .child(separator())
+                .child(segmented().children(VideoResolution::ALL.iter().map(|r| {
+                    let r = *r;
+                    on_click(
+                        segment(r.label(), visual.resolution == r)
+                            .id(gpui::SharedString::from(format!("vr-{}", r.label()))),
+                        cx,
+                        move |app| app.session.set_visual_config(|v| v.resolution = r),
                     )
                 })))
                 .child(div().flex_1())
+                .child(on_click_cx(
+                    button("PNG").id("perform-export-png"),
+                    cx,
+                    export_stage_png,
+                ))
+                .child(export_btn)
+                .child(separator())
                 .child(tracks::view_switch(app.ui.main, cx)),
         )
         .child(
@@ -356,6 +436,37 @@ fn active_hands_at(
         active_hands.insert(n.key, hand);
     }
     active_hands
+}
+
+fn active_velocities_at(
+    timeline: &surf_core::song::Timeline,
+    position: f64,
+) -> std::collections::HashMap<u8, u8> {
+    let mut active_vels = std::collections::HashMap::new();
+    for n in timeline.sounding_at(position) {
+        active_vels
+            .entry(n.key)
+            .and_modify(|v: &mut u8| *v = (*v).max(n.velocity))
+            .or_insert(n.velocity);
+    }
+    active_vels
+}
+
+fn lin_to_rgba(rgb: [f32; 3]) -> gpui::Rgba {
+    let srgb = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    gpui::Rgba {
+        r: srgb(rgb[0]),
+        g: srgb(rgb[1]),
+        b: srgb(rgb[2]),
+        a: 1.0,
+    }
 }
 
 #[cfg(test)]

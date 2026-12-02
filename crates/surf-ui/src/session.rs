@@ -25,10 +25,13 @@ use surf_core::gm;
 use surf_core::project::{ControlEvent, Id, Project, Track};
 use surf_core::recorder::Recorder;
 use surf_core::song::{CC_SUSTAIN, DRUM_CHANNEL, RecordedNote, RecordedTake, Song, Timeline};
+use surf_core::visual::VisualConfig;
 use surf_midi::{LiveEvent, MidiHub, NoteSink, PortChange};
 use surf_plugin::client::{RenderNote, helper_log_path};
 use surf_plugin::protocol::RenderControl;
 use surf_plugin::scan::{self as vst_scan, PluginEntry};
+use surf_visual::export::{VideoExportOptions, VideoExportStats, export_video_mp4, find_ffmpeg};
+use surf_visual::{ActiveBackend, RendererBackend, export_snapshot_png};
 
 use crate::plugin_host::{DoneSignal, HostHandle, PluginBackend, VstBackend};
 use crate::rack::{self, Host, Rack, Source};
@@ -190,7 +193,33 @@ struct ProjectSaveDone {
 
 enum RenderEvent {
     Status(String),
-    Done(anyhow::Result<RenderStats>),
+    WavDone(anyhow::Result<RenderStats>),
+    VideoDone(anyhow::Result<VideoExportStats>),
+    PngDone(anyhow::Result<(String, u32, u32, ActiveBackend)>),
+}
+
+struct PluginStemJob {
+    name: String,
+    rx: Receiver<anyhow::Result<(String, f64, f32)>>,
+    stem: PathBuf,
+    gain: f32,
+}
+
+type PianoStemJob = (
+    PathBuf,
+    Timeline,
+    f32,
+    Option<SoundFontBank>,
+    Vec<(u8, u8, u8)>,
+);
+
+struct AudioBouncePlan {
+    stem_dir: PathBuf,
+    sample_rate: u32,
+    master: f32,
+    options: RenderOptions,
+    plugin_jobs: Vec<PluginStemJob>,
+    pianos: Vec<PianoStemJob>,
 }
 
 pub struct Session {
@@ -259,6 +288,7 @@ pub struct Session {
     saving: bool,
     last_save_outcome: Option<SaveOutcome>,
     render_rx: Option<Receiver<RenderEvent>>,
+    render_cancel: Option<Arc<AtomicBool>>,
     pub rendering: bool,
     pending_vst: Option<PathBuf>,
     /// Results of the last `SCAN`, shown in the plugin picker.
@@ -401,6 +431,7 @@ impl Session {
             saving: false,
             last_save_outcome: None,
             render_rx: None,
+            render_cancel: None,
             rendering: false,
             plugins_touched: false,
             plugins_touch_gen: 0,
@@ -2198,9 +2229,31 @@ impl Session {
         }
     }
 
+    /// Update the project's persisted visual stage / video export settings as
+    /// one undoable edit (no-op if unchanged after repair).
+    pub fn set_visual_config(&mut self, f: impl FnOnce(&mut VisualConfig)) {
+        let mut next = self.project.visual.clone();
+        f(&mut next);
+        next.repair();
+        if next != self.project.visual {
+            self.apply("Visual settings", Edit::SetVisual { config: next });
+        }
+    }
+
+    pub fn can_cancel_render(&self) -> bool {
+        self.rendering && self.render_cancel.is_some()
+    }
+
+    pub fn cancel_render(&mut self) {
+        if let Some(cancel) = &self.render_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.status = "Cancelling export…".to_string();
+        }
+    }
+
     pub fn can_export_wav(&mut self) -> bool {
         if self.rendering {
-            self.status = "Already rendering a WAV · wait for it to finish".to_string();
+            self.status = "An export is already running · wait for it to finish".to_string();
             return false;
         }
         if self.is_loading_plugins() || self.is_loading_soundfonts() {
@@ -2214,14 +2267,41 @@ impl Session {
         true
     }
 
-    pub fn export_wav_to(&mut self, path: PathBuf) {
-        if !self.can_export_wav() {
-            return;
+    pub fn can_export_video(&mut self) -> bool {
+        if self.rendering {
+            self.status = "An export is already running · wait for it to finish".to_string();
+            return false;
         }
+        if self.is_loading_plugins() || self.is_loading_soundfonts() {
+            self.status =
+                "Wait for instruments to finish loading before exporting video".to_string();
+            return false;
+        }
+        if self.timeline.notes.is_empty() {
+            self.status = "Nothing to export yet".to_string();
+            return false;
+        }
+        if find_ffmpeg().is_none() {
+            self.status =
+                "ffmpeg not found · install ffmpeg or set SURF_FFMPEG to export MP4".to_string();
+            return false;
+        }
+        true
+    }
+
+    pub fn can_export_stage_png(&mut self) -> bool {
+        if self.rendering {
+            self.status = "An export is already running · wait for it to finish".to_string();
+            return false;
+        }
+        true
+    }
+
+    fn prepare_audio_bounce(&mut self, tail_secs: f64) -> anyhow::Result<AudioBouncePlan> {
         let sample_rate = self.audio.sample_rate();
         let options = RenderOptions {
             sample_rate,
-            tail_secs: 3.0,
+            tail_secs,
             gain: 1.0,
         };
         let plan = rack::plan(&self.project, &self.rack.slots, &self.rack.failed);
@@ -2265,18 +2345,7 @@ impl Session {
         static NEXT_BOUNCE: AtomicU64 = AtomicU64::new(0);
         let n = NEXT_BOUNCE.fetch_add(1, Ordering::Relaxed);
         let stem_dir = std::env::temp_dir().join(format!("surf-stems-{}-{n}", std::process::id()));
-
-        struct PluginStemJob {
-            name: String,
-            rx: Receiver<anyhow::Result<(String, f64, f32)>>,
-            stem: PathBuf,
-            gain: f32,
-        }
-
-        if let Err(err) = std::fs::create_dir_all(&stem_dir) {
-            self.status = format!("WAV render failed: {err:#}");
-            return;
-        }
+        std::fs::create_dir_all(&stem_dir)?;
 
         // Enqueue every plugin stem render on the UI thread BEFORE returning so
         // unloading a host mid-export queues `ParkAndShutdown` behind its render
@@ -2354,71 +2423,133 @@ impl Session {
             }
         }
 
-        // Both plugin stems and in-process instruments (SoundFonts + built-in
-        // pianos) render off the UI thread, then mix into the output WAV.
+        Ok(AudioBouncePlan {
+            stem_dir,
+            sample_rate,
+            master: self.volume,
+            options,
+            plugin_jobs,
+            pianos,
+        })
+    }
+
+    pub fn export_wav_to(&mut self, path: PathBuf) {
+        if !self.can_export_wav() {
+            return;
+        }
+        let bounce = match self.prepare_audio_bounce(3.0) {
+            Ok(b) => b,
+            Err(err) => {
+                self.status = format!("WAV render failed: {err:#}");
+                return;
+            }
+        };
+
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
         self.render_rx = Some(rx);
+        self.render_cancel = Some(cancel.clone());
         self.rendering = true;
-        self.status = if let Some(first) = plugin_jobs.first() {
+        self.status = if let Some(first) = bounce.plugin_jobs.first() {
             format!("Rendering {} in its plugin host…", first.name)
         } else {
             "Rendering WAV…".to_string()
         };
-        let master = self.volume;
         std::thread::spawn(move || {
-            // Await every already-queued plugin render before removing
-            // `stem_dir`, so a slower host cannot recreate the directory and
-            // leave an orphaned WAV behind after an earlier render fails.
-            let mut stems = Vec::new();
-            let mut first_err: Option<anyhow::Error> = None;
-            for job in plugin_jobs {
-                if first_err.is_none() {
-                    let _ = tx.send(RenderEvent::Status(format!(
-                        "Rendering {} in its plugin host…",
-                        job.name
-                    )));
-                }
-                match job
-                    .rx
-                    .recv()
-                    .map_err(|_| anyhow::anyhow!("plugin host stopped before rendering"))
-                    .and_then(|r| r)
-                {
-                    Ok(_) => stems.push((job.stem, job.gain)),
-                    Err(err) => {
-                        if first_err.is_none() {
-                            first_err =
-                                Some(anyhow::anyhow!("{} render failed: {err:#}", job.name));
-                        }
-                    }
-                }
-            }
-            let result = match first_err {
-                Some(err) => Err(err),
-                None => (|| {
-                    if !pianos.is_empty() {
-                        let _ = tx.send(RenderEvent::Status("Rendering WAV…".to_string()));
-                    }
-                    for (stem, timeline, gain, bank, programs) in pianos {
-                        match bank {
-                            Some(bank) => {
-                                let mut inst = bank.instantiate(sample_rate)?;
-                                for (channel, sf_bank, program) in programs {
-                                    inst.select_preset(channel, sf_bank, program);
-                                }
-                                render_with_instrument(&timeline, &mut inst, &stem, &options)?;
-                            }
-                            None => {
-                                render_timeline_to_wav(&timeline, &stem, &options)?;
-                            }
-                        }
-                        stems.push((stem, gain));
-                    }
-                    mix_stems(&stems, &path, sample_rate, master)
-                })(),
-            };
+            let stem_dir = bounce.stem_dir.clone();
+            let result = run_audio_bounce(bounce, &path, &tx, &cancel);
             let _ = std::fs::remove_dir_all(&stem_dir);
-            let _ = tx.send(RenderEvent::Done(result));
+            let _ = tx.send(RenderEvent::WavDone(result));
+        });
+    }
+
+    pub fn export_video_to(&mut self, path: PathBuf) {
+        if !self.can_export_video() {
+            return;
+        }
+        let Some(ffmpeg_path) = find_ffmpeg() else {
+            self.status =
+                "ffmpeg not found · install ffmpeg or set SURF_FFMPEG to export MP4".to_string();
+            return;
+        };
+        let bounce = match self.prepare_audio_bounce(3.0) {
+            Ok(b) => b,
+            Err(err) => {
+                self.status = format!("Video export failed: {err:#}");
+                return;
+            }
+        };
+
+        let project_snapshot = self.project.clone();
+        let visual = self.project.visual.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.render_rx = Some(rx);
+        self.render_cancel = Some(cancel.clone());
+        self.rendering = true;
+        self.status = if let Some(first) = bounce.plugin_jobs.first() {
+            format!("Rendering audio ({}) for video…", first.name)
+        } else {
+            "Rendering audio track for video…".to_string()
+        };
+
+        std::thread::spawn(move || {
+            let stem_dir = bounce.stem_dir.clone();
+            let audio_wav = stem_dir.join("mix.wav");
+            let result = run_audio_bounce(bounce, &audio_wav, &tx, &cancel).and_then(|_| {
+                let (w, h) = visual.dimensions();
+                let _ = tx.send(RenderEvent::Status(format!(
+                    "Rendering video {w}×{h} @ {}fps…",
+                    visual.fps
+                )));
+                let opts = VideoExportOptions {
+                    visual,
+                    audio_wav,
+                    output_mp4: path,
+                    tail_secs: 3.0,
+                    backend: RendererBackend::Auto,
+                    ffmpeg_path: Some(ffmpeg_path),
+                };
+                export_video_mp4(&project_snapshot, &opts, &cancel, |p| {
+                    if p.frame == 1 || p.frame == p.total_frames || p.frame % 6 == 0 {
+                        let pct = (p.frame as f64 / p.total_frames.max(1) as f64) * 100.0;
+                        let _ = tx.send(RenderEvent::Status(format!(
+                            "Exporting MP4 ({}) {}/{} ({pct:.0}%)…",
+                            p.backend.short_label(),
+                            p.frame,
+                            p.total_frames
+                        )));
+                    }
+                })
+            });
+            let _ = std::fs::remove_dir_all(&stem_dir);
+            let _ = tx.send(RenderEvent::VideoDone(result));
+        });
+    }
+
+    pub fn export_stage_png_to(&mut self, path: PathBuf, time_secs: f64) {
+        if !self.can_export_stage_png() {
+            return;
+        }
+        let project_snapshot = self.project.clone();
+        let visual = self.project.visual.clone();
+        let (w, h) = visual.dimensions();
+        let (tx, rx) = mpsc::channel();
+        self.render_rx = Some(rx);
+        self.render_cancel = None;
+        self.rendering = true;
+        self.status = format!("Rendering stage PNG {w}×{h}…");
+
+        std::thread::spawn(move || {
+            let result = export_snapshot_png(
+                &project_snapshot,
+                time_secs,
+                visual,
+                RendererBackend::Auto,
+                &path,
+            )
+            .map(|backend| (path.display().to_string(), w, h, backend));
+            let _ = tx.send(RenderEvent::PngDone(result));
         });
     }
 
@@ -2431,8 +2562,9 @@ impl Session {
                 Ok(RenderEvent::Status(status)) => {
                     self.status = status;
                 }
-                Ok(RenderEvent::Done(Ok(stats))) => {
+                Ok(RenderEvent::WavDone(Ok(stats))) => {
                     self.rendering = false;
+                    self.render_cancel = None;
                     self.status = format!(
                         "WAV ready: {} · {:.1}s · peak {:.0}%",
                         stats.path,
@@ -2441,9 +2573,45 @@ impl Session {
                     );
                     return;
                 }
-                Ok(RenderEvent::Done(Err(err))) => {
+                Ok(RenderEvent::WavDone(Err(err))) => {
                     self.rendering = false;
+                    self.render_cancel = None;
                     self.status = format!("WAV render failed: {err:#}");
+                    return;
+                }
+                Ok(RenderEvent::VideoDone(Ok(stats))) => {
+                    self.rendering = false;
+                    self.render_cancel = None;
+                    self.status = format!(
+                        "Video ready: {} · {}×{} @ {}fps ({}) · {:.1}s",
+                        stats.output_path,
+                        stats.width,
+                        stats.height,
+                        stats.fps,
+                        stats.backend.short_label(),
+                        stats.duration_secs
+                    );
+                    return;
+                }
+                Ok(RenderEvent::VideoDone(Err(err))) => {
+                    self.rendering = false;
+                    self.render_cancel = None;
+                    self.status = format!("Video export failed: {err:#}");
+                    return;
+                }
+                Ok(RenderEvent::PngDone(Ok((path, w, h, backend)))) => {
+                    self.rendering = false;
+                    self.render_cancel = None;
+                    self.status = format!(
+                        "Stage PNG saved: {path} · {w}×{h} ({})",
+                        backend.short_label()
+                    );
+                    return;
+                }
+                Ok(RenderEvent::PngDone(Err(err))) => {
+                    self.rendering = false;
+                    self.render_cancel = None;
+                    self.status = format!("Stage PNG failed: {err:#}");
                     return;
                 }
                 Err(TryRecvError::Empty) => {
@@ -2452,7 +2620,8 @@ impl Session {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.rendering = false;
-                    self.status = "WAV render thread stopped unexpectedly".to_string();
+                    self.render_cancel = None;
+                    self.status = "Export thread stopped unexpectedly".to_string();
                     return;
                 }
             }
@@ -3508,6 +3677,9 @@ impl Drop for Session {
         if let Some(cancel) = self.sf_download_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(cancel) = self.render_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         let mut deferred = Vec::new();
         for (path, mut writers) in std::mem::take(&mut self.parked_files) {
             writers.retain(|s| !s.is_done());
@@ -3533,6 +3705,71 @@ impl Drop for Session {
             });
         }
     }
+}
+
+fn run_audio_bounce(
+    plan: AudioBouncePlan,
+    output_wav: &Path,
+    tx: &Sender<RenderEvent>,
+    cancel: &AtomicBool,
+) -> anyhow::Result<RenderStats> {
+    // Await every already-queued plugin render before returning so a slower host
+    // cannot recreate `stem_dir` and leave an orphaned WAV behind after an
+    // earlier render fails or is cancelled.
+    let mut stems = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
+    for job in plan.plugin_jobs {
+        if first_err.is_none() && !cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(RenderEvent::Status(format!(
+                "Rendering {} in its plugin host…",
+                job.name
+            )));
+        }
+        match job
+            .rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("plugin host stopped before rendering"))
+            .and_then(|r| r)
+        {
+            Ok(_) => stems.push((job.stem, job.gain)),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(anyhow::anyhow!("{} render failed: {err:#}", job.name));
+                }
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        anyhow::bail!("export cancelled");
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    if !plan.pianos.is_empty() {
+        let _ = tx.send(RenderEvent::Status("Rendering audio stems…".to_string()));
+    }
+    for (stem, timeline, gain, bank, programs) in plan.pianos {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("export cancelled");
+        }
+        match bank {
+            Some(bank) => {
+                let mut inst = bank.instantiate(plan.sample_rate)?;
+                for (channel, sf_bank, program) in programs {
+                    inst.select_preset(channel, sf_bank, program);
+                }
+                render_with_instrument(&timeline, &mut inst, &stem, &plan.options)?;
+            }
+            None => {
+                render_timeline_to_wav(&timeline, &stem, &plan.options)?;
+            }
+        }
+        stems.push((stem, gain));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        anyhow::bail!("export cancelled");
+    }
+    mix_stems(&stems, output_wav, plan.sample_rate, plan.master)
 }
 
 fn plugin_label(path: &Path) -> String {
@@ -6656,5 +6893,68 @@ mod tests {
         let t2 = s.project.track(e.track.unwrap()).unwrap();
         assert_ne!(t2.channel, DRUM_CHANNEL);
         assert_eq!((t2.bank, t2.program), (0, 0));
+    }
+
+    #[test]
+    fn set_visual_config_is_undoable_and_persists_in_surf_v5() {
+        let mut s = Session::with_plugin_backend(Arc::new(VstBackend::production()));
+        assert!(!s.is_dirty());
+        s.set_visual_config(|v| {
+            v.aspect = surf_core::visual::AspectPreset::Portrait9x16;
+            v.theme = surf_core::visual::VisualTheme::Aurora;
+            v.resolution = surf_core::visual::VideoResolution::Hd720;
+            v.color_mode = surf_core::visual::VisualColorMode::ByVelocity;
+        });
+        assert!(s.is_dirty());
+        assert_eq!(
+            s.project.visual.aspect,
+            surf_core::visual::AspectPreset::Portrait9x16
+        );
+        assert_eq!(
+            s.project.visual.theme,
+            surf_core::visual::VisualTheme::Aurora
+        );
+
+        let path = temp_project("visual-v5");
+        assert_eq!(s.save_project_to(path.clone()), Saved::Yes);
+        let loaded = Document::load(&path).unwrap();
+        assert_eq!(loaded.project.visual, s.project.visual);
+        std::fs::remove_file(&path).ok();
+
+        s.undo();
+        assert_eq!(s.project.visual, surf_core::visual::VisualConfig::default());
+        s.redo();
+        assert_eq!(
+            s.project.visual.theme,
+            surf_core::visual::VisualTheme::Aurora
+        );
+    }
+
+    #[test]
+    fn export_stage_png_to_renders_off_thread_and_writes_png() {
+        let mut s = Session::with_plugin_backend(Arc::new(VstBackend::production()));
+        s.set_project(Project::from_song(&Song::demo()));
+        s.set_visual_config(|v| {
+            v.resolution = surf_core::visual::VideoResolution::Hd720;
+            v.theme = surf_core::visual::VisualTheme::Obsidian;
+        });
+        let out = std::env::temp_dir().join(format!(
+            "surf-session-stage-{}-{}.png",
+            std::process::id(),
+            s.session_id
+        ));
+        assert!(s.can_export_stage_png());
+        s.export_stage_png_to(out.clone(), 0.65);
+        assert!(s.rendering);
+        tick_until(&mut s, |s| !s.rendering);
+        assert!(
+            s.status.starts_with("Stage PNG saved"),
+            "status: {}",
+            s.status
+        );
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.len() > 64);
+        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        let _ = std::fs::remove_file(&out);
     }
 }

@@ -18,6 +18,7 @@ use crate::song::{
     self, CC_SUSTAIN, ControlChange, Hand, MAX_VOICE, Song, Tempo, TimedControl, TimedNote,
     Timeline, normalize_tempos,
 };
+use crate::visual::VisualConfig;
 
 fn is_zero(v: &u8) -> bool {
     *v == 0
@@ -156,6 +157,8 @@ pub struct Project {
     pub tempos: Vec<Tempo>,
     pub time_signature: (u8, u8),
     pub tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "VisualConfig::is_default")]
+    pub visual: VisualConfig,
     next_id: u64,
 }
 
@@ -167,6 +170,7 @@ impl Project {
             tempos: vec![Tempo::step(0, 120.0)],
             time_signature: (4, 4),
             tracks: Vec::new(),
+            visual: VisualConfig::default(),
             next_id: 1,
         }
     }
@@ -225,6 +229,7 @@ impl Project {
         self.next_id = self.next_id.max(max + 1);
         normalize_tempos(&mut self.tempos);
         self.ppq = self.ppq.max(1);
+        self.visual.repair();
     }
 
     /// A fresh id, unique within this project.
