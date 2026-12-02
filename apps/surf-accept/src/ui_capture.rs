@@ -183,11 +183,11 @@ fn drive_and_capture(
         bail!("surf exited unexpectedly ({status}) after capture: {stderr}");
     }
 
-    request_clean_close(window_id, pid)?;
+    let close_kind = request_clean_close(window_id, pid)?;
     let close_deadline = Instant::now() + cfg.close_timeout;
     loop {
         if let Some(status) = child.try_wait().context("wait for clean close")? {
-            if !status.success() {
+            if !exit_status_is_clean(status, close_kind) {
                 let stderr = drain_stderr(child);
                 bail!("surf exited with non-zero status {status} on close: {stderr}");
             }
@@ -207,6 +207,34 @@ fn drive_and_capture(
     Ok(metrics)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseKind {
+    Graceful,
+    #[cfg(unix)]
+    Signal(i32),
+}
+
+fn exit_status_is_clean(status: std::process::ExitStatus, close_kind: CloseKind) -> bool {
+    if status.success() {
+        return true;
+    }
+    #[cfg(unix)]
+    if let CloseKind::Signal(sig) = close_kind {
+        use std::os::unix::process::ExitStatusExt;
+        return status.signal() == Some(sig);
+    }
+    #[cfg(not(unix))]
+    let _ = close_kind;
+    false
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}...", &s[..idx]),
+        None => s.to_string(),
+    }
+}
+
 fn drain_stderr(child: &mut Child) -> String {
     use std::io::Read;
     let mut buf = String::new();
@@ -216,10 +244,8 @@ fn drain_stderr(child: &mut Child) -> String {
     let trimmed = buf.trim();
     if trimmed.is_empty() {
         "(no stderr)".into()
-    } else if trimmed.len() > 400 {
-        format!("{}...", &trimmed[..400])
     } else {
-        trimmed.to_string()
+        truncate_chars(trimmed, 400)
     }
 }
 
@@ -582,7 +608,7 @@ fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-fn request_clean_close(hwnd_raw: WindowHandle, _pid: u32) -> Result<()> {
+fn request_clean_close(hwnd_raw: WindowHandle, _pid: u32) -> Result<CloseKind> {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
@@ -591,7 +617,7 @@ fn request_clean_close(hwnd_raw: WindowHandle, _pid: u32) -> Result<()> {
         PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))
             .context("PostMessageW(WM_CLOSE) failed")?;
     }
-    Ok(())
+    Ok(CloseKind::Graceful)
 }
 
 #[cfg(target_os = "macos")]
@@ -692,8 +718,39 @@ fn capture_window_png(_window_id: WindowHandle, out_path: &Path) -> Result<()> {
     bail!("no Linux screenshot tool succeeded (install `grim`, ImageMagick `import`, or `scrot`)")
 }
 
+#[cfg(target_os = "macos")]
+fn request_clean_close(_window_id: WindowHandle, pid: u32) -> Result<CloseKind> {
+    let script = format!(
+        "import AppKit\n\
+         if let app = NSRunningApplication(processIdentifier: {pid}), app.terminate() {{\n\
+           print(\"ok\")\n\
+         }}"
+    );
+    if let Ok(out) = Command::new("swift").arg("-e").arg(script).output()
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout).trim() == "ok"
+    {
+        return Ok(CloseKind::Graceful);
+    }
+    send_sigterm(pid)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn request_clean_close(_window_id: WindowHandle, pid: u32) -> Result<CloseKind> {
+    if let Ok(status) = Command::new("xdotool")
+        .args(["search", "--pid", &pid.to_string(), "windowclose"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        && status.success()
+    {
+        return Ok(CloseKind::Graceful);
+    }
+    send_sigterm(pid)
+}
+
 #[cfg(unix)]
-fn request_clean_close(_window_id: WindowHandle, pid: u32) -> Result<()> {
+fn send_sigterm(pid: u32) -> Result<CloseKind> {
     let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     if rc != 0 {
         bail!(
@@ -701,7 +758,7 @@ fn request_clean_close(_window_id: WindowHandle, pid: u32) -> Result<()> {
             std::io::Error::last_os_error()
         );
     }
-    Ok(())
+    Ok(CloseKind::Signal(libc::SIGTERM))
 }
 
 /// Force-terminate a process by OS PID (used by Stage 3 plugin crash recovery).
@@ -783,5 +840,28 @@ mod tests {
         );
         assert_eq!(sanitize_name("Tracks"), "tracks");
         assert_eq!(sanitize_name("///"), "view");
+    }
+
+    #[test]
+    fn truncate_chars_preserves_multibyte_utf8_boundaries() {
+        let sample = "Ready · ⌘S … 钢琴测试".repeat(40);
+        let out = truncate_chars(&sample, 400);
+        assert!(out.ends_with("..."));
+        assert_eq!(out.chars().count(), 403);
+        assert_eq!(truncate_chars("short · ⌘", 400), "short · ⌘");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_status_is_clean_accepts_expected_sigterm_only() {
+        use std::os::unix::process::ExitStatusExt;
+        let term = std::process::ExitStatus::from_raw(libc::SIGTERM);
+        let kill = std::process::ExitStatus::from_raw(libc::SIGKILL);
+        assert!(exit_status_is_clean(term, CloseKind::Signal(libc::SIGTERM)));
+        assert!(!exit_status_is_clean(term, CloseKind::Graceful));
+        assert!(!exit_status_is_clean(
+            kill,
+            CloseKind::Signal(libc::SIGTERM)
+        ));
     }
 }

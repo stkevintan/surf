@@ -258,15 +258,7 @@ fn run_one_plugin(
     // 5. Offline WAV render.
     let wav_dir = cfg.out_dir.join("wav");
     let _ = fs::create_dir_all(&wav_dir);
-    let wav_name = format!(
-        "{}.wav",
-        sanitize_name(
-            plugin
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("plugin")
-        )
-    );
+    let wav_name = wav_file_name(prefix, plugin);
     let wav_path = wav_dir.join(&wav_name);
     let rel_wav = format!("wav/{wav_name}");
     let wav_start = Instant::now();
@@ -577,4 +569,33 @@ fn run_session_multi_track_and_crash_check(
     Ok(format!(
         "2 tracks shared 1 helper (pid {helper_pid}), saved .surf ({saved_bytes} B), killed helper -> Session recovered to built-in piano"
     ))
+}
+
+fn wav_file_name(prefix: &str, plugin: &Path) -> String {
+    if prefix == "plugin" {
+        let stem = plugin
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("plugin");
+        format!("{}.wav", sanitize_name(stem))
+    } else {
+        format!("{}.wav", sanitize_name(prefix))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wav_file_name_avoids_collisions_for_same_stem_plugins() {
+        let vst3 = Path::new("/VST3/Kontakt 8.vst3");
+        let vst2 = Path::new("/VST2/Kontakt 8.dll");
+        assert_eq!(wav_file_name("plugin", vst3), "kontakt-8.wav");
+        let a = wav_file_name("plugin.1_kontakt-8", vst3);
+        let b = wav_file_name("plugin.2_kontakt-8", vst2);
+        assert_ne!(a, b);
+        assert_eq!(a, "plugin-1_kontakt-8.wav");
+        assert_eq!(b, "plugin-2_kontakt-8.wav");
+    }
 }
