@@ -683,17 +683,49 @@ fn capture_window_png(window_id: WindowHandle, out_path: &Path) -> Result<()> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn wait_for_window(child: &mut Child, _pid: u32, timeout: Duration) -> Result<WindowHandle> {
-    let wait = timeout.min(Duration::from_millis(800));
+fn wait_for_window(child: &mut Child, pid: u32, timeout: Duration) -> Result<WindowHandle> {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let mut try_xdotool = !is_wayland && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let wait = if try_xdotool {
+        timeout
+    } else {
+        timeout.min(Duration::from_millis(800))
+    };
     let deadline = Instant::now() + wait;
+    let fallback_deadline = Instant::now() + timeout.min(Duration::from_millis(800));
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().context("poll surf during startup")? {
             let stderr = drain_stderr(child);
             bail!("surf exited ({status}) during startup: {stderr}");
         }
+        if try_xdotool {
+            match find_x11_window_id(pid) {
+                Ok(Some(wid)) => return Ok(wid),
+                Ok(None) => {}
+                Err(()) => try_xdotool = false,
+            }
+        }
+        if !try_xdotool && Instant::now() >= fallback_deadline {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(80));
     }
     Ok(0)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn find_x11_window_id(pid: u32) -> std::result::Result<Option<WindowHandle>, ()> {
+    let out = Command::new("xdotool")
+        .args(["search", "--onlyvisible", "--pid", &pid.to_string()])
+        .output()
+        .map_err(|_| ())?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let wid = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| line.trim().parse::<u64>().ok());
+    Ok(wid)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -736,15 +768,32 @@ fn request_clean_close(_window_id: WindowHandle, pid: u32) -> Result<CloseKind> 
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn request_clean_close(_window_id: WindowHandle, pid: u32) -> Result<CloseKind> {
-    if let Ok(status) = Command::new("xdotool")
-        .args(["search", "--pid", &pid.to_string(), "windowclose"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        && status.success()
-    {
-        return Ok(CloseKind::Graceful);
+fn request_clean_close(window_id: WindowHandle, pid: u32) -> Result<CloseKind> {
+    let target = if window_id != 0 {
+        Some(window_id)
+    } else {
+        find_x11_window_id(pid).ok().flatten()
+    };
+    if let Some(wid) = target {
+        let hex_wid = format!("0x{wid:x}");
+        if let Ok(status) = Command::new("wmctrl")
+            .args(["-i", "-c", &hex_wid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            && status.success()
+        {
+            return Ok(CloseKind::Graceful);
+        }
+        if let Ok(status) = Command::new("xdotool")
+            .args(["windowquit", &wid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            && status.success()
+        {
+            return Ok(CloseKind::Graceful);
+        }
     }
     send_sigterm(pid)
 }
