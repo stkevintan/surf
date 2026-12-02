@@ -32,7 +32,7 @@ use surf_core::project::Id;
 use crate::dialogs::Unsaved;
 use crate::editing::{self, Editing, Focus};
 use crate::menu;
-use crate::session::{Saved, Session};
+use crate::session::{SaveOutcome, Saved, Session};
 use crate::theme::{color, font, size};
 use crate::views;
 
@@ -51,6 +51,8 @@ pub enum EditorTab {
     EventList,
 }
 
+type AfterSave = Box<dyn FnOnce(&mut SurfApp, &mut Context<SurfApp>)>;
+
 /// UI-only state: what is shown and how. Not part of the project file.
 pub struct Ui {
     /// What the in-window menu bar draws; see [`menu::owned_menus`].
@@ -59,6 +61,9 @@ pub struct Ui {
     pub menu_open: Option<usize>,
     /// The close was confirmed; let the window go.
     pub closing: bool,
+    /// Action waiting for an in-flight async project save to succeed (close,
+    /// quit, new/open after "Save" in the unsaved-changes prompt).
+    after_save: Option<AfterSave>,
     /// What was last sent to the window, so it is only set on change.
     pub window_title: String,
     pub window_edited: bool,
@@ -189,6 +194,7 @@ impl Default for Ui {
             menus: menu::owned_menus(),
             menu_open: None,
             closing: false,
+            after_save: None,
             window_title: String::new(),
             window_edited: false,
             drag: None,
@@ -218,9 +224,23 @@ impl SurfApp {
             let Some(entity) = entity.upgrade() else {
                 return true;
             };
-            let (dirty, closing) =
-                entity.read_with(cx, |app, _| (app.session.is_dirty(), app.ui.closing));
-            if !dirty || closing {
+            let (dirty, saving, closing) = entity.read_with(cx, |app, _| {
+                (
+                    app.session.is_dirty(),
+                    app.session.is_saving(),
+                    app.ui.closing,
+                )
+            });
+            if closing {
+                return true;
+            }
+            if saving {
+                entity.update(cx, |app, _| {
+                    app.session.status = "Saving in progress — wait for it to finish".to_string();
+                });
+                return false;
+            }
+            if !dirty {
                 return true;
             }
             entity.update(cx, |app, cx| app.confirm_close(window, cx));
@@ -256,6 +276,10 @@ impl SurfApp {
     /// File ▸ Close: through the same unsaved-changes check as the close
     /// button.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_saving() {
+            self.session.status = "Saving in progress — wait for it to finish".to_string();
+            return;
+        }
         if self.session.is_dirty() {
             self.confirm_close(window, cx);
         } else {
@@ -265,6 +289,10 @@ impl SurfApp {
     }
 
     fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_saving() {
+            self.session.status = "Saving in progress — wait for it to finish".to_string();
+            return;
+        }
         if self.session.is_dirty() {
             self.leave(window, cx, |_, cx| cx.quit());
         } else {
@@ -282,6 +310,10 @@ impl SurfApp {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut SurfApp, &mut Context<SurfApp>) + 'static,
     ) {
+        if self.session.is_saving() {
+            self.session.status = "Saving in progress — wait for it to finish".to_string();
+            return;
+        }
         if !self.session.is_dirty() {
             return then(self, cx);
         }
@@ -295,6 +327,9 @@ impl SurfApp {
                     Unsaved::Discard => then(app, cx),
                     Unsaved::Save => match app.session.save_project() {
                         Saved::Yes => then(app, cx),
+                        Saved::Pending => {
+                            app.ui.after_save = Some(Box::new(then));
+                        }
                         // Stay put: the status says why, and the changes are still here.
                         Saved::Failed => {}
                         Saved::NoFile => save_project(app, cx, true),
@@ -626,6 +661,18 @@ impl Render for SurfApp {
             self.ui.window_edited = dirty;
         }
         self.session.tick();
+        if let Some(outcome) = self.session.take_save_outcome()
+            && let Some(then) = self.ui.after_save.take()
+            && outcome == SaveOutcome::Saved
+        {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    then(app, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         self.ui.edit.reconcile(&self.session.project);
         // Live input and the instrument commands follow the selected track.
         self.session.set_input_track(self.ui.edit.track);
@@ -887,6 +934,10 @@ pub fn open_file(app: &mut SurfApp, window: &mut Window, cx: &mut Context<SurfAp
 /// ⌘S: save to the project's file, or ask where the first time.
 /// ⇧⌘S (`save_as`) always asks.
 pub fn save_project(app: &mut SurfApp, cx: &mut Context<SurfApp>, save_as: bool) {
+    if app.session.is_saving() {
+        app.session.status = "Already saving · wait for it to finish".to_string();
+        return;
+    }
     if !save_as && app.session.project_path.is_some() {
         app.session.save_project();
         return;

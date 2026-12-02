@@ -501,9 +501,20 @@ impl History {
         self.past.last().map(|s| s.serial) != self.saved
     }
 
+    /// Serial of the current top step (`None` when at the initial state).
+    pub fn current_serial(&self) -> Option<u64> {
+        self.past.last().map(|s| s.serial)
+    }
+
     pub fn mark_saved(&mut self) {
         self.commit();
-        self.saved = self.past.last().map(|s| s.serial);
+        self.saved = self.current_serial();
+    }
+
+    /// Record that the state captured at `serial` was saved (for asynchronous
+    /// saves that finish after newer edits may have landed).
+    pub fn mark_saved_at(&mut self, serial: Option<u64>) {
+        self.saved = serial;
     }
 
     /// Apply an edit as one undo step.
@@ -973,5 +984,24 @@ mod tests {
         assert!(h.is_dirty(), "a different branch");
         h.clear();
         assert!(!h.is_dirty());
+    }
+
+    #[test]
+    fn mark_saved_at_preserves_edits_made_during_an_async_save() {
+        let mut p = Project::from_song(&crate::song::Song::demo());
+        let t = p.tracks[0].id;
+        let mute = |on| Edit::SetTrack {
+            track: t,
+            field: TrackField::Mute(on),
+        };
+        let mut h = History::new();
+        h.apply(&mut p, "Mute", mute(true));
+        let snapshot = h.current_serial();
+        // Another edit lands before the async save finishes.
+        h.apply(&mut p, "Unmute", mute(false));
+        h.mark_saved_at(snapshot);
+        assert!(h.is_dirty(), "edit after snapshot is still unsaved");
+        h.undo(&mut p);
+        assert!(!h.is_dirty(), "undoing back to snapshot is clean");
     }
 }

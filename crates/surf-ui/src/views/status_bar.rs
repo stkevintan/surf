@@ -13,10 +13,15 @@ pub fn render(app: &SurfApp, _cx: &mut Context<SurfApp>) -> impl IntoElement {
         engine.output,
         engine.sample_rate as f32 / 1000.0
     );
-    let host = match s.rack.hosts.len() {
-        0 => "Built-in piano".to_string(),
-        1 => format!("Plugin host: {}", s.rack.hosts[0].client.name),
-        n => format!("{n} plugin hosts"),
+    let loading = s.loading_plugin_count();
+    let host = match (s.rack.hosts.len(), loading) {
+        (0, 0) => "Built-in piano".to_string(),
+        (0, 1) => "Loading plugin…".to_string(),
+        (0, n) => format!("Loading {n} plugins…"),
+        (1, 0) => format!("Plugin host: {}", s.rack.hosts[0].name),
+        (1, n) => format!("Plugin host: {} (+{n} loading)", s.rack.hosts[0].name),
+        (h, 0) => format!("{h} plugin hosts"),
+        (h, n) => format!("{h} plugin hosts (+{n} loading)"),
     };
     let midi = match s
         .midi
