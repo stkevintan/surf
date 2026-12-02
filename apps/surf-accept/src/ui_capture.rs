@@ -183,11 +183,11 @@ fn drive_and_capture(
         bail!("surf exited unexpectedly ({status}) after capture: {stderr}");
     }
 
-    let close_kind = request_clean_close(window_id, pid)?;
+    request_clean_close(window_id, pid)?;
     let close_deadline = Instant::now() + cfg.close_timeout;
     loop {
         if let Some(status) = child.try_wait().context("wait for clean close")? {
-            if !exit_status_is_clean(status, close_kind) {
+            if !status.success() {
                 let stderr = drain_stderr(child);
                 bail!("surf exited with non-zero status {status} on close: {stderr}");
             }
@@ -205,27 +205,6 @@ fn drive_and_capture(
     }
 
     Ok(metrics)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CloseKind {
-    Graceful,
-    #[cfg(unix)]
-    Signal(i32),
-}
-
-fn exit_status_is_clean(status: std::process::ExitStatus, close_kind: CloseKind) -> bool {
-    if status.success() {
-        return true;
-    }
-    #[cfg(unix)]
-    if let CloseKind::Signal(sig) = close_kind {
-        use std::os::unix::process::ExitStatusExt;
-        return status.signal() == Some(sig);
-    }
-    #[cfg(not(unix))]
-    let _ = close_kind;
-    false
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -405,12 +384,36 @@ fn headless_skip_reason() -> Option<String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn headless_skip_reason() -> Option<String> {
-    let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-    if !has_display {
-        return Some("headless Linux environment (no DISPLAY or WAYLAND_DISPLAY)".into());
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        return Some(
+            "Wayland Linux session does not support window-scoped capture; unset WAYLAND_DISPLAY and run under X11 (DISPLAY) with xdotool + import/maim".into(),
+        );
+    }
+    if !std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        return Some("headless Linux environment (no X11 DISPLAY)".into());
+    }
+    if !command_available("xdotool") {
+        return Some("Linux window-scoped UI capture requires `xdotool` on PATH".into());
+    }
+    if !command_available("import") && !command_available("maim") {
+        return Some(
+            "Linux window-scoped UI capture requires ImageMagick `import` or `maim` on PATH".into(),
+        );
     }
     None
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn command_available(bin: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            let candidate = dir.join(bin);
+            candidate
+                .metadata()
+                .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        })
+    })
 }
 
 #[cfg(windows)]
@@ -487,8 +490,8 @@ fn find_main_window_for_pid(target_pid: u32) -> Option<WindowHandle> {
 fn capture_window_png(hwnd_raw: WindowHandle, out_path: &Path) -> Result<()> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SRCCOPY, SelectObject,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
     };
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -548,52 +551,29 @@ fn capture_window_png(hwnd_raw: WindowHandle, out_path: &Path) -> Result<()> {
         let pixel_bytes = (width as usize) * (height as usize) * 4;
         std::ptr::write_bytes(bits as *mut u8, 0, pixel_bytes);
 
-        // PW_RENDERFULLCONTENT = 2 captures DirectX / DirectComposition GPUI surfaces.
+        // PW_RENDERFULLCONTENT = 2 captures DirectX / DirectComposition GPUI surfaces
+        // directly from Surf's window without ever falling back to desktop BitBlt
+        // (which could mask a blank GPUI surface with overlapping desktop windows).
         let printed = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
-        let mut bgra = std::slice::from_raw_parts(bits as *const u8, pixel_bytes).to_vec();
-
-        // Fallback to desktop BitBlt if PrintWindow failed or returned a uniform black buffer.
-        if !printed || is_uniform_bgra(&bgra, width, height) {
-            let _ = BitBlt(
-                mem_dc,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                Some(screen_dc),
-                rect.left,
-                rect.top,
-                SRCCOPY,
-            );
-            bgra.copy_from_slice(std::slice::from_raw_parts(bits as *const u8, pixel_bytes));
-        }
+        let bgra = if printed {
+            std::slice::from_raw_parts(bits as *const u8, pixel_bytes).to_vec()
+        } else {
+            Vec::new()
+        };
 
         SelectObject(mem_dc, prev);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(mem_dc);
         ReleaseDC(None, screen_dc);
 
+        if !printed {
+            bail!("PrintWindow(PW_RENDERFULLCONTENT) failed for HWND {hwnd_raw:#x}");
+        }
+
         bgra_to_rgb(&bgra)
     };
 
     write_rgb_png(out_path, width, height, &rgb)
-}
-
-#[cfg(windows)]
-fn is_uniform_bgra(bgra: &[u8], width: u32, height: u32) -> bool {
-    let total = (width as usize).saturating_mul(height as usize);
-    if total == 0 || bgra.len() < total * 4 {
-        return true;
-    }
-    let stride = (total / 1024).max(1);
-    let first = &bgra[0..3];
-    for px in (0..total).step_by(stride) {
-        let off = px * 4;
-        if &bgra[off..off + 3] != first {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(windows)]
@@ -608,7 +588,7 @@ fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-fn request_clean_close(hwnd_raw: WindowHandle, _pid: u32) -> Result<CloseKind> {
+fn request_clean_close(hwnd_raw: WindowHandle, _pid: u32) -> Result<()> {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
@@ -617,7 +597,7 @@ fn request_clean_close(hwnd_raw: WindowHandle, _pid: u32) -> Result<CloseKind> {
         PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))
             .context("PostMessageW(WM_CLOSE) failed")?;
     }
-    Ok(CloseKind::Graceful)
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -684,41 +664,31 @@ fn capture_window_png(window_id: WindowHandle, out_path: &Path) -> Result<()> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn wait_for_window(child: &mut Child, pid: u32, timeout: Duration) -> Result<WindowHandle> {
-    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-    let mut try_xdotool = !is_wayland && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-    let wait = if try_xdotool {
-        timeout
-    } else {
-        timeout.min(Duration::from_millis(800))
-    };
-    let deadline = Instant::now() + wait;
-    let fallback_deadline = Instant::now() + timeout.min(Duration::from_millis(800));
-    while Instant::now() < deadline {
+    let deadline = Instant::now() + timeout;
+    loop {
         if let Some(status) = child.try_wait().context("poll surf during startup")? {
             let stderr = drain_stderr(child);
-            bail!("surf exited ({status}) during startup: {stderr}");
+            bail!("surf exited ({status}) before opening a window: {stderr}");
         }
-        if try_xdotool {
-            match find_x11_window_id(pid) {
-                Ok(Some(wid)) => return Ok(wid),
-                Ok(None) => {}
-                Err(()) => try_xdotool = false,
-            }
+        if let Some(wid) = find_x11_window_id(pid)? {
+            return Ok(wid);
         }
-        if !try_xdotool && Instant::now() >= fallback_deadline {
-            break;
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out after {:.1}s waiting for Surf X11 window (pid {pid})",
+                timeout.as_secs_f64()
+            );
         }
         std::thread::sleep(Duration::from_millis(80));
     }
-    Ok(0)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn find_x11_window_id(pid: u32) -> std::result::Result<Option<WindowHandle>, ()> {
+fn find_x11_window_id(pid: u32) -> Result<Option<WindowHandle>> {
     let out = Command::new("xdotool")
         .args(["search", "--onlyvisible", "--pid", &pid.to_string()])
         .output()
-        .map_err(|_| ())?;
+        .context("run `xdotool search`")?;
     if !out.status.success() {
         return Ok(None);
     }
@@ -729,16 +699,12 @@ fn find_x11_window_id(pid: u32) -> std::result::Result<Option<WindowHandle>, ()>
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn capture_window_png(_window_id: WindowHandle, out_path: &Path) -> Result<()> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
-        let status = Command::new("grim").arg(out_path).status();
-        if let Ok(s) = status
-            && s.success()
-        {
-            return Ok(());
-        }
-    }
-    for (tool, args) in [("import", vec!["-window", "root"]), ("scrot", vec!["-o"])] {
+fn capture_window_png(window_id: WindowHandle, out_path: &Path) -> Result<()> {
+    let wid_str = window_id.to_string();
+    for (tool, args) in [
+        ("import", vec!["-window", wid_str.as_str()]),
+        ("maim", vec!["-i", wid_str.as_str()]),
+    ] {
         let mut cmd = Command::new(tool);
         cmd.args(&args).arg(out_path);
         if let Ok(status) = cmd.status()
@@ -747,67 +713,55 @@ fn capture_window_png(_window_id: WindowHandle, out_path: &Path) -> Result<()> {
             return Ok(());
         }
     }
-    bail!("no Linux screenshot tool succeeded (install `grim`, ImageMagick `import`, or `scrot`)")
+    bail!("failed to capture X11 window {window_id} (install ImageMagick `import` or `maim`)")
 }
 
 #[cfg(target_os = "macos")]
-fn request_clean_close(_window_id: WindowHandle, pid: u32) -> Result<CloseKind> {
+fn request_clean_close(_window_id: WindowHandle, pid: u32) -> Result<()> {
     let script = format!(
         "import AppKit\n\
          if let app = NSRunningApplication(processIdentifier: {pid}), app.terminate() {{\n\
            print(\"ok\")\n\
          }}"
     );
-    if let Ok(out) = Command::new("swift").arg("-e").arg(script).output()
-        && out.status.success()
-        && String::from_utf8_lossy(&out.stdout).trim() == "ok"
-    {
-        return Ok(CloseKind::Graceful);
+    let out = Command::new("swift")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .context("run swift NSRunningApplication.terminate()")?;
+    if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok" {
+        return Ok(());
     }
-    send_sigterm(pid)
+    bail!(
+        "NSRunningApplication.terminate() failed for pid {pid}: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn request_clean_close(window_id: WindowHandle, pid: u32) -> Result<CloseKind> {
-    let target = if window_id != 0 {
-        Some(window_id)
-    } else {
-        find_x11_window_id(pid).ok().flatten()
-    };
-    if let Some(wid) = target {
-        let hex_wid = format!("0x{wid:x}");
-        if let Ok(status) = Command::new("wmctrl")
-            .args(["-i", "-c", &hex_wid])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            && status.success()
-        {
-            return Ok(CloseKind::Graceful);
-        }
-        if let Ok(status) = Command::new("xdotool")
-            .args(["windowquit", &wid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            && status.success()
-        {
-            return Ok(CloseKind::Graceful);
-        }
+fn request_clean_close(window_id: WindowHandle, _pid: u32) -> Result<()> {
+    let hex_wid = format!("0x{window_id:x}");
+    if let Ok(status) = Command::new("wmctrl")
+        .args(["-i", "-c", &hex_wid])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        && status.success()
+    {
+        return Ok(());
     }
-    send_sigterm(pid)
-}
-
-#[cfg(unix)]
-fn send_sigterm(pid: u32) -> Result<CloseKind> {
-    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    if rc != 0 {
-        bail!(
-            "SIGTERM to pid {pid} failed: {}",
-            std::io::Error::last_os_error()
-        );
+    if let Ok(status) = Command::new("xdotool")
+        .args(["windowquit", &window_id.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        && status.success()
+    {
+        return Ok(());
     }
-    Ok(CloseKind::Signal(libc::SIGTERM))
+    bail!(
+        "failed to send graceful X11 close to window {window_id} (`wmctrl -i -c` and `xdotool windowquit` both failed)"
+    )
 }
 
 /// Force-terminate a process by OS PID (used by Stage 3 plugin crash recovery).
@@ -898,19 +852,5 @@ mod tests {
         assert!(out.ends_with("..."));
         assert_eq!(out.chars().count(), 403);
         assert_eq!(truncate_chars("short · ⌘", 400), "short · ⌘");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn exit_status_is_clean_accepts_expected_sigterm_only() {
-        use std::os::unix::process::ExitStatusExt;
-        let term = std::process::ExitStatus::from_raw(libc::SIGTERM);
-        let kill = std::process::ExitStatus::from_raw(libc::SIGKILL);
-        assert!(exit_status_is_clean(term, CloseKind::Signal(libc::SIGTERM)));
-        assert!(!exit_status_is_clean(term, CloseKind::Graceful));
-        assert!(!exit_status_is_clean(
-            kill,
-            CloseKind::Signal(libc::SIGTERM)
-        ));
     }
 }

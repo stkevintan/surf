@@ -123,40 +123,61 @@ fn run_one_plugin(
     // 1. Load & ping.
     let load_start = Instant::now();
     let mut client = match VstClient::load(plugin, SAMPLE_RATE, state) {
-        Ok(mut client) => match client.ping() {
-            Ok(()) => {
-                out.push(CaseResult {
-                    id: format!("{prefix}.load_and_ping"),
-                    stage: "plugin".into(),
-                    status: CaseStatus::Pass,
-                    duration_ms: load_start.elapsed().as_millis() as u64,
-                    detail: format!(
-                        "loaded '{}' (helper pid {}) and ping OK{}",
-                        client.name,
-                        client.pid(),
-                        if state.is_some() {
-                            " with preset state"
-                        } else {
-                            ""
-                        }
-                    ),
-                    artifact: None,
-                });
-                client
-            }
-            Err(err) => {
+        Ok(mut client) => {
+            if let Some(state_path) = state
+                && !client.state_restored()
+            {
                 out.push(CaseResult {
                     id: format!("{prefix}.load_and_ping"),
                     stage: "plugin".into(),
                     status: CaseStatus::Fail,
                     duration_ms: load_start.elapsed().as_millis() as u64,
-                    detail: format!("loaded '{}' but ping failed: {err:#}", client.name),
+                    detail: format!(
+                        "loaded '{}' (helper pid {}) but preset state restore failed for {}",
+                        client.name,
+                        client.pid(),
+                        state_path.display()
+                    ),
                     artifact: None,
                 });
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return;
             }
-        },
+            match client.ping() {
+                Ok(()) => {
+                    out.push(CaseResult {
+                        id: format!("{prefix}.load_and_ping"),
+                        stage: "plugin".into(),
+                        status: CaseStatus::Pass,
+                        duration_ms: load_start.elapsed().as_millis() as u64,
+                        detail: format!(
+                            "loaded '{}' (helper pid {}) and ping OK{}",
+                            client.name,
+                            client.pid(),
+                            if state.is_some() {
+                                " with preset state"
+                            } else {
+                                ""
+                            }
+                        ),
+                        artifact: None,
+                    });
+                    client
+                }
+                Err(err) => {
+                    out.push(CaseResult {
+                        id: format!("{prefix}.load_and_ping"),
+                        stage: "plugin".into(),
+                        status: CaseStatus::Fail,
+                        duration_ms: load_start.elapsed().as_millis() as u64,
+                        detail: format!("loaded '{}' but ping failed: {err:#}", client.name),
+                        artifact: None,
+                    });
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return;
+                }
+            }
+        }
         Err(err) => {
             out.push(CaseResult {
                 id: format!("{prefix}.load_and_ping"),
@@ -174,13 +195,13 @@ fn run_one_plugin(
     // 2. Live SHM audio peak & heartbeat.
     let live_start = Instant::now();
     match run_live_audio_check(&mut client, cfg.allow_silence) {
-        Ok((peak, alive)) => out.push(CaseResult {
+        Ok((peak, beats_delta)) => out.push(CaseResult {
             id: format!("{prefix}.live_audio"),
             stage: "plugin".into(),
             status: CaseStatus::Pass,
             duration_ms: live_start.elapsed().as_millis() as u64,
             detail: format!(
-                "peak={:.4} ({:.1}%), helper alive={alive}{}",
+                "peak={:.4} ({:.1}%), heartbeat +{beats_delta} beats{}",
                 peak,
                 peak * 100.0,
                 if peak < SILENCE_FLOOR && cfg.allow_silence {
@@ -317,7 +338,8 @@ fn run_one_plugin(
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
-fn run_live_audio_check(client: &mut VstClient, allow_silence: bool) -> Result<(f32, bool)> {
+fn run_live_audio_check(client: &mut VstClient, allow_silence: bool) -> Result<(f32, u64)> {
+    let beats_before = client.heartbeat_count();
     let mut inst = client.instrument();
     let mut buf = vec![0.0f32; BLOCK_FRAMES * 2];
 
@@ -346,29 +368,38 @@ fn run_live_audio_check(client: &mut VstClient, allow_silence: bool) -> Result<(
         std::thread::sleep(Duration::from_millis(2));
     }
 
+    let beats_after = client.heartbeat_count();
     let alive = client.is_alive();
     if !alive {
         bail!("helper died or heartbeat stalled during live SHM playback");
+    }
+    if beats_after <= beats_before {
+        bail!(
+            "helper audio heartbeat did not advance during live SHM playback (before={beats_before}, after={beats_after})"
+        );
     }
     if !allow_silence && peak < SILENCE_FLOOR {
         bail!(
             "live audio silent (peak={peak:.4} < {SILENCE_FLOOR}); pass --state <file> with a loaded patch or --allow-silence for empty sampler racks"
         );
     }
-    Ok((peak, alive))
+    Ok((peak, beats_after - beats_before))
 }
 
 fn run_editor_lifecycle_check(client: &mut VstClient) -> Result<String> {
     client.open_editor().context("open_editor")?;
     std::thread::sleep(Duration::from_millis(1200));
-    let opened = client.editor_open();
+    if !client.editor_open() {
+        bail!("plugin editor closed immediately after open_editor (editor_open() == false)");
+    }
     client.ping().context("ping while editor is open")?;
+    if !client.editor_open() {
+        bail!("plugin editor closed during open-editor ping (editor_open() == false)");
+    }
     client.close_editor().context("close_editor")?;
     std::thread::sleep(Duration::from_millis(200));
     client.ping().context("ping after editor closed")?;
-    Ok(format!(
-        "open_editor (reported_open={opened}) -> ping -> close_editor -> ping OK"
-    ))
+    Ok("open_editor (verified open) -> ping -> close_editor -> ping OK".into())
 }
 
 fn run_state_roundtrip_check(
@@ -387,6 +418,12 @@ fn run_state_roundtrip_check(
     }
     let mut reloaded = VstClient::load(plugin, SAMPLE_RATE, Some(state_path))
         .context("reload plugin with saved state")?;
+    if !reloaded.state_restored() {
+        bail!(
+            "reloaded helper did not confirm startup state restoration for {}",
+            state_path.display()
+        );
+    }
     reloaded.ping().context("ping reloaded helper")?;
     Ok(bytes)
 }
@@ -450,13 +487,14 @@ fn run_wav_render_check(
     if sample_count == 0 {
         bail!("rendered WAV contains 0 samples");
     }
-    let peak = reported_peak.max(measured_peak);
-    if !allow_silence && peak < SILENCE_FLOOR {
+    // Judge the WAV artifact strictly by the independently decoded samples so a
+    // helper-reported peak cannot mask a silent output file.
+    if !allow_silence && measured_peak < SILENCE_FLOOR {
         bail!(
-            "rendered WAV silent (peak={peak:.4} < {SILENCE_FLOOR}); pass --state <file> or --allow-silence"
+            "rendered WAV silent (decoded_peak={measured_peak:.4} < {SILENCE_FLOOR}, helper_reported_peak={reported_peak:.4}); pass --state <file> or --allow-silence"
         );
     }
-    Ok((rendered_secs, peak, sample_count))
+    Ok((rendered_secs, measured_peak, sample_count))
 }
 
 fn run_session_multi_track_and_crash_check(

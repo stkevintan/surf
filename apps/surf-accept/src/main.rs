@@ -184,7 +184,14 @@ fn run() -> Result<bool> {
     args.state_path = args.state_path.as_deref().map(absolutize);
     args.scan_dirs = args.scan_dirs.iter().map(|p| absolutize(p)).collect();
 
+    if let Some(state_path) = args.state_path.as_deref() {
+        validate_state_file(state_path)?;
+    }
+
     let surf_bin = resolve_surf_bin(args.surf_bin.as_deref())?;
+    // Pin out-of-process VST helper resolution to the binary beside `--surf-bin`
+    // so both standalone `VstClient::load` and `Session` test the same release.
+    surf_plugin::client::set_helper_path_override(Some(helper_beside_surf(&surf_bin)));
     let mut cases = Vec::new();
 
     // Stage 1: Binary health (`--version`, `--self-check`) + hardware survey.
@@ -502,6 +509,27 @@ fn survey_midi_ports() -> (Vec<String>, CaseResult) {
     )
 }
 
+fn helper_beside_surf(surf_bin: &Path) -> PathBuf {
+    let helper_name = if cfg!(windows) {
+        "surf-vst-host.exe"
+    } else {
+        "surf-vst-host"
+    };
+    surf_bin
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(helper_name)
+}
+
+fn validate_state_file(path: &Path) -> Result<()> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("--state file is missing or unreadable: {}", path.display()))?;
+    if bytes.is_empty() {
+        bail!("--state file is empty: {}", path.display());
+    }
+    Ok(())
+}
+
 fn detect_hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -572,6 +600,40 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn validate_state_file_rejects_missing_and_empty_files() {
+        let dir =
+            std::env::temp_dir().join(format!("surf-accept-state-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("does-not-exist.vststate");
+        assert!(validate_state_file(&missing).is_err());
+
+        let empty = dir.join("empty.vststate");
+        fs::write(&empty, []).unwrap();
+        assert!(validate_state_file(&empty).is_err());
+
+        let ok = dir.join("ok.vststate");
+        fs::write(&ok, b"vst3-state-bytes").unwrap();
+        assert!(validate_state_file(&ok).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_beside_surf_targets_selected_binary_directory() {
+        let surf = PathBuf::from("/opt/surf-release/surf");
+        let helper = helper_beside_surf(&surf);
+        assert_eq!(helper.parent(), surf.parent());
+        let expected = if cfg!(windows) {
+            "surf-vst-host.exe"
+        } else {
+            "surf-vst-host"
+        };
+        assert_eq!(helper.file_name().unwrap(), expected);
     }
 
     #[test]

@@ -151,6 +151,14 @@ impl Backend {
         }
     }
 
+    fn state_restored(&self) -> bool {
+        match self {
+            Self::Vst3(v) => v.state_restored,
+            Self::Vst2(v) => v.state_restored,
+            Self::Test(v) => v.state_restored,
+        }
+    }
+
     fn instrument(&self) -> Box<dyn Instrument> {
         match self {
             Self::Vst3(v) => Box::new(v.instrument()),
@@ -262,6 +270,7 @@ fn main() -> Result<()> {
     };
     eprintln!("helper: plugin loaded: {}", backend.name());
     let name = backend.name().to_string();
+    let state_restored = backend.state_restored();
     map.set_helper_alive(true);
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -274,7 +283,14 @@ fn main() -> Result<()> {
         .spawn(move || audio_loop(instrument, audio_map, audio_stop))
         .context("could not spawn helper audio thread")?;
 
-    send_event(&mut out, &HelperEvent::Ready { name, sample_rate })?;
+    send_event(
+        &mut out,
+        &HelperEvent::Ready {
+            name,
+            sample_rate,
+            state_restored,
+        },
+    )?;
 
     let (tx, rx) = channel();
     std::thread::Builder::new()
