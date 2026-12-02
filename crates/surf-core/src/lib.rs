@@ -10,6 +10,7 @@
 
 pub mod document;
 pub mod edit;
+pub mod gm;
 pub mod project;
 pub mod recorder;
 pub mod song;

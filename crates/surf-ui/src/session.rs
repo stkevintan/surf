@@ -8,20 +8,23 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
 use surf_audio::render::{
     RenderOptions, RenderStats, mix_stems, render_timeline_to_wav, render_with_instrument,
 };
-use surf_audio::soundfont::{self, SoundFontBank, SoundFontEntry, is_soundfont_path};
+use surf_audio::soundfont::{
+    self, DEFAULT_GM_SOUNDFONT, DownloadProgress, SoundFontBank, SoundFontEntry, is_soundfont_path,
+};
 use surf_audio::{AudioEngine, Command, EngineStatus, Instrument, OutputEvent, Synth};
 use surf_core::document::{self, Document};
 use surf_core::edit::{Edit, History, TrackField};
-use surf_core::project::{ControlEvent, Id, Project};
+use surf_core::gm;
+use surf_core::project::{ControlEvent, Id, Project, Track};
 use surf_core::recorder::Recorder;
-use surf_core::song::{CC_SUSTAIN, RecordedNote, RecordedTake, Song, Timeline};
+use surf_core::song::{CC_SUSTAIN, DRUM_CHANNEL, RecordedNote, RecordedTake, Song, Timeline};
 use surf_midi::{LiveEvent, MidiHub, NoteSink, PortChange};
 use surf_plugin::client::{RenderNote, helper_log_path};
 use surf_plugin::protocol::RenderControl;
@@ -64,6 +67,24 @@ pub enum SaveOutcome {
     /// the save was in flight.
     SavedWithPendingEdits,
     Failed,
+}
+
+/// Progress/status of the optional on-demand download of Surf's default GM
+/// SoundFont (`A320U.sf2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SoundFontDownloadState {
+    #[default]
+    Idle,
+    Downloading {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Failed(String),
+}
+
+enum SoundFontDownloadEvent {
+    Progress(DownloadProgress),
+    Done(anyhow::Result<PathBuf>),
 }
 
 /// A transport command whose result the status bar reports.
@@ -216,6 +237,10 @@ pub struct Session {
     sf_load_seq: u64,
     sf_load_tx: Sender<SoundFontLoadDone>,
     sf_load_rx: Receiver<SoundFontLoadDone>,
+    /// On-demand download state for the default GM SoundFont (`A320U.sf2`).
+    pub default_sf_download: SoundFontDownloadState,
+    sf_download_rx: Option<Receiver<SoundFontDownloadEvent>>,
+    sf_download_cancel: Option<Arc<AtomicBool>>,
     /// Hosts currently parking state / shutting down on their worker threads,
     /// keyed by plugin path so a reload (e.g. Undo) or save waits for every
     /// pending retirement barrier on that path without newer retirements
@@ -365,6 +390,9 @@ impl Session {
             sf_load_seq: 0,
             sf_load_tx,
             sf_load_rx,
+            default_sf_download: SoundFontDownloadState::Idle,
+            sf_download_rx: None,
+            sf_download_cancel: None,
             retiring_hosts: BTreeMap::new(),
             parked_files: BTreeMap::new(),
             pending_open: None,
@@ -396,10 +424,12 @@ impl Session {
             engine,
         };
         session.sync_instruments();
-        if auto_discover_soundfonts
-            && let Some(default_sf2) = soundfont::default_soundfont_path(&session.soundfont_scan)
-        {
-            session.spawn_default_soundfont_load(default_sf2);
+        if auto_discover_soundfonts {
+            if let Some(default_sf2) = soundfont::default_soundfont_path(&session.soundfont_scan) {
+                session.spawn_default_soundfont_load(default_sf2);
+            } else if soundfont::auto_download_enabled() {
+                session.start_default_soundfont_download();
+            }
         }
         session
     }
@@ -646,6 +676,7 @@ impl Session {
         }
         self.project = project;
         self.save_gen += 1;
+        self.rack.sent_program.clear();
         self.editors_open_during_save.clear();
         self.pending_open = None;
         for pending in self.loading_plugins.values_mut() {
@@ -738,6 +769,133 @@ impl Session {
         self.soundfonts.get(path).map(SoundFontBank::name)
     }
 
+    /// Loaded SoundFont bank backing Surf's default GM instrument, if any.
+    pub fn default_soundfont(&self) -> Option<&SoundFontBank> {
+        self.default_soundfont.as_ref()
+    }
+
+    /// Loaded SoundFont bank for an explicit `.sf2` path, if cached.
+    pub fn soundfont_bank(&self, path: &Path) -> Option<&SoundFontBank> {
+        self.soundfonts.get(path)
+    }
+
+    /// Loaded SoundFont bank backing `track` (either its explicit `.sf2` or
+    /// Surf's default GM SoundFont when `track.instrument` is `None`).
+    pub fn active_soundfont_bank(&self, track: &Track) -> Option<&SoundFontBank> {
+        match &track.instrument {
+            Some(path) if is_soundfont_path(path) => self.soundfonts.get(path),
+            None => self.default_soundfont.as_ref(),
+            Some(_) => None,
+        }
+    }
+
+    /// Resolved preset/program label for a SoundFont or default GM track.
+    /// Returns `None` for VST plugins or for the built-in synth on default
+    /// piano `(channel != 9, bank == 0, program == 0)`.
+    pub fn track_preset_name(&self, track: &Track) -> Option<String> {
+        if let Some(path) = &track.instrument
+            && !is_soundfont_path(path)
+        {
+            return None;
+        }
+        if let Some(bank) = self.active_soundfont_bank(track) {
+            if let Some(name) = bank.preset_name(track.channel, track.bank, track.program) {
+                return Some(name.to_string());
+            }
+            return Some(gm::program_name(track.channel, track.program).to_string());
+        }
+        if track.channel == DRUM_CHANNEL || track.program != 0 || track.bank != 0 {
+            return Some(gm::program_name(track.channel, track.program).to_string());
+        }
+        None
+    }
+
+    /// Start downloading Surf's default GM SoundFont (`A320U.sf2`) on a
+    /// background worker thread with SHA-256 verification and progress updates.
+    pub fn start_default_soundfont_download(&mut self) {
+        if self.sf_download_rx.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.sf_download_rx = Some(rx);
+        self.sf_download_cancel = Some(cancel);
+        self.default_sf_download = SoundFontDownloadState::Downloading {
+            downloaded_bytes: 0,
+            total_bytes: Some(DEFAULT_GM_SOUNDFONT.expected_bytes),
+        };
+        self.status = format!(
+            "Downloading {} ({:.1} MB)…",
+            DEFAULT_GM_SOUNDFONT.display_name,
+            DEFAULT_GM_SOUNDFONT.expected_bytes as f64 / (1024.0 * 1024.0)
+        );
+        std::thread::spawn(move || {
+            let tx_progress = tx.clone();
+            let result = soundfont::download_default_soundfont(Some(&cancel_worker), |progress| {
+                let _ = tx_progress.send(SoundFontDownloadEvent::Progress(progress));
+            });
+            let _ = tx.send(SoundFontDownloadEvent::Done(result));
+        });
+    }
+
+    /// Cancel an in-flight default SoundFont download.
+    pub fn cancel_default_soundfont_download(&mut self) {
+        if let Some(cancel) = self.sf_download_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.sf_download_rx = None;
+        self.default_sf_download = SoundFontDownloadState::Idle;
+        self.status = "A320U SoundFont download cancelled · using built-in piano".to_string();
+    }
+
+    fn poll_soundfont_download(&mut self) {
+        let Some(rx) = self.sf_download_rx.take() else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(SoundFontDownloadEvent::Progress(p)) => {
+                    self.default_sf_download = SoundFontDownloadState::Downloading {
+                        downloaded_bytes: p.downloaded_bytes,
+                        total_bytes: p.total_bytes,
+                    };
+                }
+                Ok(SoundFontDownloadEvent::Done(Ok(path))) => {
+                    self.sf_download_cancel = None;
+                    self.default_sf_download = SoundFontDownloadState::Idle;
+                    self.soundfont_scan = soundfont::scan_soundfonts();
+                    self.spawn_default_soundfont_load(path);
+                    self.status = format!("Loading {}…", DEFAULT_GM_SOUNDFONT.display_name);
+                    return;
+                }
+                Ok(SoundFontDownloadEvent::Done(Err(err))) => {
+                    self.sf_download_cancel = None;
+                    let msg = format!("{err:#}");
+                    self.default_sf_download = SoundFontDownloadState::Failed(msg.clone());
+                    self.status = format!("A320U download failed ({msg}) · using built-in piano");
+                    return;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.sf_download_rx = Some(rx);
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.sf_download_cancel = None;
+                    if matches!(
+                        self.default_sf_download,
+                        SoundFontDownloadState::Downloading { .. }
+                    ) {
+                        self.default_sf_download = SoundFontDownloadState::Failed(
+                            "download worker stopped unexpectedly".to_string(),
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     /// Set or clear the default sampled piano SoundFont and immediately update
     /// slot 0 plus every active built-in piano slot to match.
     pub fn set_default_soundfont(&mut self, bank: Option<SoundFontBank>) {
@@ -784,12 +942,17 @@ impl Session {
         let sample_rate = self.audio.sample_rate();
         self.audio
             .set_slot(0, Some(self.build_piano_instrument(sample_rate)));
+        self.rack.sent_program.retain(|(s, _), _| *s != 0);
         for slot in 1..self.rack.slots.len() {
             if matches!(self.rack.slots[slot], Some(Source::Piano(_))) {
                 self.audio
                     .set_slot(slot as u8, Some(self.build_piano_instrument(sample_rate)));
+                self.rack
+                    .sent_program
+                    .retain(|(s, _), _| *s as usize != slot);
             }
         }
+        self.send_plan();
     }
 
     /// Number of wanted plugins currently loading in the background.
@@ -940,6 +1103,9 @@ impl Session {
                 self.record_retiring(path, done);
             }
             self.rack.sent_cc7.retain(|(s, _), _| *s as usize != slot);
+            self.rack
+                .sent_program
+                .retain(|(s, _), _| *s as usize != slot);
         }
 
         // Kick off background loads for any wanted plugins or SoundFonts first
@@ -996,6 +1162,7 @@ impl Session {
                         Ok(inst) => {
                             self.audio.set_slot(slot, Some(Box::new(inst)));
                             self.rack.slots[slot as usize] = Some(source);
+                            self.rack.sent_program.retain(|(s, _), _| *s != slot);
                         }
                         Err(err) => {
                             self.rack.failed.insert(path.clone());
@@ -1012,6 +1179,7 @@ impl Session {
                     self.audio
                         .set_slot(slot, Some(self.build_piano_instrument(sample_rate)));
                     self.rack.slots[slot as usize] = Some(source);
+                    self.rack.sent_program.retain(|(s, _), _| *s != slot);
                 }
                 Source::Plugin(_) => {}
             }
@@ -1056,6 +1224,21 @@ impl Session {
                     channel,
                     controller: 7,
                     value,
+                });
+            }
+        }
+        for (slot, channel, bank, program) in plan.programs {
+            if self
+                .rack
+                .sent_program
+                .insert((slot, channel), (bank, program))
+                != Some((bank, program))
+            {
+                self.audio.send(Command::ProgramChange {
+                    slot,
+                    channel,
+                    bank,
+                    program,
                 });
             }
         }
@@ -1857,6 +2040,7 @@ impl Session {
             self.record_retiring(host.path, sig);
         }
         self.rack.sent_cc7.clear();
+        self.rack.sent_program.clear();
         self.rack.failed.clear();
         self.project_states = doc.plugin_states;
         self.project = doc.project;
@@ -2122,7 +2306,13 @@ impl Session {
                             .cloned(),
                         Some(Source::Plugin(_)) => None,
                     };
-                    pianos.push((stem, timeline, gain_of(slot), bank));
+                    let programs: Vec<(u8, u8, u8)> = plan
+                        .programs
+                        .iter()
+                        .filter(|(s, _, _, _)| *s == slot)
+                        .map(|&(_, ch, bk, prog)| (ch, bk, prog))
+                        .collect();
+                    pianos.push((stem, timeline, gain_of(slot), bank, programs));
                 }
             }
         }
@@ -2172,10 +2362,13 @@ impl Session {
                     if !pianos.is_empty() {
                         let _ = tx.send(RenderEvent::Status("Rendering WAV…".to_string()));
                     }
-                    for (stem, timeline, gain, bank) in pianos {
+                    for (stem, timeline, gain, bank, programs) in pianos {
                         match bank {
                             Some(bank) => {
                                 let mut inst = bank.instantiate(sample_rate)?;
+                                for (channel, sf_bank, program) in programs {
+                                    inst.select_preset(channel, sf_bank, program);
+                                }
                                 render_with_instrument(&timeline, &mut inst, &stem, &options)?;
                             }
                             None => {
@@ -2503,7 +2696,7 @@ impl Session {
         self.status = format!("Loading {}…", plugin_label(&path));
     }
 
-    pub fn set_instrument(&mut self, track: Id, instrument: Option<PathBuf>) {
+    fn clear_pending_instrument_assignments(&mut self, track: Id) {
         // Explicit instrument changes supersede any in-flight `load_vst_path`
         // or `load_soundfont_path` assignment targeting this track.
         for pending in self.loading_plugins.values_mut() {
@@ -2513,6 +2706,10 @@ impl Session {
             pending.assign_tracks.retain(|&id| id != track);
         }
         self.pump_soundfont_loads();
+    }
+
+    pub fn set_instrument(&mut self, track: Id, instrument: Option<PathBuf>) {
+        self.clear_pending_instrument_assignments(track);
         let same = self
             .project
             .track(track)
@@ -2649,14 +2846,317 @@ impl Session {
         }
     }
 
-    /// Put the selected track back on the default piano (sampled SoundFont if
-    /// installed, else the built-in synth).
+    /// Put the selected track back on the default piano (GM SoundFont if
+    /// installed, else the built-in synth) on program 0.
     pub fn unload_vst(&mut self) {
         if let Some(track) = self.instrument_track() {
-            self.set_instrument(track, None);
+            self.clear_pending_instrument_assignments(track);
+            let Some(t) = self.project.track(track) else {
+                return;
+            };
+            let mut edits = Vec::new();
+            if t.instrument.is_some() {
+                edits.push(Edit::SetTrack {
+                    track,
+                    field: TrackField::Instrument(None),
+                });
+            }
+            if t.channel == DRUM_CHANNEL {
+                edits.push(Edit::SetTrack {
+                    track,
+                    field: TrackField::Channel(0),
+                });
+            }
+            if t.bank != 0 || t.program != 0 {
+                edits.push(Edit::SetTrack {
+                    track,
+                    field: TrackField::Program {
+                        bank: 0,
+                        program: 0,
+                    },
+                });
+            }
+            if !edits.is_empty() {
+                let edit = if edits.len() == 1 {
+                    edits.remove(0)
+                } else {
+                    Edit::Batch(edits)
+                };
+                self.apply("Change Instrument", edit);
+            }
             self.status = match self.default_soundfont_name() {
-                Some(name) => format!("Using sampled piano ({name})"),
+                Some(name) => format!("Using Acoustic Grand Piano ({name})"),
                 None => "Using built-in piano".to_string(),
+            };
+        }
+    }
+
+    /// Assign a melodic General MIDI instrument (`0..=127`) to the active
+    /// track, using Surf's default GM SoundFont (`A320U.sf2`).
+    pub fn select_gm_instrument(&mut self, program: u8) {
+        let Some(track) = self.instrument_track() else {
+            return;
+        };
+        self.clear_pending_instrument_assignments(track);
+        let Some(t) = self.project.track(track) else {
+            return;
+        };
+        let program = program & 0x7f;
+        let mut edits = Vec::new();
+        if t.instrument.is_some() {
+            edits.push(Edit::SetTrack {
+                track,
+                field: TrackField::Instrument(None),
+            });
+        }
+        if t.channel == DRUM_CHANNEL {
+            edits.push(Edit::SetTrack {
+                track,
+                field: TrackField::Channel(0),
+            });
+        }
+        if t.bank != 0 || t.program != program {
+            edits.push(Edit::SetTrack {
+                track,
+                field: TrackField::Program { bank: 0, program },
+            });
+        }
+        if !edits.is_empty() {
+            let edit = if edits.len() == 1 {
+                edits.remove(0)
+            } else {
+                Edit::Batch(edits)
+            };
+            self.apply("Change Instrument", edit);
+        }
+        let name = self
+            .default_soundfont
+            .as_ref()
+            .and_then(|b| b.preset_name(0, 0, program))
+            .unwrap_or_else(|| gm::instrument_name(program));
+        self.status = match self.default_soundfont_name() {
+            Some(sf) => format!("GM #{:03} {name} ({sf})", program + 1),
+            None => format!(
+                "GM #{:03} {name} · download A320U for sampled GM sound",
+                program + 1
+            ),
+        };
+    }
+
+    /// Assign a General MIDI drum kit to the active track on MIDI channel 10
+    /// (`DRUM_CHANNEL = 9`).
+    pub fn select_gm_drum_kit(&mut self, program: u8) {
+        let Some(track) = self.instrument_track() else {
+            return;
+        };
+        self.clear_pending_instrument_assignments(track);
+        let Some(t) = self.project.track(track) else {
+            return;
+        };
+        let program = program & 0x7f;
+        let mut edits = Vec::new();
+        if t.instrument.is_some() {
+            edits.push(Edit::SetTrack {
+                track,
+                field: TrackField::Instrument(None),
+            });
+        }
+        if t.channel != DRUM_CHANNEL {
+            edits.push(Edit::SetTrack {
+                track,
+                field: TrackField::Channel(DRUM_CHANNEL),
+            });
+        }
+        if t.bank != 0 || t.program != program {
+            edits.push(Edit::SetTrack {
+                track,
+                field: TrackField::Program { bank: 0, program },
+            });
+        }
+        if !edits.is_empty() {
+            let edit = if edits.len() == 1 {
+                edits.remove(0)
+            } else {
+                Edit::Batch(edits)
+            };
+            self.apply("Change Drum Kit", edit);
+        }
+        let name = self
+            .default_soundfont
+            .as_ref()
+            .and_then(|b| b.preset_name(DRUM_CHANNEL, 0, program))
+            .unwrap_or_else(|| gm::drum_kit_name(program));
+        self.status = match self.default_soundfont_name() {
+            Some(sf) => format!("Drums: {name} ({sf})"),
+            None => format!("Drums: {name} · download A320U for sampled drums"),
+        };
+    }
+
+    /// Assign a specific `(sf_bank, program)` preset from a custom `.sf2` file
+    /// to the active track. Percussion presets (`sf_bank >= 128`) switch the
+    /// track to MIDI channel 10 (`DRUM_CHANNEL`); melodic presets leave channel
+    /// 10 for channel 1 (`0`).
+    pub fn select_soundfont_preset(&mut self, path: &Path, sf_bank: i32, program: i32) {
+        let Some(track) = self.instrument_track() else {
+            return;
+        };
+        self.clear_pending_instrument_assignments(track);
+        let Some(t) = self.project.track(track) else {
+            return;
+        };
+        let is_percussion = sf_bank >= 128;
+        let bank = if is_percussion {
+            (sf_bank - 128).clamp(0, 127) as u8
+        } else {
+            sf_bank.clamp(0, 127) as u8
+        };
+        let program = program.clamp(0, 127) as u8;
+
+        let mut edits = Vec::new();
+        if t.instrument.as_deref() != Some(path) {
+            edits.push(Edit::SetTrack {
+                track,
+                field: TrackField::Instrument(Some(path.to_path_buf())),
+            });
+        }
+        if is_percussion && t.channel != DRUM_CHANNEL {
+            edits.push(Edit::SetTrack {
+                track,
+                field: TrackField::Channel(DRUM_CHANNEL),
+            });
+        } else if !is_percussion && t.channel == DRUM_CHANNEL {
+            edits.push(Edit::SetTrack {
+                track,
+                field: TrackField::Channel(0),
+            });
+        }
+        if t.bank != bank || t.program != program {
+            edits.push(Edit::SetTrack {
+                track,
+                field: TrackField::Program { bank, program },
+            });
+        }
+        if !edits.is_empty() {
+            let edit = if edits.len() == 1 {
+                edits.remove(0)
+            } else {
+                Edit::Batch(edits)
+            };
+            self.apply("Change Preset", edit);
+        }
+        if let Some(sf) = self.soundfonts.get(path) {
+            let ch = if is_percussion { DRUM_CHANNEL } else { 0 };
+            let preset_name = sf
+                .preset_name(ch, bank, program)
+                .unwrap_or_else(|| gm::program_name(ch, program));
+            self.status = format!("{} · {preset_name}", sf.name());
+        } else {
+            self.status = format!("Loading {}…", plugin_label(path));
+        }
+    }
+
+    /// Step a track's GM or SoundFont program forward (`delta > 0`) or backward
+    /// (`delta < 0`). No-op on VST plugin tracks.
+    pub fn step_track_program(&mut self, track: Id, delta: i8) {
+        if delta == 0 {
+            return;
+        }
+        let Some(t) = self.project.track(track) else {
+            return;
+        };
+        if let Some(path) = &t.instrument
+            && !is_soundfont_path(path)
+        {
+            return;
+        }
+        let step_melodic = |cur: u8, d: i8| (cur as i16 + d as i16).rem_euclid(128) as u8;
+        let is_drum = t.channel == DRUM_CHANNEL;
+        let (next_bank, next_program) = if let Some(path) = &t.instrument
+            && let Some(bank) = self.soundfonts.get(path)
+        {
+            let mut presets: Vec<(u8, u8)> = bank
+                .presets()
+                .iter()
+                .filter(|p| (p.bank >= 128) == is_drum && (0..=127).contains(&p.program))
+                .filter_map(|p| {
+                    let b = if p.bank >= 128 { p.bank - 128 } else { p.bank };
+                    if !(0..=127).contains(&b) {
+                        return None;
+                    }
+                    Some((b as u8, p.program as u8))
+                })
+                .collect();
+            presets.sort_unstable();
+            presets.dedup();
+            if presets.is_empty() {
+                if is_drum {
+                    (0, gm::step_drum_kit(t.program, delta as i32))
+                } else {
+                    (0, step_melodic(t.program, delta))
+                }
+            } else {
+                let idx = presets
+                    .iter()
+                    .position(|&(b, p)| b == t.bank && p == t.program)
+                    .unwrap_or(0);
+                let len = presets.len();
+                let next_idx = if delta > 0 {
+                    (idx + 1) % len
+                } else {
+                    (idx + len - 1) % len
+                };
+                presets[next_idx]
+            }
+        } else if is_drum {
+            let mut kits: Vec<u8> = self
+                .default_soundfont
+                .as_ref()
+                .map(|b| {
+                    b.presets()
+                        .iter()
+                        .filter(|p| p.bank == 128 && (0..=127).contains(&p.program))
+                        .map(|p| p.program as u8)
+                        .collect()
+                })
+                .unwrap_or_default();
+            kits.sort_unstable();
+            kits.dedup();
+            if kits.is_empty() {
+                (0, gm::step_drum_kit(t.program, delta as i32))
+            } else {
+                let idx = kits.iter().position(|&p| p == t.program).unwrap_or(0);
+                let len = kits.len();
+                let next_idx = if delta > 0 {
+                    (idx + 1) % len
+                } else {
+                    (idx + len - 1) % len
+                };
+                (0, kits[next_idx])
+            }
+        } else {
+            (0, step_melodic(t.program, delta))
+        };
+
+        if next_bank == t.bank && next_program == t.program {
+            return;
+        }
+        self.apply(
+            "Change Program",
+            Edit::SetTrack {
+                track,
+                field: TrackField::Program {
+                    bank: next_bank,
+                    program: next_program,
+                },
+            },
+        );
+        if let Some(updated) = self.project.track(track)
+            && let Some(label) = self.track_preset_name(updated)
+        {
+            self.status = if is_drum {
+                format!("Drums: {label}")
+            } else {
+                format!("#{:03} {label}", next_program + 1)
             };
         }
     }
@@ -2851,6 +3351,7 @@ impl Session {
             self.load_vst_path_inner(path, true);
         }
         self.poll_plugin_loads();
+        self.poll_soundfont_download();
         self.poll_soundfont_loads();
         self.poll_host_ops();
         self.poll_project_save();
@@ -2936,6 +3437,9 @@ impl Default for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(cancel) = self.sf_download_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         let mut deferred = Vec::new();
         for (path, mut writers) in std::mem::take(&mut self.parked_files) {
             writers.retain(|s| !s.is_done());
@@ -5106,6 +5610,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![],
         });
@@ -5202,6 +5708,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![surf_core::project::Region {
                 id: rid,
@@ -5410,6 +5918,8 @@ mod tests {
                 mute: false,
                 solo: false,
                 instrument: None,
+                bank: 0,
+                program: 0,
                 hand: None,
                 regions: vec![surf_core::project::Region {
                     id: rid,
@@ -5851,5 +6361,136 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_gm_instrument_and_drum_kit_round_trip_with_undo() {
+        let mut s = Session::with_plugin_backend(Arc::new(VstBackend::production()));
+        let t0 = s.project.tracks[0].id;
+        s.set_input_track(Some(t0));
+
+        // Pick GM Violin (#041 -> program 40).
+        s.select_gm_instrument(40);
+        let t = s.project.track(t0).unwrap();
+        assert_eq!(t.instrument, None);
+        assert_eq!(t.channel, 0);
+        assert_eq!(t.bank, 0);
+        assert_eq!(t.program, 40);
+        assert_eq!(s.track_preset_name(t).as_deref(), Some("Violin"));
+
+        // Switch to GM Room Kit on MIDI channel 10 (program 8).
+        s.select_gm_drum_kit(8);
+        let t = s.project.track(t0).unwrap();
+        assert_eq!(t.channel, DRUM_CHANNEL);
+        assert_eq!(t.program, 8);
+        assert_eq!(s.track_preset_name(t).as_deref(), Some("Room Kit"));
+
+        // Switch back to a melodic GM instrument (Trumpet, program 56): leaves channel 10.
+        s.select_gm_instrument(56);
+        let t = s.project.track(t0).unwrap();
+        assert_eq!(t.channel, 0);
+        assert_eq!(t.program, 56);
+
+        // Undo reverts the entire batch (channel + program) in one step.
+        s.undo();
+        let t = s.project.track(t0).unwrap();
+        assert_eq!(t.channel, DRUM_CHANNEL);
+        assert_eq!(t.program, 8);
+
+        s.undo();
+        let t = s.project.track(t0).unwrap();
+        assert_eq!(t.channel, 0);
+        assert_eq!(t.program, 40);
+
+        s.undo();
+        let t = s.project.track(t0).unwrap();
+        assert_eq!(t.channel, 0);
+        assert_eq!(t.program, 0);
+    }
+
+    #[test]
+    fn set_default_soundfont_resends_programs_and_exports_gm_wav() {
+        let dir = std::env::temp_dir().join(format!(
+            "surf-gm-wav-{}",
+            NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sf2 = std::path::absolute(dir.join("SyntheticGM.sf2")).unwrap();
+        std::fs::write(&sf2, soundfont::synthetic_gm_test_sf2()).unwrap();
+        let bank = SoundFontBank::load(&sf2).unwrap();
+
+        let mut s = Session::with_plugin_backend(Arc::new(VstBackend::production()));
+        let t0 = s.project.tracks[0].id;
+        s.set_input_track(Some(t0));
+        // Add a note and select Violin (program 40) BEFORE the default SF2 arrives.
+        let note_id = s.project.alloc();
+        s.project.tracks[0].regions[0]
+            .notes
+            .push(surf_core::project::Note {
+                id: note_id,
+                key: 60,
+                velocity: 100,
+                start: 0,
+                len: 480,
+                hand: None,
+                voice: 0,
+            });
+        s.select_gm_instrument(40);
+
+        // Activating the default GM SoundFont must swap the piano slot AND
+        // re-send program 40 so the newly instantiated SoundFont plays Violin.
+        s.set_default_soundfont(Some(bank));
+        assert_eq!(s.default_soundfont_name(), Some("SyntheticGM"));
+        let sent_violin = s
+            .rack
+            .sent_program
+            .iter()
+            .any(|(&(_, ch), &(bk, prog))| ch == 0 && bk == 0 && prog == 40);
+        assert!(
+            sent_violin,
+            "refresh_piano_slots must resend program 40 to the new SoundFont slot"
+        );
+        assert_eq!(
+            s.track_preset_name(s.project.track(t0).unwrap()).as_deref(),
+            Some("Test Violin")
+        );
+
+        // Export WAV and verify it renders cleanly with the active GM preset.
+        let wav_path = dir.join("violin.wav");
+        s.export_wav_to(wav_path.clone());
+        tick_until(&mut s, |s| !s.rendering);
+        assert!(
+            wav_path.exists() && std::fs::metadata(&wav_path).unwrap().len() > 44,
+            "status: {}",
+            s.status
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_track_program_wraps_melodic_drums_and_ignores_plugins() {
+        let mut s = Session::with_plugin_backend(Arc::new(VstBackend::production()));
+        let t0 = s.project.tracks[0].id;
+        s.set_input_track(Some(t0));
+
+        // Melodic wrap backward from 0 -> 127, forward from 127 -> 0.
+        s.step_track_program(t0, -1);
+        assert_eq!(s.project.track(t0).unwrap().program, 127);
+        s.step_track_program(t0, 1);
+        assert_eq!(s.project.track(t0).unwrap().program, 0);
+
+        // Drum kit stepping cycles known GM kits.
+        s.select_gm_drum_kit(0);
+        s.step_track_program(t0, 1);
+        assert_eq!(s.project.track(t0).unwrap().program, 8);
+        s.step_track_program(t0, -1);
+        assert_eq!(s.project.track(t0).unwrap().program, 0);
+
+        // VST plugin track ignores program stepping.
+        s.set_instrument(t0, Some(PathBuf::from("/fake/MySynth.vst3")));
+        let before = s.project.track(t0).unwrap().program;
+        s.step_track_program(t0, 1);
+        assert_eq!(s.project.track(t0).unwrap().program, before);
     }
 }

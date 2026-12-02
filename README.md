@@ -9,7 +9,7 @@ A desktop MIDI studio written in Rust with [GPUI](https://www.gpui.rs/). Play a 
 - **Live playing**: low-latency MIDI input with sustain pedal support. The computer keyboard works as a piano too.
 - **Playback**: open `.mid` files, with play / pause / seek / loop.
 - **Recording**: capture a take and export it as a Standard MIDI File.
-- **Instruments**: a built-in piano that needs no setup, in-process SoundFont 2 (`.sf2`) sampled instruments (with optional CC0 sampled piano auto-discovery), plus out-of-process VST3 and VST2 hosting so a crashing plugin can't take the app down.
+- **Instruments**: in-process General MIDI SoundFont 2 (`.sf2`) synthesizer with all 128 GM instruments and Channel 10 drum kits (automatically downloads Signal's verified `A320U.sf2` bank on demand, with a zero-setup built-in piano fallback), per-track custom `.sf2` banks, plus out-of-process VST3 and VST2 hosting so a crashing plugin can't take the app down.
 - **Export**: type-1 MIDI files and 24-bit / 48 kHz WAV.
 - **Runs without an audio device**: the timeline and visuals keep working, which is handy over remote desktop or in CI.
 
@@ -46,8 +46,8 @@ The first build downloads GPUI's dependency tree (500+ crates) and takes several
 - Plug in a MIDI keyboard and play, or click the window and use `A W S E D F T G Y H U J K O L P ;`.
 - `OPEN MIDI` loads a file; `DEMO` loads a short example. `Space` plays and pauses.
 - `RECORD` captures a take; `EXPORT MIDI` / `EXPORT WAV` save it.
-- `SCAN` lists installed VST plugins and SoundFonts (`.sf2`); click one to assign it to the selected track, or click `Add SoundFont (.sf2)…` in the Library to load any `.sf2` file.
-- Want a real sampled piano out of the box? Fetch the CC0 FreePats Upright Piano SoundFont (~5.8 MiB download) into Surf's soundfonts directory — Surf picks it up automatically as the default `Surf Piano`:
+- `Rescan` lists installed VST plugins and SoundFonts (`.sf2`). Pick any of the 128 General MIDI instruments or Channel 10 drum kits under **General MIDI** in the Library, step programs in the Inspector, or click `Add SoundFont (.sf2)…` to load a custom `.sf2`.
+- On first launch, Surf automatically downloads and SHA-256-verifies [Signal](https://github.com/ryohey/signal)'s **`A320U.sf2`** General MIDI SoundFont (~9.25 MiB, GNU GPL v2, downloaded as a separate user-data asset) into Surf's soundfonts folder. Set `SURF_AUTO_DOWNLOAD_SOUNDFONT=0` to disable automatic download, or pre-fetch it manually:
 
   ```powershell
   powershell -ExecutionPolicy Bypass -File tools/fetch-piano-sf2.ps1   # Windows

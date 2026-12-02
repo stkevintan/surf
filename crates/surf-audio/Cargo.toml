@@ -13,4 +13,6 @@ crossbeam-channel.workspace = true
 hound.workspace = true
 parking_lot.workspace = true
 rustysynth.workspace = true
+sha2.workspace = true
 surf-platform.workspace = true
+ureq.workspace = true

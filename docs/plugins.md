@@ -2,19 +2,20 @@
 
 Surf plays through its built-in piano by default, and upgrades `Surf Piano` automatically to a real sampled piano when a SoundFont (`.sf2`) is installed in its soundfonts folder. It can also load any `.sf2` file per track in-process, or host VST3 and VST2 instruments out-of-process. On Windows both VST formats are tested with real instruments, including their editors. On macOS, Kontakt 8 (VST3) is tested: it loads, saves its state, and its editor opens. VST2 audio, MIDI, state and rendering are tested there with test plugins; VST2 editors don't open on macOS yet. Every VST plugin runs in its own `surf-vst-host` process, so a crashing plugin never takes down the app: Surf falls back to `Surf Piano` and keeps playing.
 
-## Sampled piano and SoundFont 2 (`.sf2`)
+## General MIDI & SoundFont 2 (`.sf2`)
 
-SoundFont 2 files run directly in Surf's pure-Rust synthesizer (`rustysynth`) with full CC 64 sustain pedal support, shared bank memory across tracks, per-track faders/meters, and identical offline WAV export:
+SoundFont 2 files run directly in Surf's pure-Rust synthesizer (`rustysynth`) with full 128-instrument General MIDI + Channel 10 drum kit support, CC 64 sustain pedal, Bank Select + Program Change SMF import/export, shared bank memory across tracks, per-track faders/meters, and identical offline WAV export:
 
-1. **Install the CC0 sampled piano (recommended):**
+1. **Default General MIDI SoundFont (`A320U.sf2`, automatic on first launch):**
+   When no default SoundFont is present locally, Surf downloads and SHA-256-verifies [Signal](https://github.com/ryohey/signal)'s **`A320U.sf2`** (~9.25 MiB, 128 GM instruments + drum kits, Copyright 2005 Milton Paredes, GNU GPL v2 — downloaded separately to user data and never bundled in Surf's source or binaries) into Surf's soundfonts folder (`%APPDATA%\Surf\soundfonts` on Windows, `~/Library/Application Support/Surf/soundfonts` on macOS, `~/.local/share/surf/soundfonts` on Linux). Once loaded, every track can pick any GM instrument or drum kit from the **General MIDI** section in the Library or step presets via **Program** in the Inspector. You can also pre-fetch it manually:
    ```powershell
    powershell -ExecutionPolicy Bypass -File tools/fetch-piano-sf2.ps1   # Windows
    sh tools/fetch-piano-sf2.sh                                           # macOS / Linux
    ```
-   This downloads and SHA-256-verifies FreePats **Upright Piano KW (small)** (Creative Commons CC0 1.0 Public Domain) into Surf's soundfonts folder (`%APPDATA%\Surf\soundfonts` on Windows, `~/Library/Application Support/Surf/soundfonts` on macOS, `~/.local/share/surf/soundfonts` on Linux). Restart Surf (or click `SCAN`) and `Surf Piano` shows the `SF2` badge.
-2. **Load any `.sf2` per track:** pick one under **SoundFonts (SF2)** in the Library, click **`Add SoundFont (.sf2)…`**, or point **`LOAD VST`** at a folder containing `.sf2` files.
+2. **Load any `.sf2` per track:** pick one under **SoundFonts (SF2)** in the Library (multi-preset banks expand to show their individual presets), click **`Add SoundFont (.sf2)…`**, or point **`Folder…`** at a folder containing `.sf2` files.
 3. **Environment overrides:**
-   - `SURF_DEFAULT_SOUNDFONT=/path/to/piano.sf2` forces a specific default piano, or `SURF_DEFAULT_SOUNDFONT=builtin` (also `synth`, `none`, `off`) disables sampled-piano auto-discovery and stays on the built-in synth.
+   - `SURF_AUTO_DOWNLOAD_SOUNDFONT=0` (also `false`, `off`, `no`) disables automatic first-run download of `A320U.sf2` (you can still download it on demand from the Library or stay on the built-in synth).
+   - `SURF_DEFAULT_SOUNDFONT=/path/to/bank.sf2` forces a specific default SoundFont, or `SURF_DEFAULT_SOUNDFONT=builtin` (also `synth`, `none`, `off`) disables sampled SoundFont auto-discovery and stays on the built-in synth.
    - `SURF_SOUNDFONT_DIRS` adds extra directories to scan (separated by `;` on Windows, `:` on macOS/Linux). Standard OS locations (such as `~/Library/Audio/Sounds/Banks` on macOS and `/usr/share/sounds/sf2` on Linux) are also scanned automatically.
 
 ## Loading an instrument

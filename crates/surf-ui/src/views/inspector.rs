@@ -2,6 +2,9 @@
 //! selected track and Stereo Out), as in Logic.
 
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px, svg};
+use surf_audio::soundfont::is_soundfont_path;
+use surf_core::gm;
+use surf_core::song::DRUM_CHANNEL;
 
 use crate::icons;
 use crate::shell::{SurfApp, on_click};
@@ -25,6 +28,18 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let channel = track.map_or(0, |t| t.channel);
     let track_hand = track.and_then(|t| t.hand);
     let track_id = track.map(|t| t.id);
+    let is_program_track =
+        track.is_some_and(|t| t.instrument.as_ref().is_none_or(|p| is_soundfont_path(p)));
+    let program_label = track.map(|t| {
+        let name = s
+            .track_preset_name(t)
+            .unwrap_or_else(|| gm::program_name(t.channel, t.program).to_string());
+        if t.channel == DRUM_CHANNEL {
+            name
+        } else {
+            format!("#{:03} {name}", t.program + 1)
+        }
+    });
 
     let region = section(
         "ins-region",
@@ -62,6 +77,16 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                     "Instrument",
                     field(track.map_or("–".to_string(), |t| views::instrument_name(s, t))),
                 ))
+                .when(is_program_track, |d| {
+                    d.child(param(
+                        "Program",
+                        program_stepper(
+                            cx,
+                            track_id,
+                            program_label.clone().unwrap_or_else(|| "–".to_string()),
+                        ),
+                    ))
+                })
                 .child(param(
                     "MIDI Channel",
                     channel_stepper(cx, track_id, channel),
@@ -253,6 +278,40 @@ fn channel_stepper(
             },
         )
     };
+    let ch_label = if channel == DRUM_CHANNEL {
+        "10 (Drums)".to_string()
+    } else {
+        format!("{}", channel + 1)
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(step(cx, "−", -1))
+        .child(field(ch_label).font_family(font::MONO).flex_1())
+        .child(step(cx, "+", 1))
+}
+
+/// − program + : step through General MIDI programs / SoundFont presets.
+fn program_stepper(
+    cx: &mut Context<SurfApp>,
+    track: Option<surf_core::project::Id>,
+    label: String,
+) -> gpui::Div {
+    let step = |cx: &mut Context<SurfApp>, text: &'static str, delta: i8| {
+        on_click(
+            crate::widgets::button(text)
+                .id(gpui::SharedString::from(format!("prog{text}")))
+                .px(px(6.0))
+                .h(px(20.0)),
+            cx,
+            move |a| {
+                let Some(t) = track else { return };
+                a.session.step_track_program(t, delta);
+            },
+        )
+    };
     div()
         .flex()
         .flex_row()
@@ -260,9 +319,11 @@ fn channel_stepper(
         .gap(px(4.0))
         .child(step(cx, "−", -1))
         .child(
-            field(format!("{}", channel + 1))
-                .font_family(font::MONO)
-                .flex_1(),
+            field(label)
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap(),
         )
         .child(step(cx, "+", 1))
 }

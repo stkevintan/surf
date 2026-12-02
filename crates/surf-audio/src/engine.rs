@@ -94,6 +94,12 @@ pub enum Command {
         controller: u8,
         value: u8,
     },
+    ProgramChange {
+        slot: u8,
+        channel: u8,
+        bank: u8,
+        program: u8,
+    },
     Play {
         timeline: Timeline,
         from: f64,
@@ -669,6 +675,16 @@ impl Core {
             } => {
                 if let Some(i) = self.slot(Route { slot, channel }) {
                     i.control_change(channel, controller, value);
+                }
+            }
+            Command::ProgramChange {
+                slot,
+                channel,
+                bank,
+                program,
+            } => {
+                if let Some(i) = self.slot(Route { slot, channel }) {
+                    i.program_change(channel, bank, program);
                 }
             }
             Command::Play { timeline, from } => self.play(timeline, from),

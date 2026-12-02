@@ -678,6 +678,8 @@ pub fn new_track(s: &mut Session, e: &mut Editing) {
             .track
             .and_then(|t| p.track(t))
             .and_then(|t| t.instrument.clone()),
+        bank: 0,
+        program: 0,
         hand: None,
         regions: Vec::new(),
     };
@@ -713,6 +715,7 @@ pub fn set_track(s: &mut Session, track: Id, field: TrackField) {
         TrackField::Channel(_) => "MIDI Channel",
         TrackField::Instrument(_) => "Change Instrument",
         TrackField::Hand(_) => "Track Hand",
+        TrackField::Program { .. } => "Change Program",
     };
     s.apply(label, Edit::SetTrack { track, field });
 }

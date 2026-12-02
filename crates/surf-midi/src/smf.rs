@@ -1,19 +1,19 @@
 //! Standard MIDI File import and export.
 //!
 //! Import pairs note-on/off per `(channel, key)`, keeps the tempo map, time
-//! signature, and CC 64 sustain pedal events as first-class controls, and drops
-//! the drum channel. Export writes a type-1 file: a conductor track, then one
-//! note/control track.
+//! signature, CC 64 sustain pedal events, drum channel tracks, and initial
+//! Bank Select (CC 0) + Program Change patches per channel. Export writes a
+//! type-1 file: a conductor track, then one note/control/program track.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use midly::num::{u4, u7, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
-use surf_core::song::{
-    CC_SUSTAIN, ControlChange, DRUM_CHANNEL, Note, Song, Tempo, TempoCurve, normalize_tempos,
-};
+use surf_core::song::{CC_SUSTAIN, ControlChange, Note, Song, Tempo, TempoCurve, normalize_tempos};
+
+const CC_BANK_SELECT_MSB: u8 = 0;
 
 pub fn load(path: impl AsRef<Path>) -> Result<Song> {
     let path = path.as_ref();
@@ -48,11 +48,15 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
     let mut time_signature = (4u8, 4u8);
     let mut notes: Vec<Note> = Vec::new();
     let mut controls: Vec<ControlChange> = Vec::new();
+    let mut channel_programs: BTreeMap<u8, (u8, u8)> = BTreeMap::new();
+    let mut channel_note_seen = [false; 16];
 
     for track in smf.tracks.iter() {
         let mut tick = 0u64;
         // (channel, key) -> stack of (start_tick, velocity)
         let mut open: HashMap<(u8, u8), Vec<(u64, u8)>> = HashMap::new();
+        let mut bank_msb = [0u8; 16];
+        let mut track_note_seen = [false; 16];
 
         for event in track {
             tick += event.delta.as_int() as u64;
@@ -78,6 +82,8 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
                             if vel == 0 {
                                 close_note(&mut open, &mut notes, ch, key.as_int(), tick);
                             } else {
+                                track_note_seen[ch as usize] = true;
+                                channel_note_seen[ch as usize] = true;
                                 open.entry((ch, key.as_int()))
                                     .or_default()
                                     .push((tick, vel));
@@ -85,6 +91,11 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
                         }
                         MidiMessage::NoteOff { key, .. } => {
                             close_note(&mut open, &mut notes, ch, key.as_int(), tick);
+                        }
+                        MidiMessage::Controller { controller, value }
+                            if controller.as_int() == CC_BANK_SELECT_MSB =>
+                        {
+                            bank_msb[ch as usize] = value.as_int();
                         }
                         MidiMessage::Controller { controller, value }
                             if controller.as_int() == CC_SUSTAIN =>
@@ -95,6 +106,14 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
                                 channel: ch,
                                 tick,
                             });
+                        }
+                        MidiMessage::ProgramChange { program } => {
+                            let patch = (bank_msb[ch as usize], program.as_int());
+                            if !track_note_seen[ch as usize] && !channel_note_seen[ch as usize] {
+                                channel_programs.insert(ch, patch);
+                            } else {
+                                channel_programs.entry(ch).or_insert(patch);
+                            }
                         }
                         _ => {}
                     }
@@ -122,15 +141,19 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
     }
     normalize_tempos(&mut tempos);
 
-    // Drum tracks are not useful in a piano roll.
-    notes.retain(|n| n.channel != DRUM_CHANNEL && n.key <= 127);
+    notes.retain(|n| n.key <= 127);
     notes.sort_by(|a, b| {
         a.start_tick
             .cmp(&b.start_tick)
             .then_with(|| a.key.cmp(&b.key))
     });
-    controls.retain(|c| c.channel != DRUM_CHANNEL);
     controls.sort_by_key(|c| c.tick);
+    let active_channels: HashSet<u8> = notes
+        .iter()
+        .map(|n| n.channel)
+        .chain(controls.iter().map(|c| c.channel))
+        .collect();
+    channel_programs.retain(|ch, _| active_channels.contains(ch));
 
     Ok(Song {
         name: name.to_string(),
@@ -139,6 +162,7 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
         time_signature,
         notes,
         controls,
+        channel_programs,
         source_path: None,
     })
 }
@@ -254,14 +278,47 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
             value: u8,
             channel: u8,
         },
+        Program {
+            program: u8,
+            channel: u8,
+        },
     }
 
-    let mut events: Vec<(u64, u8, u8, Ev)> =
-        Vec::with_capacity(song.notes.len() * 2 + song.controls.len());
+    let mut events: Vec<(u64, u8, u8, Ev)> = Vec::with_capacity(
+        song.notes.len() * 2 + song.controls.len() + song.channel_programs.len() * 2,
+    );
+    // Emit initial Bank Select MSB (order 1) before Program Change (order 2)
+    // at tick 0 so both land before tick-0 controls (order 3) and note-ons (order 4).
+    for (&channel, &(bank, program)) in &song.channel_programs {
+        let ch = channel.min(15);
+        let bank = bank & 127;
+        let program = program & 127;
+        if bank > 0 {
+            events.push((
+                0,
+                1,
+                ch,
+                Ev::Control {
+                    controller: CC_BANK_SELECT_MSB,
+                    value: bank,
+                    channel: ch,
+                },
+            ));
+        }
+        events.push((
+            0,
+            2,
+            ch,
+            Ev::Program {
+                program,
+                channel: ch,
+            },
+        ));
+    }
     for note in &song.notes {
         events.push((
             note.start_tick,
-            2,
+            4,
             note.key,
             Ev::On {
                 key: note.key,
@@ -283,7 +340,7 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
         let value = control.value.min(127);
         events.push((
             control.tick,
-            1,
+            3,
             0,
             Ev::Control {
                 controller: control.controller.min(127),
@@ -331,6 +388,12 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
                 message: MidiMessage::Controller {
                     controller: u7::new(controller),
                     value: u7::new(value),
+                },
+            },
+            Ev::Program { program, channel } => TrackEventKind::Midi {
+                channel: u4::new(channel),
+                message: MidiMessage::ProgramChange {
+                    program: u7::new(program),
                 },
             },
         };
@@ -649,5 +712,52 @@ mod tests {
                 "tick {tick}: exported {act:.6}s vs analytic {exp:.6}s (err {err_ms:.3}ms)"
             );
         }
+    }
+
+    #[test]
+    fn midi_roundtrip_preserves_program_change_bank_and_drums() {
+        let mut song = Song::empty();
+        song.notes = vec![
+            Note {
+                key: 60,
+                velocity: 100,
+                channel: 0,
+                start_tick: 0,
+                duration_ticks: 480,
+            },
+            Note {
+                key: 67,
+                velocity: 92,
+                channel: 1,
+                start_tick: 0,
+                duration_ticks: 480,
+            },
+            Note {
+                key: 36,
+                velocity: 110,
+                channel: 9,
+                start_tick: 0,
+                duration_ticks: 240,
+            },
+        ];
+        song.channel_programs.insert(0, (0, 0));
+        song.channel_programs.insert(1, (2, 40)); // Bank 2, Violin
+        song.channel_programs.insert(9, (0, 32)); // Jazz Kit on drum channel
+
+        let bytes = to_bytes(&song).unwrap();
+        let parsed = from_bytes(&bytes, "gm-ensemble").unwrap();
+        assert_eq!(parsed.notes.len(), 3);
+        assert_eq!(parsed.channel_programs.get(&0), Some(&(0, 0)));
+        assert_eq!(parsed.channel_programs.get(&1), Some(&(2, 40)));
+        assert_eq!(parsed.channel_programs.get(&9), Some(&(0, 32)));
+
+        let project = surf_core::project::Project::from_song(&parsed);
+        assert_eq!(project.tracks.len(), 3);
+        assert_eq!(project.tracks[1].bank, 2);
+        assert_eq!(project.tracks[1].program, 40);
+        assert_eq!(project.tracks[1].name, "Violin");
+        assert_eq!(project.tracks[2].channel, 9);
+        assert_eq!(project.tracks[2].program, 32);
+        assert_eq!(project.tracks[2].name, "Jazz Kit");
     }
 }

@@ -4,6 +4,7 @@
 //! playback stays correct across tempo changes.  Seconds are derived through
 //! [`Song::tick_to_sec`] / [`Song::sec_to_tick`], which integrate the tempo map.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const DEFAULT_PPQ: u16 = 480;
@@ -299,6 +300,9 @@ pub struct Song {
     pub notes: Vec<Note>,
     /// MIDI control-change events (such as CC 64 sustain pedal), sorted by tick.
     pub controls: Vec<ControlChange>,
+    /// Initial MIDI `(bank_msb, program)` per MIDI channel (`0..=15`), from
+    /// Standard MIDI File Bank Select (CC 0) + Program Change events.
+    pub channel_programs: BTreeMap<u8, (u8, u8)>,
     pub source_path: Option<PathBuf>,
 }
 
@@ -317,6 +321,7 @@ impl Song {
             time_signature: (4, 4),
             notes: Vec::new(),
             controls: Vec::new(),
+            channel_programs: BTreeMap::new(),
             source_path: None,
         }
     }

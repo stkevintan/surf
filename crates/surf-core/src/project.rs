@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::gm;
 use crate::song::{
     self, CC_SUSTAIN, ControlChange, Hand, MAX_VOICE, Song, Tempo, TimedControl, TimedNote,
     Timeline, normalize_tempos,
@@ -125,11 +126,17 @@ pub struct Track {
     pub solo: bool,
     /// Linear gain, 0.0..=1.5.
     pub volume: f32,
-    /// The plugin the track plays (a `.vst3` / VST2 path), or None for the
-    /// built-in piano. Tracks naming the same plugin share one instance and
-    /// are told apart by [`Track::channel`].
+    /// The plugin or SoundFont the track plays (`.vst3`, VST2, or `.sf2` path),
+    /// or `None` for the default GM SoundFont / built-in piano. Tracks naming
+    /// the same plugin share one instance and are told apart by [`Track::channel`].
     #[serde(default)]
     pub instrument: Option<PathBuf>,
+    /// General MIDI / SoundFont bank MSB (`0..=127`, default `0`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bank: u8,
+    /// General MIDI / SoundFont program number (`0..=127`, default `0` = Acoustic Grand Piano).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub program: u8,
     /// Optional default piano hand for notes on this track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hand: Option<Hand>,
@@ -177,6 +184,8 @@ impl Project {
             solo: false,
             volume: 1.0,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: Vec::new(),
         });
@@ -190,6 +199,8 @@ impl Project {
         for t in &mut self.tracks {
             max = max.max(t.id.0);
             t.channel = t.channel.min(15);
+            t.bank &= 127;
+            t.program &= 127;
             t.volume = t.volume.clamp(0.0, 1.5);
             for r in &mut t.regions {
                 max = max.max(r.id.0);
@@ -307,15 +318,21 @@ impl Project {
             region.sort_notes();
             region.sort_controls();
             let id = p.alloc();
+            let explicit_program = song.channel_programs.get(&channel).copied();
+            let (bank, program) = explicit_program
+                .map(|(b, prog)| (b & 127, prog & 127))
+                .unwrap_or((0, 0));
             p.tracks.push(Track {
                 id,
-                name: track_name(channel, several),
+                name: track_name(channel, explicit_program.map(|(_, prog)| prog), several),
                 color: index,
                 channel,
                 mute: false,
                 solo: false,
                 volume: 1.0,
                 instrument: None,
+                bank,
+                program,
                 hand: None,
                 regions: vec![region],
             });
@@ -334,11 +351,13 @@ impl Project {
         s.tempos = self.tempos.clone();
         s.time_signature = self.time_signature;
         for t in &self.tracks {
+            let mut has_content = false;
             for r in &t.regions {
                 for n in &r.notes {
                     if n.start >= r.len {
                         continue;
                     }
+                    has_content = true;
                     s.notes.push(song::Note {
                         key: n.key,
                         velocity: n.velocity,
@@ -349,12 +368,18 @@ impl Project {
                 }
             }
             for (tick, controller, value) in track_controls(t) {
+                has_content = true;
                 s.controls.push(ControlChange {
                     controller,
                     value,
                     channel: t.channel,
                     tick,
                 });
+            }
+            if has_content && (t.program != 0 || t.bank != 0) {
+                s.channel_programs
+                    .entry(t.channel)
+                    .or_insert((t.bank & 127, t.program & 127));
             }
         }
         s.notes.sort_by_key(|n| (n.start_tick, n.key));
@@ -535,9 +560,14 @@ impl Project {
     }
 }
 
-fn track_name(channel: u8, several: bool) -> String {
+fn track_name(channel: u8, explicit_program: Option<u8>, several: bool) -> String {
     if channel == song::DRUM_CHANNEL {
-        "Drums".to_string()
+        match explicit_program {
+            Some(prog) if prog != 0 => gm::drum_kit_name(prog).to_string(),
+            _ => "Drums".to_string(),
+        }
+    } else if let Some(prog) = explicit_program {
+        gm::instrument_name(prog).to_string()
     } else if several {
         format!("Channel {}", channel + 1)
     } else {
@@ -1021,6 +1051,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {

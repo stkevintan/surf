@@ -56,6 +56,8 @@ pub struct Rack {
     pub failed: HashSet<PathBuf>,
     /// CC 7 last sent per (slot, channel), so it is only sent on change.
     pub sent_cc7: BTreeMap<(u8, u8), u8>,
+    /// `(bank, program)` last sent per (slot, channel), so it is only sent on change.
+    pub sent_program: BTreeMap<(u8, u8), (u8, u8)>,
 }
 
 impl Rack {
@@ -119,6 +121,8 @@ pub struct Plan {
     pub gains: Vec<(u8, f32)>,
     /// (slot, channel, value) for tracks on a shared plugin.
     pub cc7: Vec<(u8, u8, u8)>,
+    /// (slot, channel, bank, program) for tracks on a SoundFont or default piano slot.
+    pub programs: Vec<(u8, u8, u8, u8)>,
 }
 
 /// CC 7 for a track volume: 1.0 is 100, the General MIDI default.
@@ -152,13 +156,21 @@ pub fn plan(p: &Project, slots: &[Option<Source>], failed: &HashSet<PathBuf>) ->
         ..Default::default()
     };
     for (slot, tracks) in users {
+        let is_plugin = matches!(slots.get(slot as usize), Some(Some(Source::Plugin(_))));
+        if !is_plugin {
+            for &i in &tracks {
+                let t = &p.tracks[i];
+                plan.programs
+                    .push((slot, t.channel, t.bank & 127, t.program & 127));
+            }
+        }
         match tracks.as_slice() {
             // One track: the slot's gain is its fader. The spare piano is
             // shared by whoever fell back to it, so it stays at unity.
             [one] if slot != 0 => plan.gains.push((slot, p.tracks[*one].volume)),
             _ => {
                 plan.gains.push((slot, 1.0));
-                if matches!(slots.get(slot as usize), Some(Some(Source::Plugin(_)))) {
+                if is_plugin {
                     for i in tracks {
                         let t = &p.tracks[i];
                         plan.cc7.push((slot, t.channel, cc7(t.volume)));
@@ -316,5 +328,26 @@ mod tests {
         p.tracks[0].instrument = Some(sf2.clone());
         let failed: HashSet<PathBuf> = [sf2].into();
         assert_eq!(wanted(&p.tracks[0], &failed), Source::Piano(p.tracks[0].id));
+    }
+
+    #[test]
+    fn plan_emits_programs_for_soundfont_and_piano_slots_not_plugins() {
+        let sf2 = PathBuf::from("/soundfonts/A320U.sf2");
+        let mut p = project(3);
+        p.tracks[0].bank = 0;
+        p.tracks[0].program = 40; // Violin on default GM piano slot
+        p.tracks[1].instrument = Some(sf2.clone());
+        p.tracks[1].channel = 9;
+        p.tracks[1].program = 32; // Jazz Kit on SF2 slot
+        p.tracks[2].instrument = Some(kontakt());
+        p.tracks[2].program = 12; // Plugin track — must NOT receive GM program change
+
+        let mut slots = vec![None; MAX_SLOTS];
+        slots[1] = Some(Source::Piano(p.tracks[0].id));
+        slots[2] = Some(Source::SoundFont(p.tracks[1].id, sf2));
+        slots[3] = Some(Source::Plugin(kontakt()));
+
+        let plan = plan(&p, &slots, &HashSet::new());
+        assert_eq!(plan.programs, vec![(1, 0, 0, 40), (2, 9, 0, 32)]);
     }
 }
