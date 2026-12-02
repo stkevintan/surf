@@ -17,7 +17,9 @@ use surf_core::project::{Note, Project, Region, Track};
 use surf_core::song::{
     CC_SUSTAIN, DRUM_CHANNEL, Hand, Tempo, TempoCurve, TimedControl, TimedNote, Timeline,
 };
+use surf_core::visual::{AspectPreset, VisualColorMode, VisualConfig, VisualTheme};
 use surf_plugin::client::{RenderNote, TEST_PLUGIN_EXTENSION, VstClient};
+use surf_visual::{ActiveBackend, RendererBackend, StageRenderer, export::write_png};
 
 const SAMPLE_RATE: u32 = 48_000;
 
@@ -154,9 +156,12 @@ pub fn run() -> Result<()> {
         verify_soundfont_engine(dir.path()).context("SoundFont 2 self-check failed")?;
     let tempo_err_ms = verify_hands_and_tempo_curves(dir.path())
         .context("hands & tempo curves self-check failed")?;
+    let visual_backend =
+        verify_visual_renderer(dir.path()).context("visual stage renderer self-check failed")?;
 
     println!(
-        "surf self-check passed (live_peak={live_peak:.3}, render_peak={render_peak:.3}, sf_peak={sf_live_peak:.3}, sf_render={sf_render_peak:.3}, tempo_err={tempo_err_ms:.2}ms, wav={duration:.2}s, state={saved_bytes}B)"
+        "surf self-check passed (live_peak={live_peak:.3}, render_peak={render_peak:.3}, sf_peak={sf_live_peak:.3}, sf_render={sf_render_peak:.3}, tempo_err={tempo_err_ms:.2}ms, visual={}, wav={duration:.2}s, state={saved_bytes}B)",
+        visual_backend.short_label()
     );
     Ok(())
 }
@@ -456,12 +461,85 @@ fn verify_hands_and_tempo_curves(dir: &Path) -> Result<f64> {
     Ok(err_ms)
 }
 
+fn verify_visual_renderer(dir: &Path) -> Result<ActiveBackend> {
+    let mut project = Project::from_song(&surf_core::song::Song::demo());
+    project.visual = VisualConfig {
+        aspect: AspectPreset::Landscape16x9,
+        theme: VisualTheme::Obsidian,
+        color_mode: VisualColorMode::ByHand,
+        ..VisualConfig::default()
+    };
+
+    // 1. `.surf` v5 round-trip preserves VisualConfig.
+    let v5_path = dir.join("phase4d.surf");
+    Document {
+        project: project.clone(),
+        plugin_states: Default::default(),
+    }
+    .save(&v5_path)
+    .context("failed to save v5 .surf")?;
+    let loaded = Document::load(&v5_path)
+        .context("failed to reload v5 .surf")?
+        .project;
+    if loaded.visual != project.visual {
+        bail!("VisualConfig did not round-trip through .surf v5");
+    }
+
+    // 2. Render both 16:9 landscape and 9:16 portrait frames and validate PNG output.
+    let mut landscape = StageRenderer::new(320, 180, RendererBackend::Auto)
+        .context("failed to create 16:9 StageRenderer")?;
+    let backend = landscape.backend().clone();
+    let rgba_16x9 = landscape
+        .render_project_frame(&loaded, 2.5, &loaded.visual)
+        .context("failed to render 16:9 frame")?;
+    let png_16x9 = dir.join("stage-16x9.png");
+    write_png(&png_16x9, 320, 180, &rgba_16x9).context("failed to write 16:9 PNG")?;
+    let png_bytes = std::fs::read(&png_16x9)?;
+    if png_bytes.len() < 128 || &png_bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        bail!("invalid 16:9 PNG output ({} bytes)", png_bytes.len());
+    }
+    let avg_luma: f64 = rgba_16x9
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64)
+        .sum::<f64>()
+        / (320.0 * 180.0);
+    if !(avg_luma > 3.0 && avg_luma < 245.0) {
+        bail!("16:9 stage render has unexpected luminance: {avg_luma:.2}");
+    }
+
+    let mut portrait_cfg = loaded.visual.clone();
+    portrait_cfg.aspect = AspectPreset::Portrait9x16;
+    portrait_cfg.theme = VisualTheme::Aurora;
+    let mut portrait = StageRenderer::new(180, 320, RendererBackend::Auto)
+        .context("failed to create 9:16 StageRenderer")?;
+    let rgba_9x16 = portrait
+        .render_project_frame(&loaded, 2.5, &portrait_cfg)
+        .context("failed to render 9:16 frame")?;
+    let png_9x16 = dir.join("stage-9x16.png");
+    write_png(&png_9x16, 180, 320, &rgba_9x16).context("failed to write 9:16 PNG")?;
+    let p_bytes = std::fs::read(&png_9x16)?;
+    if p_bytes.len() < 128 || &p_bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        bail!("invalid 9:16 PNG output ({} bytes)", p_bytes.len());
+    }
+
+    Ok(backend)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         TempDir, sibling_helper_name, verify_hands_and_tempo_curves, verify_sibling_helper_in_dir,
-        verify_soundfont_engine,
+        verify_soundfont_engine, verify_visual_renderer,
     };
+
+    #[test]
+    fn self_check_verifies_visual_renderer() {
+        let dir = TempDir::create().unwrap();
+        let backend = verify_visual_renderer(dir.path()).unwrap();
+        assert!(!backend.short_label().is_empty());
+    }
 
     #[test]
     fn self_check_verifies_soundfont_engine() {

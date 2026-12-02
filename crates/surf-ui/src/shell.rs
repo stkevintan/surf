@@ -49,15 +49,33 @@ pub enum PerformColorMode {
     #[default]
     Track,
     Hand,
+    Velocity,
 }
 
 impl PerformColorMode {
-    pub const ALL: [Self; 2] = [Self::Track, Self::Hand];
+    pub const ALL: [Self; 3] = [Self::Track, Self::Hand, Self::Velocity];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Track => "Track",
             Self::Hand => "Hand",
+            Self::Velocity => "Vel",
+        }
+    }
+
+    pub fn to_visual(self) -> surf_core::visual::VisualColorMode {
+        match self {
+            Self::Track => surf_core::visual::VisualColorMode::ByTrack,
+            Self::Hand => surf_core::visual::VisualColorMode::ByHand,
+            Self::Velocity => surf_core::visual::VisualColorMode::ByVelocity,
+        }
+    }
+
+    pub fn from_visual(mode: surf_core::visual::VisualColorMode) -> Self {
+        match mode {
+            surf_core::visual::VisualColorMode::ByTrack => Self::Track,
+            surf_core::visual::VisualColorMode::ByHand => Self::Hand,
+            surf_core::visual::VisualColorMode::ByVelocity => Self::Velocity,
         }
     }
 }
@@ -93,7 +111,6 @@ pub struct Ui {
     pub editor_max: bool,
     pub editor_h: f32,
     pub main: MainView,
-    pub perform_color: PerformColorMode,
     pub show_global_tracks: bool,
     /// Selected tempo point in the Global Tempo track, identified by its tick.
     pub selected_tempo: Option<u64>,
@@ -219,7 +236,6 @@ impl Default for Ui {
             editor_max: false,
             editor_h: size::EDITOR_H,
             main: MainView::Tracks,
-            perform_color: PerformColorMode::Track,
             show_global_tracks: false,
             selected_tempo: None,
             tab: EditorTab::PianoRoll,
@@ -905,6 +921,8 @@ fn actions(d: gpui::Stateful<gpui::Div>, cx: &mut Context<SurfApp>) -> gpui::Sta
     let d = on_w::<menu::SaveProjectAs>(d, cx, |a, _, cx| save_project(a, cx, true));
     let d = on_w::<menu::ExportWav>(d, cx, |a, _, cx| export_wav(a, cx));
     let d = on_w::<menu::ExportMidi>(d, cx, |a, _, cx| export_midi(a, cx));
+    let d = on_w::<menu::ExportVideo>(d, cx, |a, _, cx| export_video(a, cx));
+    let d = on_w::<menu::ExportStagePng>(d, cx, |a, _, cx| export_stage_png(a, cx));
     let d = on::<menu::Undo>(d, cx, |a| a.session.undo());
     let d = on::<menu::Redo>(d, cx, |a| a.session.redo());
     let d = on::<menu::Cut>(d, cx, |a| ed::cut(&mut a.session, &mut a.ui.edit));
@@ -1052,6 +1070,23 @@ pub fn export_wav(app: &mut SurfApp, cx: &mut Context<SurfApp>) {
     if app.session.can_export_wav() {
         crate::dialogs::save(cx, app.session.export_stem(), "wav", |app, path| {
             app.session.export_wav_to(path)
+        });
+    }
+}
+
+pub fn export_video(app: &mut SurfApp, cx: &mut Context<SurfApp>) {
+    if app.session.can_export_video() {
+        crate::dialogs::save(cx, app.session.export_stem(), "mp4", |app, path| {
+            app.session.export_video_to(path)
+        });
+    }
+}
+
+pub fn export_stage_png(app: &mut SurfApp, cx: &mut Context<SurfApp>) {
+    if app.session.can_export_stage_png() {
+        let time_secs = app.session.position();
+        crate::dialogs::save(cx, app.session.export_stem(), "png", move |app, path| {
+            app.session.export_stage_png_to(path, time_secs)
         });
     }
 }

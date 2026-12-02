@@ -8,6 +8,7 @@
 
 use crate::project::{ControlEvent, Id, Note, Project, Region, Track};
 use crate::song::{CC_SUSTAIN, Hand, MAX_VOICE, Tempo, normalize_tempos};
+use crate::visual::VisualConfig;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
@@ -147,6 +148,10 @@ pub enum Edit {
     /// Replace the project's global tempo map (normalized on apply).
     SetTempos {
         tempos: Vec<Tempo>,
+    },
+    /// Replace the project's visual stage / video export configuration (repaired on apply).
+    SetVisual {
+        config: VisualConfig,
     },
 
     /// Several edits as one undo step.
@@ -663,6 +668,12 @@ impl Edit {
                 normalize_tempos(&mut next);
                 let before = std::mem::replace(&mut p.tempos, next);
                 Edit::SetTempos { tempos: before }
+            }
+            Edit::SetVisual { config } => {
+                let mut next = config.clone();
+                next.repair();
+                let before = std::mem::replace(&mut p.visual, next);
+                Edit::SetVisual { config: before }
             }
 
             Edit::Batch(edits) => {
@@ -1421,6 +1432,16 @@ mod tests {
         });
         round_trips(Edit::SetTempos {
             tempos: vec![Tempo::ramp(0, 100.0), Tempo::step(960, 72.0)],
+        });
+        round_trips(Edit::SetVisual {
+            config: VisualConfig {
+                aspect: crate::visual::AspectPreset::Portrait9x16,
+                resolution: crate::visual::VideoResolution::Uhd4k,
+                theme: crate::visual::VisualTheme::Aurora,
+                color_mode: crate::visual::VisualColorMode::ByVelocity,
+                fps: 30,
+                ..VisualConfig::default()
+            },
         });
     }
 

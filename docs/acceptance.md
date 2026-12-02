@@ -23,7 +23,7 @@ cargo test --workspace --locked
 ```
 
 What Gate 1 covers:
-- **Unit & state-machine tests** across `surf-core`, `surf-midi`, `surf-audio`, `surf-platform`, `surf-plugin`, `surf-ui` (including headless GPUI editor tests), and `surf-accept`.
+- **Unit & state-machine tests** across `surf-core`, `surf-midi`, `surf-audio`, `surf-visual` (GPU/CPU stage rendering, deterministic particles, PNG & streaming MP4 export), `surf-platform`, `surf-plugin`, `surf-ui` (including headless GPUI editor tests), and `surf-accept`.
 - **Real out-of-process host E2E** (`apps/surf-plugin-host/tests/host_e2e.rs` and `session_e2e.rs`): spawns the real `surf-vst-host` binary with the opt-in `.surf-test` backend (`SURF_ALLOW_TEST_PLUGIN=1`) to verify OS shared memory, stdout-to-stderr isolation, binary state save/reload and startup `--state`, multi-channel CC 7 offline WAV renders, unprompted editor dismissal, helper crash detection, and `Session` fallback to the built-in piano.
 - **Standalone & release archive smoke checks**: on every PR, `build-test` copies `surf` + `surf-vst-host` outside `target/` and verifies `surf --version` and `surf --self-check` with sibling helper discovery. On pushes to `main` and manual `workflow_dispatch` runs (skipped on ordinary PRs), the `release` job additionally builds and extracts the finished `.zip` / `.tar.gz` release archives and runs the same smoke check against them — trigger `workflow_dispatch` manually when a PR changes packaging.
 

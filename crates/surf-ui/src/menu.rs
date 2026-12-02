@@ -29,6 +29,8 @@ actions!(
         SaveProjectAs,
         ExportWav,
         ExportMidi,
+        ExportVideo,
+        ExportStagePng,
         // Edit
         Undo,
         Redo,
@@ -136,6 +138,7 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-shift-s", SaveProjectAs, None),
         KeyBinding::new("secondary-b", ExportWav, None),
         KeyBinding::new("secondary-shift-e", ExportMidi, None),
+        KeyBinding::new("secondary-shift-v", ExportVideo, None),
         KeyBinding::new("secondary-z", Undo, None),
         KeyBinding::new("secondary-shift-z", Redo, None),
         KeyBinding::new("secondary-x", Cut, None),
@@ -196,6 +199,8 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Bounce WAV…", ExportWav),
                 MenuItem::action("Export MIDI…", ExportMidi),
+                MenuItem::action("Export Video (MP4)…", ExportVideo),
+                MenuItem::action("Export Stage PNG…", ExportStagePng),
             ],
         },
         Menu {

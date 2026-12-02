@@ -21,8 +21,9 @@ pub const FORMAT: &str = "surf-project";
 /// Current `.surf` project schema version (`1`: notes + plugins; `2`: adds
 /// per-region `controls` such as CC 64 sustain pedal; `3`: adds hand/voice
 /// tags on tracks/notes and tempo ramp curves; `4`: adds per-track GM
-/// `bank`/`program` preset selection).
-pub const VERSION: u32 = 4;
+/// `bank`/`program` preset selection; `5`: adds optional `visual` preset
+/// settings for `surf-visual` stage rendering and MP4 video export).
+pub const VERSION: u32 = 5;
 pub const EXTENSION: &str = "surf";
 
 #[derive(Debug, PartialEq)]
@@ -298,19 +299,20 @@ mod tests {
     }
 
     #[test]
-    fn loads_v1_v2_and_v3_projects_without_newer_fields() {
+    fn loads_v1_through_v4_projects_without_newer_fields() {
         let mut base = doc();
         base.project.tracks[0].regions[0].controls.clear();
         let v1_json = base
             .to_json()
             .unwrap()
-            .replace("\"version\": 4", "\"version\": 1");
+            .replace("\"version\": 5", "\"version\": 1");
         assert!(!v1_json.contains("\"controls\""));
         assert!(!v1_json.contains("\"hand\""));
         assert!(!v1_json.contains("\"voice\""));
         assert!(!v1_json.contains("\"curve\""));
         assert!(!v1_json.contains("\"program\""));
         assert!(!v1_json.contains("\"bank\""));
+        assert!(!v1_json.contains("\"visual\""));
         let back_v1 = Document::from_json(&v1_json).unwrap();
         assert_eq!(back_v1, base);
 
@@ -318,7 +320,7 @@ mod tests {
         let v2_json = v2
             .to_json()
             .unwrap()
-            .replace("\"version\": 4", "\"version\": 2");
+            .replace("\"version\": 5", "\"version\": 2");
         let back_v2 = Document::from_json(&v2_json).unwrap();
         assert_eq!(back_v2, v2);
 
@@ -326,13 +328,21 @@ mod tests {
         let v3_json = v3
             .to_json()
             .unwrap()
-            .replace("\"version\": 4", "\"version\": 3");
+            .replace("\"version\": 5", "\"version\": 3");
         let back_v3 = Document::from_json(&v3_json).unwrap();
         assert_eq!(back_v3, v3);
+
+        let v4 = doc();
+        let v4_json = v4
+            .to_json()
+            .unwrap()
+            .replace("\"version\": 5", "\"version\": 4");
+        let back_v4 = Document::from_json(&v4_json).unwrap();
+        assert_eq!(back_v4, v4);
     }
 
     #[test]
-    fn round_trips_hand_voice_tempo_ramp_and_gm_program_in_v4() {
+    fn round_trips_hand_voice_tempo_ramp_gm_and_visual_in_v5() {
         let mut d = doc();
         d.project.tracks[0].hand = Some(crate::song::Hand::Right);
         d.project.tracks[0].bank = 2;
@@ -343,14 +353,19 @@ mod tests {
             crate::song::Tempo::ramp(0, 96.0),
             crate::song::Tempo::step(1920, 72.0),
         ];
+        d.project.visual.aspect = crate::visual::AspectPreset::Portrait9x16;
+        d.project.visual.theme = crate::visual::VisualTheme::Aurora;
+        d.project.visual.fps = 30;
         let json = d.to_json().unwrap();
-        assert!(json.contains("\"version\": 4"));
+        assert!(json.contains("\"version\": 5"));
         assert!(json.contains("\"hand\": \"right\""));
         assert!(json.contains("\"hand\": \"left\""));
         assert!(json.contains("\"voice\": 2"));
         assert!(json.contains("\"curve\": \"ramp\""));
         assert!(json.contains("\"bank\": 2"));
         assert!(json.contains("\"program\": 40"));
+        assert!(json.contains("\"portrait9x16\""));
+        assert!(json.contains("\"aurora\""));
         let back = Document::from_json(&json).unwrap();
         assert_eq!(back, d);
     }
@@ -358,15 +373,10 @@ mod tests {
     #[test]
     fn refuses_other_files_and_newer_versions() {
         assert!(Document::from_json("{\"hello\": 1}").is_err());
-        let zero = doc()
-            .to_json()
-            .unwrap()
-            .replace("\"version\": 4", "\"version\": 0");
+        let cur = format!("\"version\": {VERSION}");
+        let zero = doc().to_json().unwrap().replace(&cur, "\"version\": 0");
         assert!(Document::from_json(&zero).is_err());
-        let newer = doc()
-            .to_json()
-            .unwrap()
-            .replace("\"version\": 4", "\"version\": 99");
+        let newer = doc().to_json().unwrap().replace(&cur, "\"version\": 99");
         let err = Document::from_json(&newer).unwrap_err().to_string();
         assert!(err.contains("newer Surf"), "{err}");
     }

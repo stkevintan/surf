@@ -10,7 +10,7 @@ A desktop MIDI studio written in Rust with [GPUI](https://www.gpui.rs/). Play a 
 - **Playback**: open `.mid` files, with play / pause / seek / loop.
 - **Recording**: capture a take and export it as a Standard MIDI File.
 - **Instruments**: in-process General MIDI SoundFont 2 (`.sf2`) synthesizer with all 128 GM instruments and Channel 10 drum kits (automatically downloads Signal's verified `A320U.sf2` bank on demand, with a zero-setup built-in piano fallback), per-track custom `.sf2` banks, plus out-of-process VST3 and VST2 hosting so a crashing plugin can't take the app down.
-- **Export**: type-1 MIDI files and 24-bit / 48 kHz WAV.
+- **Export**: type-1 MIDI files (with tempo curves and GM program/bank mapping), 24-bit / 48 kHz WAV, SeeMusic-style concert-stage PNG snapshots, and deterministic 16:9 / 9:16 H.264 MP4 videos (via `surf-visual` + `ffmpeg`, muxed with Surf's multi-stem WAV audio).
 - **Runs without an audio device**: the timeline and visuals keep working, which is handy over remote desktop or in CI.
 
 > **Status:** early development. Runs on Windows 10/11 and macOS (Apple silicon). Plugin hosting is tested with real instruments on Windows, and on macOS with Kontakt 8 (VST3, including its editor) and VST2 test plugins. VST2 editors only open on Windows so far, and Linux is not tested yet. Multi-track editing works, with an instrument per track, and several tracks can share one Kontakt on different MIDI channels. See the [UI design](docs/design/README.md) and the [roadmap](docs/architecture.md#roadmap-mapping).
@@ -87,6 +87,7 @@ crates/
   surf-core/             musical data model: notes, tempo map, recording
   surf-midi/             live MIDI input (WinMM, CoreMIDI, ALSA) and MIDI files
   surf-audio/            audio engine, built-in piano, offline WAV render
+  surf-visual/           wgpu concert-stage renderer (bloom, particles) & PNG/MP4 export
   surf-platform/         OS seams: shared memory, real-time threads, data dirs
   surf-plugin/           plugin host client, protocol, shared-memory rings, scan
   surf-ui/               GPUI interface

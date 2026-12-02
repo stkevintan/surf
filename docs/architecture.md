@@ -350,9 +350,18 @@ pub fn editor_parent(window: &impl HasWindowHandle) -> RawWindowHandle;
 
 `data_dir()` today: `SURF_STATE_DIR` → `%APPDATA%\Surf` → `<repo>/.surf` (when `Cargo.toml` is in the cwd) → `<exe dir>/surf-state` → `<temp>/surf-state`. Each candidate is probed for writability once and the result is cached in a `OnceLock`.
 
-### 2.8 `surf-visual` — stage renderer *(phase 4)*
+### 2.8 `surf-visual` — stage renderer *(phase 4D ✅)*
 
-A pure `wgpu` renderer exposing `render(&SceneState, &TextureView)`. It runs as a separate process for the full-screen stage window (reading the playhead from shared memory, like plugin hosts), headless at fixed 60 fps timesteps for deterministic MP4 export (16:9 and 9:16 vertical presets, muxed with Surf's offline 24-bit WAV render via `ffmpeg`), and optionally as a texture shown inside GPUI. It provides the effects GPUI cannot do: additive blending, bloom, velocity-reactive key glow, GPU particles, and optional synced score overlays. The particle rules (spawn, physics, fade) are plain data shared with the CPU fallback.
+A pure `wgpu 27` (WGSL) concert-stage renderer with a shared-rule CPU fallback (`StageRenderer` / `GpuStageRenderer` / `cpu::render_frame`), exposing both `render_to_view(&SceneFrame, &wgpu::TextureView)` for live textures and `render_frame_rgba(&SceneFrame)` for headless deterministic rendering.
+
+- **Pipeline (linear HDR → ACES filmic tone map):**
+  1. Concert backdrop (theme gradient, warm hit-line ambient wash, sustain bloom, beat grid).
+  2. Upward additive light pillars, SDF rounded falling notes (with velocity brightness, gloss bevel, inner core glow, and active-hit pulse), and deterministic star/bokeh sparks.
+  3. Half-resolution bright-pass threshold + separable 9-tap Gaussian blur (`H` + `V`).
+  4. ACES filmic tone-mapping + bloom composite + subtle vignette into `Rgba8Unorm` sRGB.
+  5. Crisp 88-key 3D concert grand keyboard (crimson keybed felt strip, white/black key relief, luminous active-key shading, CC 64 pedal glow).
+- **Determinism & themes:** `VisualConfig` (`.surf` v5, undoable via `Edit::SetVisual`) persists `AspectPreset` (`16:9` / `9:16`), `VideoResolution` (`720p` / `1080p` / `4K`), `VisualTheme` (`Obsidian` / `Concert` / `Ember` / `Aurora`), `VisualColorMode` (`ByHand` / `ByTrack` / `ByVelocity`), `fps`, `bloom_intensity`, `particle_density`, and `lookahead_secs`. Particle spawning and Euler integration are deterministic by `note_id` and fixed timesteps.
+- **Export & CLI:** `export_video_mp4` shares `Session`'s multi-stem WAV audio bounce (built-in piano, SoundFont 2 / `A320U.sf2` GM, and VST hosts) and streams raw RGBA8 frames into `ffmpeg` (`SURF_FFMPEG` override or `PATH`, H.264 `yuv420p` + AAC + `+faststart`) via a sibling `.part.mp4` temp file with cancellation support. `export_snapshot_png` and `surf --render-frame <out.png>` render single-frame PNGs headlessly; `surf --self-check` verifies the renderer end-to-end.
 
 ### 2.9 `surf-score` — notation & engraving bridge *(phase 5, planned)*
 
@@ -511,6 +520,7 @@ Each of these comes from a reproduced failure; details are in [troubleshooting.m
 | `SURF_STATE_DIR` | override `data_dir()` (and therefore `soundfonts_dir()`) |
 | `SURF_DEFAULT_SOUNDFONT` | explicit `.sf2` path for the default `Surf Piano`, or `builtin`/`synth`/`none`/`off` to stay on the built-in synth |
 | `SURF_SOUNDFONT_DIRS` | extra `.sf2` scan roots, separated by `;` (Windows) or `:` (Unix) |
+| `SURF_FFMPEG` | explicit path to the `ffmpeg` binary used by MP4 video export (otherwise searched on `PATH`) |
 | `SURF_ALLOW_TEST_PLUGIN` | set to `1` on helpers spawned by `VstClient::load_test` to enable the opt-in `.surf-test` synthetic plugin backend |
 | `SURF_TEST_CLOSE_EDITOR_AFTER_MS` | test only (macOS): the host presses its editor's close button this long after opening; used by `editor_reopen` |
 
@@ -539,7 +549,7 @@ See [product.md](product.md#4-phased-roadmap) for product goals, monetization bo
 | 1 ✅ | Workspace split + platform layer; macOS builds and runs built-in synth + MIDI + playback; Windows behavior unchanged | §1.6, §1.7, §2.7 |
 | 2 ✅ | `surf-core` model + commands + undo; Logic-style shell; editing in Tracks and Piano Roll; Perform view in GPUI | §2.1, §2.6, §3.1 |
 | 3 | Per-track instruments ✅ (Kontakt shared by MIDI channel ✅, stem export ✅, off-UI-thread host ops ✅, audio device-loss recovery ✅, 3-gate acceptance ✅); sample-accurate plugin MIDI | §2.3, §2.6, §3.2, §3.8, §3.13 |
-| 4 | Piano DAW polish (CC 64 pedal lane ✅, sampled piano / SoundFont 2 engine ✅, hand/voice tags) + `surf-visual` SeeMusic-grade `wgpu` renderer & 16:9 / 9:16 MP4 export | §1.5, §2.3, §2.8, [product.md](product.md) |
+| 4 ✅ | Piano DAW polish (CC 64 pedal lane ✅, sampled piano / SoundFont 2 + A320U GM 128 instruments ✅, hand/voice tags & global tempo curves ✅) + `surf-visual` SeeMusic-grade `wgpu` renderer & 16:9 / 9:16 MP4/PNG export ✅ | §1.5, §2.3, §2.8, [product.md](product.md) |
 | 5 | Cloud foundation (auth, Pro subscription, async jobs) + AI recorded MIDI → Score + `surf-score` (Verovio) `Score` tab & PDF export | §1.5, §2.9, §2.10, [product.md](product.md) |
 | 6 | AI PDF → editable MIDI (OMR) + side-by-side PDF / Piano Roll confidence-guided correction UI | §2.6, §2.10, [product.md](product.md) |
 | 7 | One-click web interactive player share pages → online piano creator community | §1.5, §2.10, [product.md](product.md) |

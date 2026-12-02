@@ -11,6 +11,7 @@ surf-midi.workspace = true
 surf-audio.workspace = true
 surf-platform.workspace = true
 surf-plugin.workspace = true
+surf-visual.workspace = true
 anyhow.workspace = true
 gpui = { workspace = true, features = ["windows-manifest"] }
 
