@@ -47,6 +47,8 @@ group("Accent", c["accent"], "ACCENT_")
 group("State", c["state"])
 group("Grid", c["grid"], "GRID_")
 group("Keyboard", c["keys"], "KEY_")
+group("Hand", c["hand"], "HAND_")
+group("Tempo", c["tempo"], "TEMPO_")
 slots = [
     f"    pub const SLOT_{const(k)}: SlotColors = SlotColors {{ fg: {hx(v['fg']['$value'])}, bg: {hx(v['bg']['$value'])}, line: {hx(v['line']['$value'])} }};"
     for k, v in c["slot"].items()
@@ -58,6 +60,7 @@ L = t["layout"]
 layout = [
     ("CONTROL_BAR_H", L["controlBar"]["height"]), ("TOOLBAR_H", L["toolbar"]["height"]),
     ("PANE_HEADER_H", L["paneHeader"]["height"]), ("STATUS_BAR_H", L["statusBar"]["height"]),
+    ("MENU_BAR_H", L["menuBar"]["height"]), ("MENU_W", L["menuBar"]["menuWidth"]),
     ("ICON_BUTTON", L["iconButton"]["size"]), ("ICON", L["iconButton"]["icon"]), ("LCD_H", L["lcd"]["height"]),
     ("LIBRARY_W", L["library"]["width"]), ("INSPECTOR_W", L["inspector"]["width"]),
     ("INSPECTOR_SECTION_H", L["inspector"]["sectionHeader"]), ("INSPECTOR_LABEL_W", L["inspector"]["labelColumn"]),
@@ -70,6 +73,7 @@ layout = [
     ("ROLL_BEAT_W", L["pianoRoll"]["beatWidth"]["default"]), ("ROLL_BEAT_W_MIN", L["pianoRoll"]["beatWidth"]["min"]),
     ("ROLL_BEAT_W_MAX", L["pianoRoll"]["beatWidth"]["max"]), ("TRACKS_BEAT_W", L["tracksArea"]["beatWidth"]["default"]),
     ("TRACKS_BEAT_W_MIN", L["tracksArea"]["beatWidth"]["min"]), ("TRACKS_BEAT_W_MAX", L["tracksArea"]["beatWidth"]["max"]),
+    ("TEMPO_LANE_H", L["tracksArea"]["tempoLane"]),
     ("STRIP_W", L["channelStrip"]["width"]), ("STRIP_SLOT_H", L["channelStrip"]["slot"]),
     ("STRIP_KNOB", L["channelStrip"]["knob"]), ("STRIP_METER_W", L["channelStrip"]["meter"]),
     ("STRIP_NAME_H", L["channelStrip"]["nameBar"]), ("MSR_W", L["msrButton"]["width"]), ("MSR_H", L["msrButton"]["height"]),

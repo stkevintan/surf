@@ -43,6 +43,25 @@ pub enum MainView {
     Perform,
 }
 
+/// How Perform colors falling notes and active keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PerformColorMode {
+    #[default]
+    Track,
+    Hand,
+}
+
+impl PerformColorMode {
+    pub const ALL: [Self; 2] = [Self::Track, Self::Hand];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Track => "Track",
+            Self::Hand => "Hand",
+        }
+    }
+}
+
 /// Tabs of the bottom editor.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EditorTab {
@@ -74,6 +93,10 @@ pub struct Ui {
     pub editor_max: bool,
     pub editor_h: f32,
     pub main: MainView,
+    pub perform_color: PerformColorMode,
+    pub show_global_tracks: bool,
+    /// Selected tempo point in the Global Tempo track, identified by its tick.
+    pub selected_tempo: Option<u64>,
     pub tab: EditorTab,
     pub region_open: bool,
     pub track_open: bool,
@@ -157,6 +180,21 @@ pub enum Drag {
         region: Id,
         len0: u64,
     },
+    /// Dragging a point in the Global Tempo track.
+    TempoPoint {
+        /// Index of the dragged point in `base`.
+        index: usize,
+        /// Original tempo list when the drag started (sorted, unique ticks).
+        base: Vec<surf_core::song::Tempo>,
+        /// True when dragging a point newly inserted on pointer-down so add +
+        /// drag remain one undo step.
+        adding: bool,
+        /// Pointer origin in tracks-local coordinates for drag-slop detection.
+        x0: f32,
+        y0: f32,
+        /// Whether the drag has crossed `DRAG_SLOP` (always true when `adding`).
+        active: bool,
+    },
     Marquee {
         tracks: bool,
     },
@@ -176,6 +214,9 @@ impl Default for Ui {
             editor_max: false,
             editor_h: size::EDITOR_H,
             main: MainView::Tracks,
+            perform_color: PerformColorMode::Track,
+            show_global_tracks: false,
+            selected_tempo: None,
             tab: EditorTab::PianoRoll,
             region_open: true,
             track_open: false,
@@ -350,6 +391,7 @@ impl SurfApp {
     /// Reset the editors after the whole project was replaced.
     pub fn after_project_replaced(&mut self) {
         self.ui.edit = Editing::default();
+        self.ui.selected_tempo = None;
         // A new project starts at bar 1 and its first track.
         self.ui.tracks_scroll_x = 0.0;
         self.ui.tracks_scroll_y = 0.0;
@@ -510,6 +552,11 @@ impl SurfApp {
                 if self.ui.drag.take().is_some() {
                     self.session.history.cancel(&mut self.session.project);
                     self.ui.edit.reconcile(&self.session.project);
+                    if let Some(tick) = self.ui.selected_tempo
+                        && !self.session.project.tempos.iter().any(|t| t.tick == tick)
+                    {
+                        self.ui.selected_tempo = None;
+                    }
                     self.session.project_changed();
                 }
                 self.ui.marquee = None;
@@ -597,16 +644,19 @@ impl SurfApp {
     }
 
     pub fn seek_bars(&mut self, bars: f64) {
-        let (beats_per_bar, _) = self.session.time_signature();
-        let bar_secs = 60.0 / self.session.bpm().max(1.0) * beats_per_bar.max(1) as f64;
-        let now = self.session.position();
-        let current = (now / bar_secs + 1e-6).floor();
-        let target = if bars < 0.0 && now - current * bar_secs > 0.05 {
-            current
+        let p = &self.session.project;
+        let bar_ticks = p.ticks_per_bar().max(1) as f64;
+        let now_sec = self.session.position();
+        let now_tick = p.sec_to_tick_f64(now_sec);
+        let current_bar = (now_tick / bar_ticks + 1e-6).floor();
+        let current_bar_sec = p.tick_to_sec((current_bar.max(0.0) * bar_ticks).round() as u64);
+        let target_bar = if bars < 0.0 && now_sec - current_bar_sec > 0.05 {
+            current_bar
         } else {
-            current + bars
+            current_bar + bars
         };
-        self.session.seek(target.max(0.0) * bar_secs);
+        let target_tick = (target_bar.max(0.0) * bar_ticks).round() as u64;
+        self.session.seek(p.tick_to_sec(target_tick));
     }
 
     pub fn planned(&mut self, what: &str) {
@@ -787,6 +837,26 @@ impl Render for SurfApp {
     }
 }
 
+impl SurfApp {
+    /// Handle the Delete action, routing to the selected tempo point only when
+    /// the Global Tempo lane is actually visible.
+    pub(crate) fn handle_delete(&mut self) {
+        let tempo_lane_visible = self.ui.main == MainView::Tracks
+            && !(self.ui.show_editor && self.ui.editor_max)
+            && self.ui.show_global_tracks;
+        if tempo_lane_visible
+            && self.ui.edit.focus == editing::Focus::Tracks
+            && self.ui.edit.regions.is_empty()
+            && let Some(tick) = self.ui.selected_tempo
+            && tick > 0
+            && views::tracks::delete_tempo_point(self, tick)
+        {
+            return;
+        }
+        editing::delete(&mut self.session, &mut self.ui.edit);
+    }
+}
+
 /// The menu commands, handled on the window root. A shortcut and a menu
 /// click land here alike.
 fn actions(d: gpui::Stateful<gpui::Div>, cx: &mut Context<SurfApp>) -> gpui::Stateful<gpui::Div> {
@@ -835,7 +905,7 @@ fn actions(d: gpui::Stateful<gpui::Div>, cx: &mut Context<SurfApp>) -> gpui::Sta
         ed::copy(&mut a.session, &mut a.ui.edit);
     });
     let d = on::<menu::Paste>(d, cx, |a| ed::paste(&mut a.session, &mut a.ui.edit));
-    let d = on::<menu::Delete>(d, cx, |a| ed::delete(&mut a.session, &mut a.ui.edit));
+    let d = on::<menu::Delete>(d, cx, |a| a.handle_delete());
     let d = on::<menu::SelectAll>(d, cx, |a| ed::select_all(&a.session, &mut a.ui.edit));
     let d = on::<menu::Quantize>(d, cx, |a| ed::quantize(&mut a.session, &a.ui.edit));
     let d = on::<menu::SplitAtPlayhead>(d, cx, |a| {

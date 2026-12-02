@@ -107,6 +107,20 @@ pub mod color {
     pub const KEY_WHITE_ACTIVE: Rgba = rgb(0x6cb8d6);
     pub const KEY_BLACK_ACTIVE: Rgba = rgb(0x4f8ea8);
 
+    // Hand
+    /// Left hand (LH) note and badge colour
+    pub const HAND_LEFT: Rgba = rgb(0x6b96d6);
+    /// Right hand (RH) note and badge colour
+    pub const HAND_RIGHT: Rgba = rgb(0xd48f60);
+
+    // Tempo
+    /// Tempo curve stroke
+    pub const TEMPO_LINE: Rgba = rgb(0x6cb8d6);
+    /// Tempo curve fill below line
+    pub const TEMPO_FILL: Rgba = rgba(0x6cb8d61f);
+    /// Tempo point handle
+    pub const TEMPO_NODE: Rgba = rgb(0xd6b25e);
+
     // Slots
     pub const SLOT_INST_BUILTIN: SlotColors = SlotColors {
         fg: rgb(0x6cc596),
@@ -173,9 +187,7 @@ pub mod size {
     pub const TOOLBAR_H: f32 = 32.0;
     pub const PANE_HEADER_H: f32 = 30.0;
     pub const STATUS_BAR_H: f32 = 24.0;
-    /// In-window menu bar, where the OS doesn't draw one.
     pub const MENU_BAR_H: f32 = 26.0;
-    /// Width of an open menu in that bar.
     pub const MENU_W: f32 = 230.0;
     pub const ICON_BUTTON: f32 = 28.0;
     pub const ICON: f32 = 14.0;
@@ -203,6 +215,7 @@ pub mod size {
     pub const TRACKS_BEAT_W: f32 = 11.0;
     pub const TRACKS_BEAT_W_MIN: f32 = 3.0;
     pub const TRACKS_BEAT_W_MAX: f32 = 90.0;
+    pub const TEMPO_LANE_H: f32 = 68.0;
     pub const STRIP_W: f32 = 80.0;
     pub const STRIP_SLOT_H: f32 = 18.0;
     pub const STRIP_KNOB: f32 = 24.0;

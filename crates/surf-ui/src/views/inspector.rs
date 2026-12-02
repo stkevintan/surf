@@ -7,7 +7,7 @@ use crate::icons;
 use crate::shell::{SurfApp, on_click};
 use crate::theme::{color, font, size};
 use crate::views::{self, strip};
-use crate::widgets::field;
+use crate::widgets::{field, segment, segmented};
 
 pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let s = &app.session;
@@ -23,6 +23,7 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .or_else(|| p.tracks.first());
     let track_name = track.map_or("–".to_string(), |t| t.name.clone());
     let channel = track.map_or(0, |t| t.channel);
+    let track_hand = track.and_then(|t| t.hand);
     let track_id = track.map(|t| t.id);
 
     let region = section(
@@ -65,6 +66,7 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                     "MIDI Channel",
                     channel_stepper(cx, track_id, channel),
                 ))
+                .child(param("Hand", hand_picker(cx, track_id, track_hand)))
                 .child(param("Freeze", field("Off")))
                 .child(param("Transpose", field("0").font_family(font::MONO)))
                 .child(param("Key Limit", field("C-2  G8").font_family(font::MONO))),
@@ -263,4 +265,32 @@ fn channel_stepper(
                 .flex_1(),
         )
         .child(step(cx, "+", 1))
+}
+
+/// Auto | LH | RH : default hand for a track's notes.
+fn hand_picker(
+    cx: &mut Context<SurfApp>,
+    track: Option<surf_core::project::Id>,
+    current: Option<surf_core::song::Hand>,
+) -> gpui::Div {
+    use surf_core::song::Hand;
+    let opts: [(&str, Option<Hand>, &str); 3] = [
+        ("Auto", None, "th-hand-auto"),
+        ("LH", Some(Hand::Left), "th-hand-lh"),
+        ("RH", Some(Hand::Right), "th-hand-rh"),
+    ];
+    segmented().children(opts.into_iter().map(|(text, value, id)| {
+        on_click(
+            segment(text, current == value).id(id).flex_1(),
+            cx,
+            move |a| {
+                let Some(t) = track else { return };
+                crate::editing::set_track(
+                    &mut a.session,
+                    t,
+                    surf_core::edit::TrackField::Hand(value),
+                );
+            },
+        )
+    }))
 }

@@ -7,7 +7,7 @@
 //! stacking a new one, and [`History::commit`] seals it on pointer-up.
 
 use crate::project::{ControlEvent, Id, Note, Project, Region, Track};
-use crate::song::CC_SUSTAIN;
+use crate::song::{CC_SUSTAIN, Hand, MAX_VOICE, Tempo, normalize_tempos};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
@@ -32,6 +32,16 @@ pub enum Edit {
     SetVelocity {
         region: Id,
         velocities: Vec<(Id, u8)>,
+    },
+    /// Set per-note piano hand overrides (`None` inherits the track hand).
+    SetNoteHand {
+        region: Id,
+        hands: Vec<(Id, Option<Hand>)>,
+    },
+    /// Set per-note polyphonic voice (`0` = unassigned, `1..=4` = Voice 1..4).
+    SetNoteVoice {
+        region: Id,
+        voices: Vec<(Id, u8)>,
     },
     /// Insert notes as given (ids already allocated).
     AddNotes {
@@ -134,6 +144,10 @@ pub enum Edit {
         track: Id,
         field: TrackField,
     },
+    /// Replace the project's global tempo map (normalized on apply).
+    SetTempos {
+        tempos: Vec<Tempo>,
+    },
 
     /// Several edits as one undo step.
     Batch(Vec<Edit>),
@@ -148,6 +162,8 @@ pub enum TrackField {
     Channel(u8),
     /// The plugin the track plays; None is the built-in piano.
     Instrument(Option<std::path::PathBuf>),
+    /// Optional default piano hand for notes on this track.
+    Hand(Option<Hand>),
 }
 
 impl Edit {
@@ -199,6 +215,36 @@ impl Edit {
                     for (id, v) in velocities {
                         if let Some(n) = r.notes.iter_mut().find(|n| n.id == *id) {
                             n.velocity = (*v).clamp(1, 127);
+                        }
+                    }
+                }
+                Edit::RestoreNotes {
+                    region: *region,
+                    notes: before,
+                }
+            }
+            Edit::SetNoteHand { region, hands } => {
+                let ids: Vec<Id> = hands.iter().map(|(id, _)| *id).collect();
+                let before = snapshot(p, *region, &ids);
+                if let Some(r) = p.region_mut(*region) {
+                    for (id, hand) in hands {
+                        if let Some(n) = r.notes.iter_mut().find(|n| n.id == *id) {
+                            n.hand = *hand;
+                        }
+                    }
+                }
+                Edit::RestoreNotes {
+                    region: *region,
+                    notes: before,
+                }
+            }
+            Edit::SetNoteVoice { region, voices } => {
+                let ids: Vec<Id> = voices.iter().map(|(id, _)| *id).collect();
+                let before = snapshot(p, *region, &ids);
+                if let Some(r) = p.region_mut(*region) {
+                    for (id, voice) in voices {
+                        if let Some(n) = r.notes.iter_mut().find(|n| n.id == *id) {
+                            n.voice = (*voice).min(MAX_VOICE);
                         }
                     }
                 }
@@ -592,11 +638,18 @@ impl Edit {
                     TrackField::Instrument(v) => {
                         TrackField::Instrument(std::mem::replace(&mut t.instrument, v.clone()))
                     }
+                    TrackField::Hand(v) => TrackField::Hand(std::mem::replace(&mut t.hand, *v)),
                 };
                 Edit::SetTrack {
                     track: *track,
                     field: old,
                 }
+            }
+            Edit::SetTempos { tempos } => {
+                let mut next = tempos.clone();
+                normalize_tempos(&mut next);
+                let before = std::mem::replace(&mut p.tempos, next);
+                Edit::SetTempos { tempos: before }
             }
 
             Edit::Batch(edits) => {
@@ -1253,6 +1306,14 @@ mod tests {
             grid: 120,
             strength: 1.0,
         });
+        round_trips(Edit::SetNoteHand {
+            region: r,
+            hands: ns.iter().map(|id| (*id, Some(Hand::Right))).collect(),
+        });
+        round_trips(Edit::SetNoteVoice {
+            region: r,
+            voices: ns.iter().map(|id| (*id, 2)).collect(),
+        });
         round_trips(Edit::AddNotes {
             region: r,
             notes: vec![Note {
@@ -1261,6 +1322,8 @@ mod tests {
                 velocity: 64,
                 start: 100,
                 len: 50,
+                hand: Some(Hand::Right),
+                voice: 1,
             }],
         });
     }
@@ -1331,6 +1394,13 @@ mod tests {
         round_trips(Edit::SetTrack {
             track: p.tracks[0].id,
             field: TrackField::Instrument(Some("/plugins/Kontakt 8.vst3".into())),
+        });
+        round_trips(Edit::SetTrack {
+            track: p.tracks[0].id,
+            field: TrackField::Hand(Some(Hand::Left)),
+        });
+        round_trips(Edit::SetTempos {
+            tempos: vec![Tempo::ramp(0, 100.0), Tempo::step(960, 72.0)],
         });
     }
 
@@ -1722,6 +1792,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![
                 Region {
                     id: r1,
@@ -1795,6 +1866,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![
                 Region {
                     id: a,
@@ -1868,6 +1940,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![
                 Region {
                     id: long_r,
@@ -1939,6 +2012,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![
                 Region {
                     id: a,
@@ -2026,6 +2100,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![
                 Region {
                     id: a,
@@ -2105,6 +2180,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![
                 Region {
                     id: a,
@@ -2186,6 +2262,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![
                 Region {
                     id: a2,
@@ -2259,6 +2336,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![
                 Region {
                     id: a,
@@ -2335,6 +2413,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![
                 Region {
                     id: a2,
@@ -2380,5 +2459,55 @@ mod tests {
             p2.tracks[0].regions, snap2.tracks[0].regions,
             "split that reverses simultaneous overlapping controls must be rejected"
         );
+    }
+
+    #[test]
+    fn split_and_join_preserve_note_hand_and_voice() {
+        let mut p = project();
+        let r = region(&p, 0);
+        let ns = notes(&p, 0);
+        Edit::SetNoteHand {
+            region: r,
+            hands: vec![
+                (ns[0], Some(Hand::Left)),
+                (ns[1], Some(Hand::Right)),
+                (ns[2], Some(Hand::Left)),
+                (ns[3], Some(Hand::Right)),
+            ],
+        }
+        .apply(&mut p);
+        Edit::SetNoteVoice {
+            region: r,
+            voices: vec![(ns[0], 1), (ns[2], 3)],
+        }
+        .apply(&mut p);
+        let before: Vec<(u8, Option<Hand>, u8)> = p.tracks[0].regions[0]
+            .notes
+            .iter()
+            .map(|n| (n.key, n.hand, n.voice))
+            .collect();
+        let new_r = p.alloc();
+        let new_ids = vec![p.alloc(), p.alloc(), p.alloc(), p.alloc()];
+        Edit::SplitRegion {
+            region: r,
+            at: 960,
+            new_region: new_r,
+            new_notes: new_ids,
+            new_controls: vec![],
+        }
+        .apply(&mut p);
+        assert_eq!(p.tracks[0].regions[1].notes[0].hand, Some(Hand::Left));
+        assert_eq!(p.tracks[0].regions[1].notes[0].voice, 3);
+        Edit::JoinRegions {
+            regions: vec![r, new_r],
+            new_controls: vec![],
+        }
+        .apply(&mut p);
+        let after: Vec<(u8, Option<Hand>, u8)> = p.tracks[0].regions[0]
+            .notes
+            .iter()
+            .map(|n| (n.key, n.hand, n.voice))
+            .collect();
+        assert_eq!(after, before);
     }
 }

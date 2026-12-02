@@ -14,13 +14,16 @@ use gpui::{
 
 use surf_core::edit::{Edit, TrackField};
 use surf_core::project::{Id, Project};
+use surf_core::song::{MAX_BPM, MIN_BPM, Tempo, TempoCurve, normalize_tempos};
 
 use crate::editing::{self, Focus, Snap, Tool};
 use crate::icons;
 use crate::shell::{Drag, EditorTab, MainView, SurfApp, on_click, pane_header};
 use crate::theme::{color, font, radius, size};
 use crate::views::{self, mix, with_alpha};
-use crate::widgets::{Tone, Tooltip, header_icon, label, msr, segment, segmented};
+use crate::widgets::{
+    Tone, Tooltip, button as text_button, header_icon, label, msr, segment, segmented,
+};
 
 /// Width of the region edge that resizes instead of moving.
 const EDGE: f32 = 6.0;
@@ -191,6 +194,7 @@ fn headers(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 .opacity(if audible { 1.0 } else { 0.55 })
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                    this.ui.selected_tempo = None;
                     this.ui.edit.select_track(id);
                     this.ui.edit.focus = Focus::Tracks;
                     cx.notify();
@@ -229,11 +233,39 @@ fn headers(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                         .min_w(px(0.0))
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(t.name.clone()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(t.name.clone()),
+                                )
+                                .when_some(t.hand, |d, h| {
+                                    let hc = views::hand_color(h);
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(4.0))
+                                            .py(px(1.0))
+                                            .rounded(px(radius::XS))
+                                            .bg(with_alpha(hc, 0.18))
+                                            .border_1()
+                                            .border_color(with_alpha(hc, 0.55))
+                                            .font_family(font::LABEL)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(9.0))
+                                            .text_color(hc)
+                                            .child(h.label()),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -334,8 +366,35 @@ fn headers(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 ))
                 .child(label("Tracks"))
                 .child(div().flex_1())
-                .child(label("Global ▸").opacity(0.4)),
+                .child(on_click(
+                    div()
+                        .id("global-tracks-toggle")
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(radius::SM))
+                        .hover(|d| d.bg(color::HOVER))
+                        .cursor_pointer()
+                        .child(
+                            label(if app.ui.show_global_tracks {
+                                "Global ▾"
+                            } else {
+                                "Global ▸"
+                            })
+                            .text_color(
+                                if app.ui.show_global_tracks {
+                                    color::ACCENT_FG
+                                } else {
+                                    color::TEXT_TERTIARY
+                                },
+                            ),
+                        ),
+                    cx,
+                    |a| a.ui.show_global_tracks = !a.ui.show_global_tracks,
+                )),
         )
+        .when(app.ui.show_global_tracks, |d| {
+            d.child(tempo_header(app, cx))
+        })
         // Rows scroll with the lanes beside them.
         .child(
             div().flex_1().min_h(px(0.0)).overflow_hidden().child(
@@ -347,6 +406,229 @@ fn headers(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                     .children(rows),
             ),
         )
+}
+
+/// The tempo point targeted by the Global Tempo header controls: either the
+/// explicitly selected point or the latest point at or before the playhead's
+/// fractional tick (never rounding forward into a future tempo change).
+pub(crate) fn active_tempo_point(app: &SurfApp) -> Option<Tempo> {
+    let p = &app.session.project;
+    if let Some(tick) = app.ui.selected_tempo
+        && let Some(pt) = p.tempos.iter().find(|t| t.tick == tick)
+    {
+        return Some(*pt);
+    }
+    let now_tick = p.sec_to_tick_f64(app.session.position());
+    p.tempos
+        .iter()
+        .rev()
+        .find(|t| (t.tick as f64) <= now_tick)
+        .or_else(|| p.tempos.first())
+        .copied()
+}
+
+/// Header for the Global Tempo track when expanded.
+fn tempo_header(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
+    let p = &app.session.project;
+    let selected_pt = app
+        .ui
+        .selected_tempo
+        .and_then(|tick| p.tempos.iter().find(|t| t.tick == tick))
+        .copied();
+    let active_pt = active_tempo_point(app);
+    let display_bpm = selected_pt
+        .map(|t| t.bpm)
+        .unwrap_or_else(|| p.bpm_at_sec(app.session.position()));
+    let active_curve = active_pt.map_or(TempoCurve::Step, |t| t.curve);
+    let can_delete = selected_pt.is_some_and(|t| t.tick > 0);
+    let target_tick = active_pt.map_or(0, |t| t.tick);
+
+    div()
+        .id("tempo-header")
+        .flex()
+        .flex_row()
+        .flex_none()
+        .h(px(size::TEMPO_LANE_H))
+        .bg(color::PANEL)
+        .border_b_1()
+        .border_color(color::LINE_STRONG)
+        .child(div().flex_none().w(px(3.0)).bg(color::TEMPO_LINE))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .flex_1()
+                .min_w(px(0.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(label("Tempo").text_color(color::TEMPO_LINE))
+                        .child(
+                            div()
+                                .font_family(font::MONO)
+                                .text_size(px(11.0))
+                                .text_color(color::TEXT_PRIMARY)
+                                .child(format!("{} BPM", views::bpm_label(display_bpm))),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            segmented()
+                                .child(on_click(
+                                    segment("Step", active_curve == TempoCurve::Step)
+                                        .id("tempo-curve-step")
+                                        .px(px(6.0)),
+                                    cx,
+                                    move |a| set_tempo_curve(a, target_tick, TempoCurve::Step),
+                                ))
+                                .child(on_click(
+                                    segment("Ramp", active_curve == TempoCurve::Ramp)
+                                        .id("tempo-curve-ramp")
+                                        .px(px(6.0)),
+                                    cx,
+                                    move |a| set_tempo_curve(a, target_tick, TempoCurve::Ramp),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(on_click(
+                            text_button("−5")
+                                .id("tempo-bpm-down")
+                                .h(px(20.0))
+                                .px(px(6.0)),
+                            cx,
+                            move |a| nudge_tempo_bpm(a, target_tick, -5.0),
+                        ))
+                        .child(on_click(
+                            text_button("+5").id("tempo-bpm-up").h(px(20.0)).px(px(6.0)),
+                            cx,
+                            move |a| nudge_tempo_bpm(a, target_tick, 5.0),
+                        ))
+                        .child(on_click(
+                            text_button("+Pt")
+                                .id("tempo-add-point")
+                                .h(px(20.0))
+                                .px(px(6.0)),
+                            cx,
+                            add_tempo_at_playhead,
+                        ))
+                        .child(div().flex_1())
+                        .child(on_click(
+                            text_button("Del")
+                                .id("tempo-del-point")
+                                .h(px(20.0))
+                                .px(px(6.0))
+                                .opacity(if can_delete { 1.0 } else { 0.4 }),
+                            cx,
+                            move |a| {
+                                focus_tempo_lane(a);
+                                if let Some(tick) = a.ui.selected_tempo
+                                    && tick > 0
+                                {
+                                    delete_tempo_point(a, tick);
+                                }
+                            },
+                        )),
+                ),
+        )
+}
+
+fn focus_tempo_lane(app: &mut SurfApp) {
+    app.ui.edit.focus = Focus::Tracks;
+    app.ui.edit.regions.clear();
+}
+
+/// Curve to assign to a newly inserted point at `tick` so inserting inside an
+/// active ramp preserves the ramp trajectory rather than flattening its tail.
+fn inherited_curve_at(tempos: &[Tempo], tick: u64) -> TempoCurve {
+    let mut prev_curve = TempoCurve::Step;
+    for t in tempos {
+        if t.tick > tick {
+            return prev_curve;
+        }
+        prev_curve = t.curve;
+    }
+    TempoCurve::Step
+}
+
+fn set_tempo_curve(app: &mut SurfApp, tick: u64, curve: TempoCurve) {
+    focus_tempo_lane(app);
+    let mut tempos = app.session.project.tempos.clone();
+    normalize_tempos(&mut tempos);
+    if let Some(pt) = tempos.iter_mut().find(|t| t.tick == tick) {
+        app.ui.selected_tempo = Some(tick);
+        if pt.curve == curve {
+            return;
+        }
+        pt.curve = curve;
+        editing::set_tempos(&mut app.session, "Edit Tempo Curve", tempos);
+    }
+}
+
+pub(crate) fn nudge_tempo_bpm(app: &mut SurfApp, tick: u64, delta: f64) {
+    focus_tempo_lane(app);
+    let mut tempos = app.session.project.tempos.clone();
+    normalize_tempos(&mut tempos);
+    if let Some(pt) = tempos.iter_mut().find(|t| t.tick == tick) {
+        app.ui.selected_tempo = Some(tick);
+        let next = if delta > 0.0 {
+            (pt.bpm + delta).min(MAX_BPM.max(pt.bpm))
+        } else {
+            (pt.bpm + delta).max(MIN_BPM.min(pt.bpm))
+        };
+        if (next - pt.bpm).abs() < 1e-9 {
+            return;
+        }
+        pt.bpm = next;
+        editing::set_tempos(&mut app.session, "Edit Tempo", tempos);
+    }
+}
+
+pub(crate) fn add_tempo_at_playhead(app: &mut SurfApp) {
+    focus_tempo_lane(app);
+    let p = &app.session.project;
+    let tick = p.sec_to_tick(app.session.position());
+    let bpm = p.bpm_at_tick(tick);
+    let mut tempos = p.tempos.clone();
+    normalize_tempos(&mut tempos);
+    if tempos.iter().any(|t| t.tick == tick) {
+        app.ui.selected_tempo = Some(tick);
+        return;
+    }
+    let curve = inherited_curve_at(&tempos, tick);
+    tempos.push(Tempo { tick, bpm, curve });
+    normalize_tempos(&mut tempos);
+    editing::set_tempos(&mut app.session, "Add Tempo Point", tempos);
+    app.ui.selected_tempo = Some(tick);
+}
+
+/// Remove a non-zero tempo point by its tick. Returns whether a point was removed.
+pub(crate) fn delete_tempo_point(app: &mut SurfApp, tick: u64) -> bool {
+    if tick == 0 {
+        return false;
+    }
+    let mut tempos = app.session.project.tempos.clone();
+    let before = tempos.len();
+    tempos.retain(|t| t.tick != tick);
+    if tempos.len() == before {
+        return false;
+    }
+    normalize_tempos(&mut tempos);
+    editing::set_tempos(&mut app.session, "Delete Tempo Point", tempos);
+    if app.ui.selected_tempo == Some(tick) {
+        app.ui.selected_tempo = None;
+    }
+    true
 }
 
 fn track_toggle(
@@ -378,26 +660,58 @@ struct Geom {
     tick_w: f32,
     scroll_x: f32,
     scroll_y: f32,
+    tempo_h: f32,
 }
 
 /// How far the lanes can scroll down: until the last lane's bottom reaches the
 /// bottom of a view `view_h` tall.
-fn max_scroll_y(tracks: usize, view_h: f32) -> f32 {
-    (tracks as f32 * size::LANE_H - (view_h - size::RULER_TRACKS_H)).max(0.0)
+fn max_scroll_y(tracks: usize, view_h: f32, tempo_h: f32) -> f32 {
+    (tracks as f32 * size::LANE_H - (view_h - size::RULER_TRACKS_H - tempo_h)).max(0.0)
+}
+
+fn tempo_y(bpm: f64, top: f32, h: f32) -> f32 {
+    let pad = 8.0;
+    let inner = (h - pad * 2.0).max(1.0);
+    let frac = ((bpm - MIN_BPM) / (MAX_BPM - MIN_BPM)).clamp(0.0, 1.0) as f32;
+    top + pad + (1.0 - frac) * inner
+}
+
+fn bpm_at_y(y: f32, top: f32, h: f32, fine: bool) -> f64 {
+    let pad = 8.0;
+    let inner = (h - pad * 2.0).max(1.0);
+    let frac = (1.0 - (y - (top + pad)) / inner).clamp(0.0, 1.0) as f64;
+    let raw = MIN_BPM + frac * (MAX_BPM - MIN_BPM);
+    let step = if fine { 0.5 } else { 1.0 };
+    ((raw / step).round() * step).clamp(MIN_BPM, MAX_BPM)
 }
 
 impl Geom {
     fn of(app: &SurfApp) -> Self {
         let p = &app.session.project;
         let b = app.ui.tracks_bounds.get();
+        let tempo_h = if app.ui.show_global_tracks {
+            size::TEMPO_LANE_H
+        } else {
+            0.0
+        };
         // Clamped here, so painting and hit testing agree after tracks go away.
-        let max_y = max_scroll_y(p.tracks.len(), f32::from(b.size.height));
+        let max_y = max_scroll_y(p.tracks.len(), f32::from(b.size.height), tempo_h);
         Self {
             origin: b.origin,
             tick_w: app.ui.tracks_beat_w / p.ticks_per_beat() as f32,
             scroll_x: app.ui.tracks_scroll_x.max(0.0),
             scroll_y: app.ui.tracks_scroll_y.clamp(0.0, max_y),
+            tempo_h,
         }
+    }
+    fn lanes_top(&self) -> f32 {
+        size::RULER_TRACKS_H + self.tempo_h
+    }
+    fn in_tempo(&self, y: f32) -> bool {
+        self.tempo_h > 0.0 && y >= size::RULER_TRACKS_H && y < self.lanes_top()
+    }
+    fn x_of_tick(&self, tick: u64) -> f32 {
+        tick as f32 * self.tick_w - self.scroll_x
     }
     /// Ticks (fractional) under local x.
     fn tick_f(&self, x: f32) -> f32 {
@@ -405,7 +719,7 @@ impl Geom {
     }
     /// Local y of the top of lane `i`.
     fn lane_y(&self, i: usize) -> f32 {
-        size::RULER_TRACKS_H + i as f32 * size::LANE_H - self.scroll_y
+        self.lanes_top() + i as f32 * size::LANE_H - self.scroll_y
     }
     fn local(&self, pos: Point<Pixels>) -> (f32, f32) {
         (
@@ -417,15 +731,17 @@ impl Geom {
         self.tick_f(x).max(0.0) as u64
     }
     fn track_at(&self, y: f32) -> Option<usize> {
-        if y < size::RULER_TRACKS_H {
+        if y < self.lanes_top() {
             return None;
         }
-        Some(((y - size::RULER_TRACKS_H + self.scroll_y) / size::LANE_H) as usize)
+        Some(((y - self.lanes_top() + self.scroll_y) / size::LANE_H) as usize)
     }
 }
 
 enum Hit {
     Ruler,
+    TempoPoint(usize),
+    TempoLane,
     Region { id: Id, edge: bool },
     Lane(Id),
     Nothing,
@@ -434,6 +750,23 @@ enum Hit {
 fn hit(p: &Project, g: &Geom, x: f32, y: f32) -> Hit {
     if y < size::RULER_TRACKS_H {
         return Hit::Ruler;
+    }
+    if g.in_tempo(y) {
+        if let Some((idx, _)) = p
+            .tempos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let dx = x - g.x_of_tick(t.tick);
+                let dy = y - tempo_y(t.bpm, size::RULER_TRACKS_H, g.tempo_h);
+                let dist = dx.hypot(dy);
+                (dist <= 9.0).then_some((i, dist))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            return Hit::TempoPoint(idx);
+        }
+        return Hit::TempoLane;
     }
     let Some(ti) = g.track_at(y) else {
         return Hit::Nothing;
@@ -471,10 +804,11 @@ fn timeline(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let selected_regions = app.ui.edit.regions.clone();
     let edit_region = app.ui.edit.edit_region;
     let selected_track = app.ui.edit.track;
+    let selected_tempo = app.ui.selected_tempo;
     let marquee = app.ui.marquee;
     let bounds_cell = app.ui.tracks_bounds.clone();
     let g = Geom::of(app);
-    let (scroll_x, scroll_y) = (g.scroll_x, g.scroll_y);
+    let (scroll_x, scroll_y, tempo_h) = (g.scroll_x, g.scroll_y, g.tempo_h);
 
     let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut gpui::App| {
         bounds_cell.set(bounds);
@@ -482,139 +816,325 @@ fn timeline(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         let w = f32::from(bounds.size.width);
         let h = f32::from(bounds.size.height);
         let ruler = size::RULER_TRACKS_H;
+        let lanes_top = ruler + tempo_h;
         let x_of = |tick: f32| o.x + px(tick * tick_w - scroll_x);
-        let lane_top = |i: usize| ruler + i as f32 * size::LANE_H - scroll_y;
+        let lane_top = |i: usize| lanes_top + i as f32 * size::LANE_H - scroll_y;
 
         window.paint_quad(fill(bounds, color::LANE));
-        for (i, t) in p.tracks.iter().enumerate() {
-            let y = o.y + px(lane_top(i));
-            if selected_track == Some(t.id) {
-                window.paint_quad(fill(
-                    Bounds::new(point(o.x, y), gsize(px(w), px(size::LANE_H))),
-                    color::LANE_SEL,
-                ));
-            }
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(o.x, y + px(size::LANE_H - 1.0)),
-                    gsize(px(w), px(1.0)),
+        window.with_content_mask(
+            Some(gpui::ContentMask {
+                bounds: Bounds::new(
+                    point(o.x, o.y + px(lanes_top)),
+                    gsize(px(w), px((h - lanes_top).max(0.0))),
                 ),
-                color::LINE_ROW,
-            ));
-        }
-        // Grid: bars brighter than beats; beats hidden when zoomed far out.
-        let step = if beat_w < 8.0 { per_bar as i64 } else { 1 };
-        // Start at the first visible line, on the step's own grid.
-        let first = (scroll_x / beat_w).floor() as i64;
-        let mut b = first - first.rem_euclid(step);
-        let last = ((scroll_x + w) / beat_w).ceil() as i64 + 1;
-        while b <= last {
-            let bar = b as f64 % per_bar == 0.0;
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(o.x + px(b as f32 * beat_w - scroll_x), o.y + px(ruler)),
-                    gsize(px(1.0), px(h - ruler)),
-                ),
-                if bar {
-                    color::GRID_BAR
-                } else {
-                    color::GRID_BEAT
-                },
-            ));
-            b += step;
-        }
-        let end_x = x_of(p.end() as f32);
-        if end_x < o.x + px(w) {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(end_x, o.y + px(ruler)),
-                    gsize(o.x + px(w) - end_x, px(h - ruler)),
-                ),
-                color::GRID_OUTSIDE,
-            ));
-        }
-        // Regions
-        for (i, t) in p.tracks.iter().enumerate() {
-            let tc = views::track_color(t);
-            let audible = p.audible(t);
-            let ry = o.y + px(lane_top(i) + 2.0);
-            let rh = size::LANE_H - 5.0;
-            for r in &t.regions {
-                let x = x_of(r.start as f32);
-                let rw = (r.len as f32 * tick_w - 1.0).max(4.0);
-                let sel = selected_regions.contains(&r.id);
-                let alpha = if audible { 1.0 } else { 0.45 };
-                window.paint_quad(
-                    fill(
-                        Bounds::new(point(x + px(0.5), ry), gsize(px(rw), px(rh))),
-                        with_alpha(tc, if sel { 0.3 } else { 0.15 } * alpha),
-                    )
-                    .corner_radii(px(radius::SM))
-                    .border_widths(px(if sel { 1.5 } else { 1.0 }))
-                    .border_color(with_alpha(tc, if sel { 1.0 } else { 0.5 } * alpha)),
-                );
-                window.with_content_mask(
-                    Some(gpui::ContentMask {
-                        bounds: Bounds::new(point(x, ry), gsize(px(rw), px(rh))),
-                    }),
-                    |window| {
-                        let marker = if edit_region == Some(r.id) {
-                            " ●"
+            }),
+            |window| {
+                for (i, t) in p.tracks.iter().enumerate() {
+                    let y = o.y + px(lane_top(i));
+                    if selected_track == Some(t.id) {
+                        window.paint_quad(fill(
+                            Bounds::new(point(o.x, y), gsize(px(w), px(size::LANE_H))),
+                            color::LANE_SEL,
+                        ));
+                    }
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(o.x, y + px(size::LANE_H - 1.0)),
+                            gsize(px(w), px(1.0)),
+                        ),
+                        color::LINE_ROW,
+                    ));
+                }
+                // Grid: bars brighter than beats; beats hidden when zoomed far out.
+                let step = if beat_w < 8.0 { per_bar as i64 } else { 1 };
+                // Start at the first visible line, on the step's own grid.
+                let first = (scroll_x / beat_w).floor() as i64;
+                let mut b = first - first.rem_euclid(step);
+                let last = ((scroll_x + w) / beat_w).ceil() as i64 + 1;
+                while b <= last {
+                    let bar = b as f64 % per_bar == 0.0;
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(o.x + px(b as f32 * beat_w - scroll_x), o.y + px(lanes_top)),
+                            gsize(px(1.0), px((h - lanes_top).max(0.0))),
+                        ),
+                        if bar {
+                            color::GRID_BAR
+                        } else {
+                            color::GRID_BEAT
+                        },
+                    ));
+                    b += step;
+                }
+                let end_x = x_of(p.end() as f32);
+                if end_x < o.x + px(w) {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(end_x, o.y + px(lanes_top)),
+                            gsize(o.x + px(w) - end_x, px((h - lanes_top).max(0.0))),
+                        ),
+                        color::GRID_OUTSIDE,
+                    ));
+                }
+                // Regions
+                for (i, t) in p.tracks.iter().enumerate() {
+                    let tc = views::track_color(t);
+                    let audible = p.audible(t);
+                    let ry = o.y + px(lane_top(i) + 2.0);
+                    let rh = size::LANE_H - 5.0;
+                    for r in &t.regions {
+                        let x = x_of(r.start as f32);
+                        let rw = (r.len as f32 * tick_w - 1.0).max(4.0);
+                        let sel = selected_regions.contains(&r.id);
+                        let alpha = if audible { 1.0 } else { 0.45 };
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(point(x + px(0.5), ry), gsize(px(rw), px(rh))),
+                                with_alpha(tc, if sel { 0.3 } else { 0.15 } * alpha),
+                            )
+                            .corner_radii(px(radius::SM))
+                            .border_widths(px(if sel { 1.5 } else { 1.0 }))
+                            .border_color(with_alpha(tc, if sel { 1.0 } else { 0.5 } * alpha)),
+                        );
+                        window.with_content_mask(
+                            Some(gpui::ContentMask {
+                                bounds: Bounds::new(point(x, ry), gsize(px(rw), px(rh))),
+                            }),
+                            |window| {
+                                let marker = if edit_region == Some(r.id) {
+                                    " ●"
+                                } else {
+                                    ""
+                                };
+                                text(
+                                    window,
+                                    cx,
+                                    &format!("{}{marker}", r.name.to_uppercase()),
+                                    x + px(6.0),
+                                    ry + px(2.0),
+                                    10.5,
+                                    with_alpha(tc, alpha),
+                                    font::LABEL,
+                                    true,
+                                );
+                                let (lo, hi) = r.notes.iter().fold((127u8, 0u8), |(lo, hi), n| {
+                                    (lo.min(n.key), hi.max(n.key))
+                                });
+                                let span = (hi.saturating_sub(lo) as f32 + 2.0).max(1.0);
+                                let nh = ((rh - 20.0) / span).clamp(1.5, 3.0);
+                                for n in r.notes.iter().filter(|n| n.start < r.len) {
+                                    let nx = x_of((r.start + n.start) as f32);
+                                    let ny = ry
+                                        + px(16.0
+                                            + (hi as f32 + 1.0 - n.key as f32) / span
+                                                * (rh - 20.0));
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(nx, ny),
+                                            gsize(
+                                                px((n.len as f32 * tick_w - 1.0).max(1.5)),
+                                                px(nh),
+                                            ),
+                                        ),
+                                        with_alpha(tc, if sel { 1.0 } else { 0.8 } * alpha),
+                                    ));
+                                }
+                            },
+                        );
+                    }
+                    if recording && record_track == Some(t.id) {
+                        let rw = (playhead * tick_w).max(2.0);
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(point(x_of(0.0), ry), gsize(px(rw), px(rh))),
+                                with_alpha(color::RECORD, 0.4),
+                            )
+                            .corner_radii(px(radius::SM))
+                            .border_widths(px(1.0))
+                            .border_color(color::RECORD),
+                        );
+                    }
+                }
+                if let Some((a, b)) = marquee {
+                    let tl = point(a.x.min(b.x), a.y.min(b.y));
+                    let br = point(a.x.max(b.x), a.y.max(b.y));
+                    window.paint_quad(
+                        fill(Bounds::from_corners(tl, br), color::GRID_MARQUEE)
+                            .border_widths(px(1.0))
+                            .border_color(with_alpha(color::ACCENT_FG, 0.7)),
+                    );
+                }
+            },
+        );
+        // Global Tempo track lane directly beneath the ruler when expanded.
+        if tempo_h > 0.0 {
+            let tempo_bounds = Bounds::new(point(o.x, o.y + px(ruler)), gsize(px(w), px(tempo_h)));
+            window.with_content_mask(
+                Some(gpui::ContentMask {
+                    bounds: tempo_bounds,
+                }),
+                |window| {
+                    window.paint_quad(fill(tempo_bounds, color::PANEL));
+                    let step = if beat_w < 8.0 { per_bar as i64 } else { 1 };
+                    let first = (scroll_x / beat_w).floor() as i64;
+                    let mut b = first - first.rem_euclid(step);
+                    let last = ((scroll_x + w) / beat_w).ceil() as i64 + 1;
+                    while b <= last {
+                        let bar = b as f64 % per_bar == 0.0;
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(o.x + px(b as f32 * beat_w - scroll_x), o.y + px(ruler)),
+                                gsize(px(1.0), px(tempo_h)),
+                            ),
+                            if bar {
+                                color::GRID_BAR
+                            } else {
+                                color::GRID_SUB
+                            },
+                        ));
+                        b += step;
+                    }
+                    for ref_bpm in [60.0, 120.0, 180.0, 240.0] {
+                        let ry = o.y + px(tempo_y(ref_bpm, ruler, tempo_h));
+                        window.paint_quad(fill(
+                            Bounds::new(point(o.x, ry), gsize(px(w), px(1.0))),
+                            color::GRID_SUB,
+                        ));
+                    }
+                    let bottom = o.y + px(ruler + tempo_h - 1.0);
+                    for (i, t0) in p.tempos.iter().enumerate() {
+                        let next = p.tempos.get(i + 1);
+                        let x0 = x_of(t0.tick as f32);
+                        let x1 = next.map_or(o.x + px(w), |n| x_of(n.tick as f32));
+                        if x1 < o.x || x0 > o.x + px(w) {
+                            continue;
+                        }
+                        let y0 = o.y + px(tempo_y(t0.bpm, ruler, tempo_h));
+                        if t0.curve == TempoCurve::Ramp
+                            && let Some(t1) = next
+                            && x1 > x0
+                        {
+                            let vx0 = f32::from(x0.max(o.x));
+                            let vx1 = f32::from(x1.min(o.x + px(w)));
+                            let span = f32::from(x1 - x0).max(1.0);
+                            let mut sx = vx0;
+                            while sx < vx1 {
+                                let sw = (vx1 - sx).min(2.0);
+                                let frac = ((sx - f32::from(x0)) / span).clamp(0.0, 1.0) as f64;
+                                let bpm = t0.bpm + (t1.bpm - t0.bpm) * frac;
+                                let sy = o.y + px(tempo_y(bpm, ruler, tempo_h));
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(sx), sy), gsize(px(sw), bottom - sy)),
+                                    color::TEMPO_FILL,
+                                ));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(sx), sy - px(1.0)),
+                                        gsize(px(sw), px(2.0)),
+                                    ),
+                                    color::TEMPO_LINE,
+                                ));
+                                sx += 2.0;
+                            }
+                        } else {
+                            let vx0 = x0.max(o.x);
+                            let vx1 = x1.min(o.x + px(w));
+                            if vx1 > vx0 {
+                                window.paint_quad(fill(
+                                    Bounds::new(point(vx0, y0), gsize(vx1 - vx0, bottom - y0)),
+                                    color::TEMPO_FILL,
+                                ));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(vx0, y0 - px(0.75)),
+                                        gsize(vx1 - vx0, px(1.5)),
+                                    ),
+                                    color::TEMPO_LINE,
+                                ));
+                            }
+                            if let Some(t1) = next
+                                && x1 >= o.x
+                                && x1 <= o.x + px(w)
+                            {
+                                let y1 = o.y + px(tempo_y(t1.bpm, ruler, tempo_h));
+                                let top = y0.min(y1);
+                                let bot = y0.max(y1);
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(x1, top),
+                                        gsize(px(1.0), (bot - top).max(px(1.0))),
+                                    ),
+                                    with_alpha(color::TEMPO_LINE, 0.55),
+                                ));
+                            }
+                        }
+                    }
+                    for (i, t) in p.tempos.iter().enumerate() {
+                        let nx = x_of(t.tick as f32);
+                        if nx < o.x - px(8.0) || nx > o.x + px(w) + px(8.0) {
+                            continue;
+                        }
+                        let ny = o.y + px(tempo_y(t.bpm, ruler, tempo_h));
+                        let sel = selected_tempo == Some(t.tick);
+                        let sz = if sel { 9.0 } else { 7.0 };
+                        let fill_col = if sel || t.curve == TempoCurve::Ramp {
+                            color::TEMPO_NODE
+                        } else {
+                            color::TEMPO_LINE
+                        };
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(nx - px(sz / 2.0), ny - px(sz / 2.0)),
+                                    gsize(px(sz), px(sz)),
+                                ),
+                                fill_col,
+                            )
+                            .corner_radii(px(sz / 2.0))
+                            .border_widths(px(if sel { 1.5 } else { 1.0 }))
+                            .border_color(if sel {
+                                gpui::Rgba {
+                                    r: 1.0,
+                                    g: 1.0,
+                                    b: 1.0,
+                                    a: 1.0,
+                                }
+                            } else {
+                                color::VOID
+                            }),
+                        );
+                        let suffix = if t.curve == TempoCurve::Ramp && p.tempos.get(i + 1).is_some()
+                        {
+                            "~"
                         } else {
                             ""
+                        };
+                        let ly = if f32::from(ny - (o.y + px(ruler))) > 16.0 {
+                            ny - px(13.0)
+                        } else {
+                            ny + px(5.0)
                         };
                         text(
                             window,
                             cx,
-                            &format!("{}{marker}", r.name.to_uppercase()),
-                            x + px(6.0),
-                            ry + px(2.0),
-                            10.5,
-                            with_alpha(tc, alpha),
-                            font::LABEL,
-                            true,
+                            &format!("{}{suffix}", views::bpm_label(t.bpm)),
+                            nx + px(5.0),
+                            ly,
+                            9.0,
+                            if sel {
+                                color::TEXT_PRIMARY
+                            } else {
+                                color::TEXT_SECONDARY
+                            },
+                            font::MONO,
+                            false,
                         );
-                        let (lo, hi) = r
-                            .notes
-                            .iter()
-                            .fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.key), hi.max(n.key)));
-                        let span = (hi.saturating_sub(lo) as f32 + 2.0).max(1.0);
-                        let nh = ((rh - 20.0) / span).clamp(1.5, 3.0);
-                        for n in r.notes.iter().filter(|n| n.start < r.len) {
-                            let nx = x_of((r.start + n.start) as f32);
-                            let ny = ry
-                                + px(16.0 + (hi as f32 + 1.0 - n.key as f32) / span * (rh - 20.0));
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(nx, ny),
-                                    gsize(px((n.len as f32 * tick_w - 1.0).max(1.5)), px(nh)),
-                                ),
-                                with_alpha(tc, if sel { 1.0 } else { 0.8 } * alpha),
-                            ));
-                        }
-                    },
-                );
-            }
-            if recording && record_track == Some(t.id) {
-                let rw = (playhead * tick_w).max(2.0);
-                window.paint_quad(
-                    fill(
-                        Bounds::new(point(x_of(0.0), ry), gsize(px(rw), px(rh))),
-                        with_alpha(color::RECORD, 0.4),
-                    )
-                    .corner_radii(px(radius::SM))
-                    .border_widths(px(1.0))
-                    .border_color(color::RECORD),
-                );
-            }
-        }
-        if let Some((a, b)) = marquee {
-            let tl = point(a.x.min(b.x), a.y.min(b.y));
-            let br = point(a.x.max(b.x), a.y.max(b.y));
-            window.paint_quad(
-                fill(Bounds::from_corners(tl, br), color::GRID_MARQUEE)
-                    .border_widths(px(1.0))
-                    .border_color(with_alpha(color::ACCENT_FG, 0.7)),
+                    }
+                    window.paint_quad(fill(
+                        Bounds::new(point(o.x, bottom), gsize(px(w), px(1.0))),
+                        color::LINE_STRONG,
+                    ));
+                },
             );
         }
         // The ruler scrolls in time with the lanes; clip it to the view.
@@ -690,7 +1210,12 @@ pub(crate) fn scroll_by(app: &mut SurfApp, dx: f32, dy: f32, zoom: bool, sideway
     // scrolling or zooming under it would drop it on the wrong track or time.
     if matches!(
         app.ui.drag,
-        Some(Drag::MoveRegions { .. } | Drag::ResizeRegion { .. } | Drag::Marquee { tracks: true })
+        Some(
+            Drag::MoveRegions { .. }
+                | Drag::ResizeRegion { .. }
+                | Drag::TempoPoint { .. }
+                | Drag::Marquee { tracks: true }
+        )
     ) {
         return;
     }
@@ -704,7 +1229,7 @@ pub(crate) fn scroll_by(app: &mut SurfApp, dx: f32, dy: f32, zoom: bool, sideway
     } else {
         let g = Geom::of(app);
         let h = f32::from(app.ui.tracks_bounds.get().size.height);
-        let max_y = max_scroll_y(app.session.project.tracks.len(), h);
+        let max_y = max_scroll_y(app.session.project.tracks.len(), h, g.tempo_h);
         app.ui.tracks_scroll_y = (g.scroll_y - dy).clamp(0.0, max_y);
     }
 }
@@ -713,7 +1238,7 @@ fn cursor_for(app: &SurfApp) -> gpui::CursorStyle {
     use gpui::CursorStyle;
     match (&app.ui.drag, app.ui.edit.tracks_tool) {
         (Some(Drag::ResizeRegion { .. }), _) => CursorStyle::ResizeLeftRight,
-        (Some(Drag::MoveRegions { .. }), _) => CursorStyle::ClosedHand,
+        (Some(Drag::MoveRegions { .. } | Drag::TempoPoint { .. }), _) => CursorStyle::ClosedHand,
         (_, Tool::Pencil | Tool::Scissors) => CursorStyle::Crosshair,
         (_, Tool::Eraser) => CursorStyle::OperationNotAllowed,
         _ => CursorStyle::Arrow,
@@ -731,7 +1256,74 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
             app.session.seek(p.tick_to_sec(g.tick_at(x)));
             app.ui.drag = Some(Drag::Scrub { tracks: true });
         }
+        Hit::TempoPoint(idx) => {
+            app.ui.edit.regions.clear();
+            let Some(pt) = p.tempos.get(idx).copied() else {
+                return;
+            };
+            match app.ui.edit.tracks_tool {
+                Tool::Eraser => {
+                    delete_tempo_point(app, pt.tick);
+                }
+                Tool::Scissors => {}
+                Tool::Pointer | Tool::Pencil => {
+                    if e.click_count == 2 {
+                        let next_curve = match pt.curve {
+                            TempoCurve::Step => TempoCurve::Ramp,
+                            TempoCurve::Ramp => TempoCurve::Step,
+                        };
+                        set_tempo_curve(app, pt.tick, next_curve);
+                        return;
+                    }
+                    let mut base = p.tempos.clone();
+                    normalize_tempos(&mut base);
+                    let index = base.iter().position(|t| t.tick == pt.tick).unwrap_or(0);
+                    app.ui.selected_tempo = Some(base[index].tick);
+                    app.ui.drag = Some(Drag::TempoPoint {
+                        index,
+                        base,
+                        adding: false,
+                        x0: x,
+                        y0: y,
+                        active: false,
+                    });
+                }
+            }
+        }
+        Hit::TempoLane => {
+            app.ui.edit.regions.clear();
+            if matches!(app.ui.edit.tracks_tool, Tool::Pointer | Tool::Pencil) {
+                let tick = snap(g.tick_at(x) as f64, grid).max(0) as u64;
+                let bpm = bpm_at_y(y, size::RULER_TRACKS_H, g.tempo_h, e.modifiers.shift);
+                let mut next = p.tempos.clone();
+                normalize_tempos(&mut next);
+                if let Some(existing) = next.iter_mut().find(|t| t.tick == tick) {
+                    existing.bpm = bpm;
+                } else {
+                    let curve = inherited_curve_at(&next, tick);
+                    next.push(Tempo { tick, bpm, curve });
+                }
+                normalize_tempos(&mut next);
+                let index = next.iter().position(|t| t.tick == tick).unwrap_or(0);
+                app.ui.selected_tempo = Some(tick);
+                app.session.preview(
+                    "Add Tempo Point",
+                    Edit::SetTempos {
+                        tempos: next.clone(),
+                    },
+                );
+                app.ui.drag = Some(Drag::TempoPoint {
+                    index,
+                    base: next,
+                    adding: true,
+                    x0: x,
+                    y0: y,
+                    active: true,
+                });
+            }
+        }
         Hit::Region { id, edge } => {
+            app.ui.selected_tempo = None;
             let tool = app.ui.edit.tracks_tool;
             match tool {
                 Tool::Eraser => {
@@ -776,6 +1368,7 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
             }
         }
         Hit::Lane(track) => {
+            app.ui.selected_tempo = None;
             app.ui.edit.select_track(track);
             if app.ui.edit.tracks_tool == Tool::Pencil {
                 editing::create_region(&mut app.session, &mut app.ui.edit, track, g.tick_at(x));
@@ -788,6 +1381,7 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
             }
         }
         Hit::Nothing => {
+            app.ui.selected_tempo = None;
             app.ui.edit.regions.clear();
             app.ui.marquee = Some((e.position, e.position));
             app.ui.drag = Some(Drag::Marquee { tracks: true });
@@ -870,6 +1464,72 @@ pub(crate) fn pointer_move(app: &mut SurfApp, e: &MouseMoveEvent) -> bool {
             app.session
                 .preview("Resize Region", Edit::ResizeRegion { region, len });
         }
+        Drag::TempoPoint {
+            index,
+            base,
+            adding,
+            x0,
+            y0,
+            active,
+        } => {
+            if !active {
+                if (x - x0).abs() < DRAG_SLOP && (y - y0).abs() < DRAG_SLOP {
+                    return false;
+                }
+                if let Some(Drag::TempoPoint { active, .. }) = &mut app.ui.drag {
+                    *active = true;
+                }
+            }
+            let Some(orig) = base.get(index) else {
+                return false;
+            };
+            let bpm = if adding {
+                bpm_at_y(y, size::RULER_TRACKS_H, g.tempo_h, e.modifiers.shift)
+            } else {
+                let pad = 8.0;
+                let inner = (g.tempo_h - pad * 2.0).max(1.0);
+                let delta_bpm = -((y - y0) as f64 / inner as f64) * (MAX_BPM - MIN_BPM);
+                let step = if e.modifiers.shift { 0.5 } else { 1.0 };
+                let q_delta = (delta_bpm / step).round() * step;
+                let lo_bpm = MIN_BPM.min(orig.bpm);
+                let hi_bpm = MAX_BPM.max(orig.bpm);
+                (orig.bpm + q_delta).clamp(lo_bpm, hi_bpm)
+            };
+            let tick = if orig.tick == 0 {
+                0
+            } else {
+                let lo = base
+                    .get(index.saturating_sub(1))
+                    .map_or(1, |t| t.tick.saturating_add(1));
+                let hi = base
+                    .get(index + 1)
+                    .map_or(u64::MAX, |t| t.tick.saturating_sub(1));
+                if lo <= hi {
+                    let raw = if adding {
+                        snap(g.tick_at(x) as f64, grid).max(1) as u64
+                    } else {
+                        let d_ticks = (x - x0) as f64 / (g.tick_w as f64).max(1e-6);
+                        let delta = snap(d_ticks, grid);
+                        orig.tick.saturating_add_signed(delta).max(1)
+                    };
+                    raw.clamp(lo, hi)
+                } else {
+                    orig.tick
+                }
+            };
+            let mut tempos = base;
+            tempos[index].tick = tick;
+            tempos[index].bpm = bpm;
+            app.ui.selected_tempo = Some(tick);
+            app.session.preview(
+                if adding {
+                    "Add Tempo Point"
+                } else {
+                    "Edit Tempo"
+                },
+                Edit::SetTempos { tempos },
+            );
+        }
         _ => return false,
     }
     true
@@ -877,7 +1537,7 @@ pub(crate) fn pointer_move(app: &mut SurfApp, e: &MouseMoveEvent) -> bool {
 
 pub(crate) fn pointer_up(app: &mut SurfApp, _pos: Point<Pixels>) {
     match app.ui.drag.take() {
-        Some(Drag::MoveRegions { .. } | Drag::ResizeRegion { .. }) => {
+        Some(Drag::MoveRegions { .. } | Drag::ResizeRegion { .. } | Drag::TempoPoint { .. }) => {
             app.session.commit();
             if let Some(label) = app.session.history.undo_label() {
                 app.session.status = format!("{label} · ⌘Z to undo");

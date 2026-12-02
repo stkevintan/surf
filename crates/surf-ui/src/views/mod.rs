@@ -23,6 +23,23 @@ pub fn track_color(t: &surf_core::project::Track) -> Rgba {
     color::TRACKS[t.color % color::TRACKS.len()]
 }
 
+/// Palette color for a piano hand (Left / Right).
+pub fn hand_color(hand: surf_core::song::Hand) -> Rgba {
+    match hand {
+        surf_core::song::Hand::Left => color::HAND_LEFT,
+        surf_core::song::Hand::Right => color::HAND_RIGHT,
+    }
+}
+
+/// Format a BPM value cleanly: whole numbers without decimals, fractional to 1 decimal.
+pub fn bpm_label(bpm: f64) -> String {
+    if (bpm - bpm.round()).abs() < 0.05 {
+        format!("{:.0}", bpm.round())
+    } else {
+        format!("{bpm:.1}")
+    }
+}
+
 /// What a track plays: its plugin or SoundFont name, or Surf Piano. An
 /// instrument that would not load says so, since its track falls back to the
 /// piano.
@@ -70,11 +87,6 @@ pub fn track_peak(s: &Session, track: &surf_core::project::Track) -> f32 {
 pub fn song_bars(s: &Session) -> u64 {
     let bar = s.project.ticks_per_bar().max(1);
     s.project.end().div_ceil(bar).max(1)
-}
-
-/// Seconds per beat at the song's tempo.
-pub fn beat_secs(s: &Session) -> f64 {
-    60.0 / s.bpm().max(1.0)
 }
 
 /// Channel strip for a track. `index` is its position, for a stable id.

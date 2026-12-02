@@ -981,6 +981,8 @@ mod tests {
                 track: 0,
                 track_id: 1,
                 channel: 0,
+                hand: None,
+                voice: 0,
             }],
             controls: vec![
                 TimedControl {

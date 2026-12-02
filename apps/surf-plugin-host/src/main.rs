@@ -761,6 +761,8 @@ fn timeline_from_notes(
                 track_id: 0,
                 start: n.start,
                 end: n.end,
+                hand: None,
+                voice: 0,
             })
             .collect(),
         controls,

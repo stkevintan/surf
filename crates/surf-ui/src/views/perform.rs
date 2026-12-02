@@ -9,11 +9,13 @@ use gpui::{
     Styled, Window, canvas, div, fill, point, prelude::*, px, size as gsize,
 };
 
+use surf_core::song::Hand;
 use surf_midi::LiveEvent;
 
-use crate::shell::{SurfApp, pane_header};
+use crate::shell::{PerformColorMode, SurfApp, on_click, pane_header};
 use crate::theme::{color, radius};
 use crate::views::{self, is_black, mix, tracks};
+use crate::widgets::{label, segment, segmented};
 
 /// Seconds of song visible above the keyboard.
 const LOOK_AHEAD: f64 = 3.0;
@@ -56,22 +58,41 @@ fn layout(width: f32) -> [KeyGeom; 128] {
 pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let s = &app.session;
     let position = s.position();
-    let beat_secs = views::beat_secs(s);
     let (per_bar, _) = s.time_signature();
     let active = s.active_keys();
-    // Song notes with their track's color, muted and soloed-out tracks dropped.
+    let color_mode = app.ui.perform_color;
+    let split_key = app.ui.edit.hand_split_key;
+    // Song notes with their track or hand color, muted and soloed-out tracks dropped.
     let p = &s.project;
+    let tpb = p.ticks_per_beat().max(1);
+    let per_bar = per_bar.max(1) as u64;
+    let first_beat = (p.sec_to_tick_f64(position) / tpb as f64).ceil().max(0.0) as u64;
+    let last_beat = (p.sec_to_tick_f64(position + LOOK_AHEAD) / tpb as f64)
+        .floor()
+        .max(0.0) as u64;
+    let beat_lines: Vec<(f64, bool)> = (first_beat..=last_beat)
+        .map(|b| (p.tick_to_sec(b * tpb), b.is_multiple_of(per_bar)))
+        .collect();
     let colors: std::collections::HashMap<_, _> = p
         .tracks
         .iter()
         .filter(|t| p.audible(t))
         .map(|t| (t.id, views::track_color(t)))
         .collect();
+    let active_hands = active_hands_at(&s.timeline, position, split_key);
     let song: Vec<(f64, f64, u8, gpui::Rgba)> = p
         .timed_notes()
         .into_iter()
         .filter(|(_, n)| n.end > position && n.start < position + LOOK_AHEAD)
-        .filter_map(|(t, n)| colors.get(&t).map(|c| (n.start, n.end, n.key, *c)))
+        .filter_map(|(t, n)| {
+            let track_col = colors.get(&t)?;
+            let hand = n.hand.unwrap_or_else(|| Hand::for_key_at(n.key, split_key));
+            let c = match color_mode {
+                PerformColorMode::Track => *track_col,
+                PerformColorMode::Hand => views::hand_color(hand),
+            };
+            Some((n.start, n.end, n.key, c))
+        })
         .collect();
     let now = Instant::now();
     let live: Vec<(f32, Option<f32>, u8)> = s
@@ -99,12 +120,9 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         let keys = layout(w);
 
         window.paint_quad(fill(Bounds::new(o, gsize(px(w), px(hit))), color::VOID));
-        // Beat lines fall with the music; bars brighter.
-        let first = (position / beat_secs).ceil() as i64;
-        let last = ((position + LOOK_AHEAD) / beat_secs).floor() as i64;
-        for b in first..=last {
-            let y = hit - ((b as f64 * beat_secs - position) as f32) * px_per_sec;
-            let bar = b % per_bar.max(1) as i64 == 0;
+        // Beat lines fall with the music (variable-tempo aware); bars brighter.
+        for &(beat_sec, bar) in &beat_lines {
+            let y = hit - ((beat_sec - position) as f32) * px_per_sec;
             window.paint_quad(fill(
                 Bounds::new(point(o.x, o.y + px(y)), gsize(px(w), px(1.0))),
                 if bar {
@@ -181,16 +199,22 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 continue;
             }
             let on = active.contains(&key);
+            let active_col = match color_mode {
+                PerformColorMode::Track => color::KEY_WHITE_ACTIVE,
+                PerformColorMode::Hand => {
+                    let hand = active_hands
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_else(|| Hand::for_key_at(key, split_key));
+                    views::hand_color(hand)
+                }
+            };
             window.paint_quad(fill(
                 Bounds::new(
                     point(o.x + px(g.x + 0.5), o.y + px(hit + 1.0)),
                     gsize(px(g.w - 1.0), px(kb_h - 2.0)),
                 ),
-                if on {
-                    color::KEY_WHITE_ACTIVE
-                } else {
-                    color::KEY_WHITE
-                },
+                if on { active_col } else { color::KEY_WHITE },
             ));
             if key % 12 == 0 && g.w > 9.0 {
                 tracks::text(
@@ -212,16 +236,31 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 continue;
             }
             let on = active.contains(&key);
+            let active_col = match color_mode {
+                PerformColorMode::Track => color::KEY_BLACK_ACTIVE,
+                PerformColorMode::Hand => {
+                    let hand = active_hands
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_else(|| Hand::for_key_at(key, split_key));
+                    mix(
+                        views::hand_color(hand),
+                        gpui::Rgba {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        },
+                        0.25,
+                    )
+                }
+            };
             window.paint_quad(fill(
                 Bounds::new(
                     point(o.x + px(g.x), o.y + px(hit + 1.0)),
                     gsize(px(g.w), px(kb_h * 0.62)),
                 ),
-                if on {
-                    color::KEY_BLACK_ACTIVE
-                } else {
-                    color::KEY_BLACK
-                },
+                if on { active_col } else { color::KEY_BLACK },
             ));
         }
     };
@@ -233,6 +272,16 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .min_h(px(0.0))
         .child(
             pane_header()
+                .child(label("Color"))
+                .child(segmented().children(PerformColorMode::ALL.iter().map(|m| {
+                    let m = *m;
+                    on_click(
+                        segment(m.label(), color_mode == m)
+                            .id(gpui::SharedString::from(format!("pc-{}", m.label()))),
+                        cx,
+                        move |a| a.ui.perform_color = m,
+                    )
+                })))
                 .child(div().flex_1())
                 .child(tracks::view_switch(app.ui.main, cx)),
         )
@@ -296,9 +345,23 @@ fn key_at(app: &SurfApp, p: gpui::Point<Pixels>) -> Option<u8> {
     (21u8..=108).filter(|k| !is_black(*k)).find(|k| hit(*k))
 }
 
+fn active_hands_at(
+    timeline: &surf_core::song::Timeline,
+    position: f64,
+    split_key: u8,
+) -> std::collections::HashMap<u8, Hand> {
+    let mut active_hands = std::collections::HashMap::new();
+    for n in timeline.sounding_at(position) {
+        let hand = n.hand.unwrap_or_else(|| Hand::for_key_at(n.key, split_key));
+        active_hands.insert(n.key, hand);
+    }
+    active_hands
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use surf_core::song::{CC_SUSTAIN, DEFAULT_HAND_SPLIT_KEY, TimedControl, TimedNote, Timeline};
 
     #[test]
     fn keyboard_spans_88_keys_edge_to_edge() {
@@ -310,5 +373,53 @@ mod tests {
             "C8 ends at the right edge"
         );
         assert!(keys[22].black && keys[22].x > keys[21].x);
+    }
+
+    #[test]
+    fn sustained_notes_retain_assigned_hand_after_key_release() {
+        // High key (E5 = 76) explicitly tagged Left Hand, released at 0.5s while
+        // CC 64 sustain pedal holds it until 2.0s.
+        let tl = Timeline {
+            duration: 2.5,
+            notes: vec![TimedNote {
+                start: 0.0,
+                end: 0.5,
+                key: 76,
+                velocity: 90,
+                channel: 0,
+                track: 0,
+                track_id: 1,
+                hand: Some(Hand::Left),
+                voice: 0,
+            }],
+            controls: vec![
+                TimedControl {
+                    time: 0.1,
+                    controller: CC_SUSTAIN,
+                    value: 127,
+                    channel: 0,
+                    track: 0,
+                    track_id: 1,
+                },
+                TimedControl {
+                    time: 2.0,
+                    controller: CC_SUSTAIN,
+                    value: 0,
+                    channel: 0,
+                    track: 0,
+                    track_id: 1,
+                },
+            ],
+        };
+        let hands = active_hands_at(&tl, 1.0, DEFAULT_HAND_SPLIT_KEY);
+        assert_eq!(
+            hands.get(&76),
+            Some(&Hand::Left),
+            "released key still sustained by CC 64 must keep its LH tag"
+        );
+        assert!(
+            active_hands_at(&tl, 2.1, DEFAULT_HAND_SPLIT_KEY).is_empty(),
+            "key stops sounding after sustain release"
+        );
     }
 }

@@ -11,7 +11,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use midly::num::{u4, u7, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
-use surf_core::song::{CC_SUSTAIN, ControlChange, DRUM_CHANNEL, Note, Song, Tempo};
+use surf_core::song::{
+    CC_SUSTAIN, ControlChange, DRUM_CHANNEL, Note, Song, Tempo, TempoCurve, normalize_tempos,
+};
 
 pub fn load(path: impl AsRef<Path>) -> Result<Song> {
     let path = path.as_ref();
@@ -59,10 +61,7 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
                 TrackEventKind::Meta(MetaMessage::Tempo(us_per_quarter)) => {
                     let us = us_per_quarter.as_int();
                     if us > 0 {
-                        tempos.push(Tempo {
-                            tick,
-                            bpm: 60_000_000.0 / us as f64,
-                        });
+                        tempos.push(Tempo::step(tick, 60_000_000.0 / us as f64));
                     }
                 }
                 TrackEventKind::Meta(MetaMessage::TimeSignature(num, den_pow, _, _)) => {
@@ -119,34 +118,9 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
     }
 
     if let Some(bpm) = smpte_bpm {
-        tempos = vec![Tempo { tick: 0, bpm }];
+        tempos = vec![Tempo::step(0, bpm)];
     }
-    // A file that only carries tempo should still start at 120 BPM.
-    if tempos.is_empty() {
-        tempos.push(Tempo {
-            tick: 0,
-            bpm: 120.0,
-        });
-    }
-    tempos.sort_by_key(|t| t.tick);
-    if tempos[0].tick != 0 {
-        tempos.insert(
-            0,
-            Tempo {
-                tick: 0,
-                bpm: 120.0,
-            },
-        );
-    }
-    // Remove duplicate ticks, keeping the last value at each tick.
-    let mut deduped: Vec<Tempo> = Vec::with_capacity(tempos.len());
-    for tempo in tempos {
-        match deduped.last_mut() {
-            Some(last) if last.tick == tempo.tick => *last = tempo,
-            _ => deduped.push(tempo),
-        }
-    }
-    tempos = deduped;
+    normalize_tempos(&mut tempos);
 
     // Drum tracks are not useful in a piano roll.
     notes.retain(|n| n.channel != DRUM_CHANNEL && n.key <= 127);
@@ -195,17 +169,68 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
         delta: u28::new(0),
         kind: TrackEventKind::Meta(MetaMessage::TimeSignature(num.max(1), den_pow, 24, 8)),
     });
+    let mut tempos = song.tempos.clone();
+    normalize_tempos(&mut tempos);
     let mut last_tick = 0u64;
-    for tempo in &song.tempos {
-        let delta = tempo.tick.saturating_sub(last_tick).min(0x0FFF_FFFF);
-        last_tick += delta;
-        let us = (60_000_000.0 / tempo.bpm.max(1.0))
-            .round()
-            .clamp(1.0, 16_777_215.0) as u32;
-        conductor.push(TrackEvent {
-            delta: u28::new(delta as u32),
-            kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(us))),
-        });
+    let push_tempo =
+        |conductor: &mut midly::Track<'_>, last_tick: &mut u64, tick: u64, bpm: f64| {
+            let delta = tick.saturating_sub(*last_tick).min(0x0FFF_FFFF);
+            *last_tick += delta;
+            let us = (60_000_000.0 / bpm.max(1.0))
+                .round()
+                .clamp(1.0, 16_777_215.0) as u32;
+            conductor.push(TrackEvent {
+                delta: u28::new(delta as u32),
+                kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(us))),
+            });
+        };
+    for (idx, tempo) in tempos.iter().enumerate() {
+        let next = tempos.get(idx + 1);
+        match (tempo.curve, next) {
+            (TempoCurve::Ramp, Some(next))
+                if next.tick > tempo.tick && (next.bpm - tempo.bpm).abs() > 1e-6 =>
+            {
+                // Adaptively bisect linear BPM ramps into SMF SetTempo events
+                // using each sub-interval's logarithmic mean BPM until interior
+                // timing drift is <= 0.5 ms everywhere inside the ramp.
+                const MAX_RAMP_ERR_SEC: f64 = 0.0005;
+                const MAX_BISECT_DEPTH: u8 = 14;
+                let span = next.tick - tempo.tick;
+                let ppq = song.ppq.max(1) as f64;
+                let mut stack: Vec<(u64, u64, u8)> = vec![(tempo.tick, next.tick, 0)];
+                while let Some((ta, tb, depth)) = stack.pop() {
+                    if tb <= ta {
+                        continue;
+                    }
+                    let frac0 = (ta - tempo.tick) as f64 / span as f64;
+                    let frac1 = (tb - tempo.tick) as f64 / span as f64;
+                    let b0 = (tempo.bpm + (next.bpm - tempo.bpm) * frac0).max(1.0);
+                    let b1 = (tempo.bpm + (next.bpm - tempo.bpm) * frac1).max(1.0);
+                    let eff_bpm = if (b1 - b0).abs() < 1e-6 {
+                        0.5 * (b0 + b1)
+                    } else {
+                        (b1 - b0) / (b1 / b0).ln()
+                    };
+                    let max_err = if (b1 - b0).abs() < 1e-6 {
+                        0.0
+                    } else {
+                        let dt = (tb - ta) as f64;
+                        let peak_diff = ((eff_bpm / b0).ln() - (1.0 - b0 / eff_bpm)).abs();
+                        (60.0 / ppq) * (dt / (b1 - b0)).abs() * peak_diff
+                    };
+                    if tb - ta > 1 && depth < MAX_BISECT_DEPTH && max_err > MAX_RAMP_ERR_SEC {
+                        let mid = ta + (tb - ta) / 2;
+                        stack.push((mid, tb, depth + 1));
+                        stack.push((ta, mid, depth + 1));
+                    } else {
+                        push_tempo(&mut conductor, &mut last_tick, ta, eff_bpm);
+                    }
+                }
+            }
+            _ => {
+                push_tempo(&mut conductor, &mut last_tick, tempo.tick, tempo.bpm);
+            }
+        }
     }
     conductor.push(TrackEvent {
         delta: u28::new(0),
@@ -556,5 +581,73 @@ mod tests {
         let parsed = from_bytes(&bytes, "same-tick").unwrap();
         let vals: Vec<(u64, u8)> = parsed.controls.iter().map(|c| (c.tick, c.value)).collect();
         assert_eq!(vals, vec![(480, 127), (480, 0)]);
+    }
+
+    #[test]
+    fn midi_export_discretizes_tempo_ramp_accurately() {
+        let mut song = Song::empty();
+        song.ppq = 480;
+        song.tempos = vec![Tempo::ramp(0, 120.0), Tempo::step(1920, 60.0)];
+        song.notes = vec![Note {
+            key: 60,
+            velocity: 100,
+            channel: 0,
+            start_tick: 1920,
+            duration_ticks: 480,
+        }];
+        let expected_start = song.timeline().notes[0].start;
+        let bytes = to_bytes(&song).unwrap();
+        let back = from_bytes(&bytes, "ramp").unwrap();
+        assert!(
+            back.tempos.len() > 2,
+            "ramp should export intermediate SetTempo events, got {}",
+            back.tempos.len()
+        );
+        let back_start = back.timeline().notes[0].start;
+        assert!(
+            (back_start - expected_start).abs() < 0.002,
+            "exported ramp note start {back_start}s should match analytic {expected_start}s"
+        );
+    }
+
+    #[test]
+    fn midi_export_long_ramp_keeps_interior_note_timing_bounded() {
+        // 64-bar 60 -> 180 BPM ramp at PPQ 480: verify interior notes (especially
+        // near the slow start where drift peaks) stay well within 2 ms of analytic timing.
+        let mut song = Song::empty();
+        song.ppq = 480;
+        let span = 64 * 1920u64;
+        song.tempos = vec![Tempo::ramp(0, 60.0), Tempo::step(span, 180.0)];
+        let sample_ticks = [
+            480u64,
+            960,
+            1920,
+            7680,
+            span / 4,
+            span / 2,
+            span - 960,
+            span,
+        ];
+        song.notes = sample_ticks
+            .iter()
+            .map(|&tick| Note {
+                key: 60,
+                velocity: 100,
+                channel: 0,
+                start_tick: tick,
+                duration_ticks: 240,
+            })
+            .collect();
+        let expected: Vec<f64> = song.timeline().notes.iter().map(|n| n.start).collect();
+        let bytes = to_bytes(&song).unwrap();
+        let back = from_bytes(&bytes, "long-ramp").unwrap();
+        let actual: Vec<f64> = back.timeline().notes.iter().map(|n| n.start).collect();
+        for ((&tick, &exp), &act) in sample_ticks.iter().zip(&expected).zip(&actual) {
+            let err_ms = (act - exp).abs() * 1000.0;
+            assert!(
+                err_ms < 2.0,
+                "tick {tick}: exported {act:.6}s vs analytic {exp:.6}s (err {err_ms:.3}ms)"
+            );
+        }
     }
 }

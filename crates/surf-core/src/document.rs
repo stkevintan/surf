@@ -19,8 +19,9 @@ use crate::project::Project;
 /// Written as `format` so a newer file is refused instead of misread.
 pub const FORMAT: &str = "surf-project";
 /// Current `.surf` project schema version (`1`: notes + plugins; `2`: adds
-/// per-region `controls` such as CC 64 sustain pedal).
-pub const VERSION: u32 = 2;
+/// per-region `controls` such as CC 64 sustain pedal; `3`: adds hand/voice
+/// tags on tracks/notes and tempo ramp curves).
+pub const VERSION: u32 = 3;
 pub const EXTENSION: &str = "surf";
 
 #[derive(Debug, PartialEq)]
@@ -296,16 +297,47 @@ mod tests {
     }
 
     #[test]
-    fn loads_v1_projects_without_controls_field() {
-        let mut v1 = doc();
-        v1.project.tracks[0].regions[0].controls.clear();
-        let json = v1
+    fn loads_v1_and_v2_projects_without_newer_fields() {
+        let mut base = doc();
+        base.project.tracks[0].regions[0].controls.clear();
+        let v1_json = base
             .to_json()
             .unwrap()
-            .replace("\"version\": 2", "\"version\": 1");
-        assert!(!json.contains("\"controls\""));
+            .replace("\"version\": 3", "\"version\": 1");
+        assert!(!v1_json.contains("\"controls\""));
+        assert!(!v1_json.contains("\"hand\""));
+        assert!(!v1_json.contains("\"voice\""));
+        assert!(!v1_json.contains("\"curve\""));
+        let back_v1 = Document::from_json(&v1_json).unwrap();
+        assert_eq!(back_v1, base);
+
+        let v2 = doc();
+        let v2_json = v2
+            .to_json()
+            .unwrap()
+            .replace("\"version\": 3", "\"version\": 2");
+        let back_v2 = Document::from_json(&v2_json).unwrap();
+        assert_eq!(back_v2, v2);
+    }
+
+    #[test]
+    fn round_trips_hand_voice_and_tempo_ramp_in_v3() {
+        let mut d = doc();
+        d.project.tracks[0].hand = Some(crate::song::Hand::Right);
+        d.project.tracks[0].regions[0].notes[0].hand = Some(crate::song::Hand::Left);
+        d.project.tracks[0].regions[0].notes[0].voice = 2;
+        d.project.tempos = vec![
+            crate::song::Tempo::ramp(0, 96.0),
+            crate::song::Tempo::step(1920, 72.0),
+        ];
+        let json = d.to_json().unwrap();
+        assert!(json.contains("\"version\": 3"));
+        assert!(json.contains("\"hand\": \"right\""));
+        assert!(json.contains("\"hand\": \"left\""));
+        assert!(json.contains("\"voice\": 2"));
+        assert!(json.contains("\"curve\": \"ramp\""));
         let back = Document::from_json(&json).unwrap();
-        assert_eq!(back, v1);
+        assert_eq!(back, d);
     }
 
     #[test]
@@ -314,12 +346,12 @@ mod tests {
         let zero = doc()
             .to_json()
             .unwrap()
-            .replace("\"version\": 2", "\"version\": 0");
+            .replace("\"version\": 3", "\"version\": 0");
         assert!(Document::from_json(&zero).is_err());
         let newer = doc()
             .to_json()
             .unwrap()
-            .replace("\"version\": 2", "\"version\": 99");
+            .replace("\"version\": 3", "\"version\": 99");
         let err = Document::from_json(&newer).unwrap_err().to_string();
         assert!(err.contains("newer Surf"), "{err}");
     }
