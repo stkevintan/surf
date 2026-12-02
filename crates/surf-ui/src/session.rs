@@ -162,11 +162,11 @@ pub struct Session {
     /// pending retirement barrier on that path without newer retirements
     /// clobbering an earlier park in progress.
     retiring_hosts: BTreeMap<PathBuf, Vec<DoneSignal>>,
-    /// Detached background teardown / stale-load completion signals that must
-    /// finish before `Session::drop` removes temporary parked state files.
-    cleanup_signals: Vec<DoneSignal>,
-    /// Parked state temp files created by this session, removed on drop.
-    parked_files: HashSet<PathBuf>,
+    /// Parked state temp files created by this session, mapped to any in-flight
+    /// writers (`ParkAndShutdown` or project-state load) that may still write
+    /// each file. Files with no active writers are deleted synchronously on
+    /// drop; only files with pending writers are reaped off-thread.
+    parked_files: BTreeMap<PathBuf, Vec<DoneSignal>>,
     /// Tracks async plugin loads kicked off by `open_project` so the final
     /// "Opened …" summary lands once they finish.
     pending_open: Option<PendingOpen>,
@@ -274,8 +274,7 @@ impl Session {
             load_tx,
             load_rx,
             retiring_hosts: BTreeMap::new(),
-            cleanup_signals: Vec::new(),
-            parked_files: HashSet::new(),
+            parked_files: BTreeMap::new(),
             pending_open: None,
             pending_host_ops: Vec::new(),
             save_rx: None,
@@ -610,7 +609,9 @@ impl Session {
             sigs.retain(|s| !s.is_done());
             !sigs.is_empty()
         });
-        self.cleanup_signals.retain(|s| !s.is_done());
+        for writers in self.parked_files.values_mut() {
+            writers.retain(|s| !s.is_done());
+        }
         let wanted: Vec<Source> = self
             .project
             .tracks
@@ -635,8 +636,8 @@ impl Session {
                 // Park its state and shut down off the UI thread so undo can
                 // bring it back as it was without stalling the UI.
                 let parked = self.parked_state_path(&path);
-                self.parked_files.insert(parked.clone());
-                let done = host.handle.park_and_shutdown_async(parked);
+                let done = host.handle.park_and_shutdown_async(parked.clone());
+                self.record_parked_writer(parked, done.clone());
                 self.record_retiring(path, done);
             }
             self.rack.sent_cc7.retain(|(s, _), _| *s as usize != slot);
@@ -730,10 +731,11 @@ impl Session {
             .unwrap_or_default()
     }
 
-    fn record_cleanup(&mut self, done: DoneSignal) {
-        self.cleanup_signals.retain(|s| !s.is_done());
-        if !done.is_done() {
-            self.cleanup_signals.push(done);
+    fn record_parked_writer(&mut self, parked: PathBuf, writer: DoneSignal) {
+        let writers = self.parked_files.entry(parked).or_default();
+        writers.retain(|s| !s.is_done());
+        if !writer.is_done() {
+            writers.push(writer);
         }
     }
 
@@ -753,12 +755,12 @@ impl Session {
         let parked = self.parked_state_path(&path);
         let saved = vst_state_path_for(&path);
         let project_state = self.project_states.get(&path).cloned();
-        if project_state.is_some() {
-            self.parked_files.insert(parked.clone());
-        }
         let wait_for_retire = self.retiring_signals(&path);
         let load_done = DoneSignal::new();
         let load_done_bg = load_done.clone();
+        if project_state.is_some() {
+            self.record_parked_writer(parked.clone(), load_done.clone());
+        }
 
         let mut assign_tracks = Vec::new();
         if let Some(track) = assign_track {
@@ -845,15 +847,13 @@ impl Session {
         while let Ok(done) = self.load_rx.try_recv() {
             if done.project_gen != self.project_gen {
                 if let Ok((handle, _, _)) = done.result {
-                    let sig = handle.shutdown_async();
-                    self.record_cleanup(sig);
+                    let _ = handle.shutdown_async();
                 }
                 continue;
             }
             let Some(pending) = self.loading_plugins.remove(&done.path) else {
                 if let Ok((handle, _, _)) = done.result {
-                    let sig = handle.shutdown_async();
-                    self.record_cleanup(sig);
+                    let _ = handle.shutdown_async();
                 }
                 continue;
             };
@@ -882,20 +882,17 @@ impl Session {
                             .iter()
                             .any(|t| t.instrument.as_ref() == Some(&done.path));
                     if !still_wanted {
-                        let sig = handle.shutdown_async();
-                        self.record_cleanup(sig);
+                        let _ = handle.shutdown_async();
                         self.finish_pending_open_for(&done.path, None);
                         continue;
                     }
                     if self.rack.host(&done.path).is_some() {
-                        let sig = handle.shutdown_async();
-                        self.record_cleanup(sig);
+                        let _ = handle.shutdown_async();
                         self.finish_pending_open_for(&done.path, None);
                         continue;
                     }
                     let Some(slot) = self.rack.free_slot() else {
-                        let sig = handle.shutdown_async();
-                        self.record_cleanup(sig);
+                        let _ = handle.shutdown_async();
                         self.status = "Every instrument slot is in use".to_string();
                         self.finish_pending_open_for(&done.path, None);
                         continue;
@@ -933,9 +930,10 @@ impl Session {
                     if assigned_any && pending.clear_history_if_clean && was_clean {
                         self.history.clear();
                     }
-                    if !assigned_any {
-                        self.sync_instruments();
-                    }
+                    // Always refresh routing after attaching a host, even when
+                    // `assign_tracks` only re-selected an instrument already set
+                    // on its track (whose `set_instrument` is a no-op).
+                    self.sync_instruments();
 
                     let handled_by_open = self.finish_pending_open_for(&done.path, None);
                     if !handled_by_open {
@@ -2106,36 +2104,27 @@ impl Default for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let mut wait = std::mem::take(&mut self.cleanup_signals);
-        for host in self.rack.hosts.drain(..) {
-            wait.push(host.handle.shutdown_async());
-        }
-        for (_, sigs) in std::mem::take(&mut self.retiring_hosts) {
-            wait.extend(sigs);
-        }
-        for (_, pending) in std::mem::take(&mut self.loading_plugins) {
-            wait.push(pending.done);
-        }
-        wait.retain(|s| !s.is_done());
-
-        let files: Vec<PathBuf> = self.parked_files.drain().collect();
-        if files.is_empty() {
-            return;
-        }
-        if wait.is_empty() {
-            for path in files {
-                let _ = std::fs::remove_file(path);
+        let mut deferred = Vec::new();
+        for (path, mut writers) in std::mem::take(&mut self.parked_files) {
+            writers.retain(|s| !s.is_done());
+            if writers.is_empty() {
+                // No background park or project-state load can still write this
+                // file, so delete it synchronously before app quit exits.
+                let _ = std::fs::remove_file(&path);
+            } else {
+                deferred.push((path, writers));
             }
-        } else {
-            // Let in-flight host parks and background loads finish writing
+        }
+        if !deferred.is_empty() {
+            // Let in-flight host parks and project-state loads finish writing
             // before removing their temporary parked state files, without
             // blocking the UI thread on drop.
             std::thread::spawn(move || {
-                for sig in wait {
-                    sig.wait();
-                }
-                for path in files {
-                    let _ = std::fs::remove_file(path);
+                for (path, writers) in deferred {
+                    for sig in writers {
+                        sig.wait();
+                    }
+                    let _ = std::fs::remove_file(&path);
                 }
             });
         }
@@ -3443,6 +3432,8 @@ mod tests {
         let save_gate = DoneSignal::new();
         *ctrl.save_gate.lock().unwrap() = Some(save_gate.clone());
         s.unload_vst();
+        let park_signals = s.retiring_signals(&plugin);
+        assert_eq!(park_signals.len(), 1);
 
         // Dropping `Session` while parking is still blocked must return
         // immediately rather than joining the host worker thread.
@@ -3454,9 +3445,12 @@ mod tests {
             t0.elapsed()
         );
 
-        // Once the blocked park finishes writing, the background reaper must
-        // remove the parked temp file so nothing leaks.
+        // Release parking, wait until the park worker has actually finished
+        // writing the file, and then verify the background reaper removes it.
         save_gate.signal();
+        for sig in park_signals {
+            sig.wait();
+        }
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
         while parked.exists() && Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -3465,6 +3459,105 @@ mod tests {
             !parked.exists(),
             "parked file {} was not cleaned up after delayed park",
             parked.display()
+        );
+    }
+
+    /// Review (PR #26): when a session with an active host drops on quit,
+    /// parked state files that have no active writers are deleted synchronously
+    /// instead of relying on a detached thread that process exit would kill.
+    #[test]
+    fn drop_session_removes_idle_parked_files_synchronously_with_active_host() {
+        let ctrl = FakePluginControls::new(b"opened-state");
+        let plugin = fake_plugin_path("QuitCleanup");
+        let proj_path = temp_project("quit-cleanup");
+        let mut project = two_tracks().project.clone();
+        project.tracks[0].instrument = Some(plugin.clone());
+        Document {
+            project,
+            plugin_states: [(plugin.clone(), b"saved-in-project".to_vec())].into(),
+        }
+        .save(&proj_path)
+        .unwrap();
+
+        let mut s = two_tracks_with_backend(&ctrl);
+        s.open_project(&proj_path);
+        std::fs::remove_file(&proj_path).ok();
+        tick_until(&mut s, |s| !s.is_loading_plugins());
+        assert_eq!(s.rack.hosts.len(), 1);
+
+        let parked = s.parked_state_path(&plugin);
+        assert!(
+            parked.exists(),
+            "open_project must have written parked state"
+        );
+
+        // Block the active host on an in-flight render so its Shutdown cannot
+        // complete during `drop(s)`. The idle parked file must still be deleted
+        // synchronously before `drop(s)` returns.
+        let render_gate = DoneSignal::new();
+        *ctrl.render_gate.lock().unwrap() = Some(render_gate.clone());
+        let wav = std::env::temp_dir().join(format!(
+            "surf-quit-cleanup-{}-{}.wav",
+            std::process::id(),
+            s.session_id
+        ));
+        s.export_wav_to(wav.clone());
+
+        let t0 = Instant::now();
+        drop(s);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(250),
+            "Session::drop blocked for {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            !parked.exists(),
+            "idle parked file {} must be deleted synchronously on drop",
+            parked.display()
+        );
+
+        render_gate.signal();
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Review (PR #26): picking the same plugin again while Undo/open is
+    /// already loading it still refreshes instrument routing once the host
+    /// attaches, rather than leaving the track on the fallback piano.
+    #[test]
+    fn re_picking_already_loading_plugin_refreshes_routing() {
+        let ctrl = FakePluginControls::new(b"routing-state");
+        let plugin = fake_plugin_path("RePickRouting");
+        let proj_path = temp_project("repick-routing");
+        let mut project = two_tracks().project.clone();
+        project.tracks[0].instrument = Some(plugin.clone());
+        project.tracks[1].instrument = Some(plugin.clone());
+        Document {
+            project,
+            plugin_states: BTreeMap::new(),
+        }
+        .save(&proj_path)
+        .unwrap();
+
+        let load_gate = DoneSignal::new();
+        *ctrl.load_gate.lock().unwrap() = Some(load_gate.clone());
+        let mut s = two_tracks_with_backend(&ctrl);
+        s.open_project(&proj_path);
+        std::fs::remove_file(&proj_path).ok();
+        assert!(s.is_loading_plugin(&plugin));
+
+        // User picks the same plugin again on track 0 while `open_project` is
+        // still loading it; this adds track 0 (which already references
+        // `plugin`) to `assign_tracks`, making `set_instrument` a no-op.
+        s.load_vst_path(plugin.clone());
+        assert!(s.rack.sent_cc7.is_empty());
+
+        load_gate.signal();
+        tick_until(&mut s, |s| !s.is_loading_plugins());
+        assert_eq!(s.rack.hosts.len(), 1);
+        let slot = s.rack.hosts[0].slot;
+        assert!(
+            s.rack.sent_cc7.contains_key(&(slot, 0)) && s.rack.sent_cc7.contains_key(&(slot, 1)),
+            "sync_instruments/send_plan must run when host attaches even after a no-op set_instrument"
         );
     }
 
