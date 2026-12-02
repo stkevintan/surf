@@ -6,7 +6,7 @@
 > - **L2** describes each module: its job, API, and implementation.
 > - **L3** describes feature details: algorithms, data layouts, protocols, timing.
 >
-> Each section separates **Current** (what the code does today) from **Target** (where it is heading). Phase 1, the workspace split and platform layer, is done; see §1.7 and the roadmap at the end. The UI design lives in [design/README.md](design/README.md); this document covers everything below the pixels.
+> Each section separates **Current** (what the code does today) from **Target** (where it is heading). Phase 1, the workspace split and platform layer, is done; see §1.7 and the roadmap at the end. For product positioning, freemium/subscription boundaries, and the multi-phase product plan (AI MIDI↔Score, SeeMusic-grade renderer, and online sharing/community), see [product.md](product.md). The UI design lives in [design/README.md](design/README.md); this document covers everything below the pixels.
 
 ---
 
@@ -72,6 +72,8 @@ surf (UI process)                                        surf-plugin-host  (one 
 
 Dependencies only point downward. `surf-core` has no I/O and no platform code, so all editing logic is unit-testable. Every engine crate depends on `surf-core` types (`Note`, `TempoMap`), never on `surf-ui`.
 
+*Planned companion modules (see [product.md](product.md)):* `surf-visual` (isolated `wgpu` stage & headless video exporter), `surf-score` (MusicXML / Verovio SVG engraving bridge for the `Score` tab), and `surf-cloud` (optional HTTPS client for auth/entitlements, cloud AI MIDI↔Score jobs, and web publishing). None of these touch the real-time audio or MIDI threads.
+
 ### 1.4 Threads and real-time rules
 
 | Thread | Owner | May block? | May allocate? | Talks to others via |
@@ -104,6 +106,8 @@ UiState ─ selection (regions | notes), focus area, edit region, zoom/scroll   
 Positions are stored in **ticks** (PPQ 960 in the target; 480 today) and converted to seconds or frames through the tempo map only at the edges: playback scheduling, rendering, drawing.
 
 *Current:* `surf-core::project::Project` holds tracks → regions → notes, in ticks at the file's PPQ (480 for files Surf writes). Note starts are relative to their region, so moving a region moves its notes. Every object has a stable `Id`, so selection and undo survive edits. Mixer fields are `volume`, `mute`, `solo` and `channel`, and `instrument` names the plugin the track plays (`None` is the built-in piano). Changing it is an undoable edit like any other (§2.6). `Song` remains the MIDI-file form; `Project::from_song` makes one track per MIDI channel, and `Project::to_song` / `timeline()` flatten it back for export and playback.
+
+*Target (`.surf` v2, see [product.md](product.md#surf-project-format-evolution-v1--v2)):* additive fields for editable CC/pedal lanes (starting with CC 64 sustain), an optional linked `Score` representation (MusicXML + measure/beat-to-tick alignment map) so expressive performance MIDI and engraved notation coexist cleanly, and `visual` preset settings for `surf-visual`. Publishing to the web strips opaque plugin state blobs and exports only portable musical data.
 
 ### 1.6 Cross-platform strategy
 
@@ -343,7 +347,15 @@ pub fn editor_parent(window: &impl HasWindowHandle) -> RawWindowHandle;
 
 ### 2.8 `surf-visual` — stage renderer *(phase 4)*
 
-A pure wgpu renderer exposing `render(&SceneState, &TextureView)`. It runs as a separate process for the full-screen stage window (it reads the playhead from shared memory, like plugin hosts), headless for MP4 export, and optionally as a texture shown inside GPUI. It gives the effects GPUI cannot do: additive blending, bloom, GPU particles. The particle rules (spawn, physics, fade) are plain data shared with the CPU fallback.
+A pure `wgpu` renderer exposing `render(&SceneState, &TextureView)`. It runs as a separate process for the full-screen stage window (reading the playhead from shared memory, like plugin hosts), headless at fixed 60 fps timesteps for deterministic MP4 export (16:9 and 9:16 vertical presets, muxed with Surf's offline 24-bit WAV render via `ffmpeg`), and optionally as a texture shown inside GPUI. It provides the effects GPUI cannot do: additive blending, bloom, velocity-reactive key glow, GPU particles, and optional synced score overlays. The particle rules (spawn, physics, fade) are plain data shared with the CPU fallback.
+
+### 2.9 `surf-score` — notation & engraving bridge *(phase 5, planned)*
+
+Bridges `surf-core`'s linked `Score` (MusicXML) to the reserved `Score` editor tab in `surf-ui` using **Verovio** (Apache 2.0, MusicXML → SVG with per-note IDs) for live playhead highlighting, click-to-seek, and vector PDF export. Keeps engraving completely out of `surf-core` and off the real-time audio path.
+
+### 2.10 `surf-cloud` — optional cloud client *(phases 5–7, planned)*
+
+Thin HTTPS client handling sign-in, signed subscription entitlements (with an offline grace window for local Pro features like 4K video export), asynchronous cloud GPU job submission/polling for AI MIDI→Score (Phase 5) and PDF→MIDI OMR (Phase 6), and lightweight `.surf` publishing to shareable web player pages / community (Phase 7). The desktop app remains fully usable offline without an account.
 
 ---
 
@@ -443,7 +455,7 @@ The computer keyboard (`A W S E D F T G Y H U J K O L P ;` → C4–E5 today, C3
 - **Stems:** export renders each instrument slot on its own: built-in pianos with `render_timeline_to_wav` on a worker thread, plugins in their host. `mix_stems` then sums them with each slot's gain and the master volume; the UI polls `render_rx`.
 - **Plugin:** the UI sends `Render` to the host. The host saves the live instance's state, creates a **fresh** instance, sets `ProcessMode::Offline`, loads the state, then runs the render loop.
 - **Loop:** 64-frame blocks. Total frames = `(duration + tail) × sr + latency`. The first `latency_samples()` frames are discarded, so plugin delay doesn't shift the file. Samples are clamped to ±1 and written as 24-bit integers (`× 8 388 607`), stereo. The default tail is 3 s.
-- **Known gaps:** the plugin render blocks the UI thread (`VstClient::render` waits synchronously), and it doesn't pump messages, so the editor freezes too. Creating a second instance doubles memory and load time, which is about 80 s for Kontakt. *Target:* async with progress events, and optionally reuse the live instance (pause live output, switch to offline mode, render, switch back).
+- **Known gaps:** plugin stem renders now run off the UI thread (queued on each host's worker thread while the bounce worker mixes stems), so the Surf window stays responsive, but inside the host process the render loop does not pump OS messages (freezing the plugin's editor while rendering) and creating a second instance doubles memory and load time (~80 s for Kontakt). *Target:* progress events (`RenderProgress`) and optionally reusing the live instance (pause live output, switch to offline mode, render, switch back).
 
 ### 3.9 Plugin state
 
@@ -513,10 +525,15 @@ Each of these comes from a reproduced failure; details are in [troubleshooting.m
 
 ## Roadmap mapping
 
+See [product.md](product.md#4-phased-roadmap) for product goals, monetization boundaries, and exit criteria.
+
 | Phase | Scope | Main sections |
 |---|---|---|
 | 1 ✅ | Workspace split + platform layer; macOS builds and runs built-in synth + MIDI + playback; Windows behavior unchanged | §1.6, §1.7, §2.7 |
 | 2 ✅ | `surf-core` model + commands + undo; Logic-style shell; editing in Tracks and Piano Roll; Perform view in GPUI | §2.1, §2.6, §3.1 |
-| 3 | Per-track instruments ✅ (Kontakt shared by MIDI channel ✅, stem export ✅); sample-accurate plugin MIDI; async export | §2.3, §2.6, §3.2, §3.8 |
-| 4 | `surf-visual` stage renderer, video export | §2.8 |
+| 3 | Per-track instruments ✅ (Kontakt shared by MIDI channel ✅, stem export ✅, off-UI-thread host ops ✅, audio device-loss recovery ✅, 3-gate acceptance ✅); sample-accurate plugin MIDI | §2.3, §2.6, §3.2, §3.8, §3.13 |
+| 4 | Piano DAW polish (CC 64 pedal lane, bundled sampled piano, hand/voice tags) + `surf-visual` SeeMusic-grade `wgpu` renderer & 16:9 / 9:16 MP4 export | §1.5, §2.8, [product.md](product.md) |
+| 5 | Cloud foundation (auth, Pro subscription, async jobs) + AI recorded MIDI → Score + `surf-score` (Verovio) `Score` tab & PDF export | §1.5, §2.9, §2.10, [product.md](product.md) |
+| 6 | AI PDF → editable MIDI (OMR) + side-by-side PDF / Piano Roll confidence-guided correction UI | §2.6, §2.10, [product.md](product.md) |
+| 7 | One-click web interactive player share pages → online piano creator community | §1.5, §2.10, [product.md](product.md) |
 | ongoing | VST3 editors on macOS/Linux, CLAP backend, settings persistence | §1.6, §2.4, §3.12 |

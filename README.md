@@ -64,6 +64,7 @@ The `examples/` folder also has probes for each step of plugin loading and audio
 
 | Document | Contents |
 |---|---|
+| [docs/product.md](docs/product.md) | Product vision (piano creator studio), freemium/Pro model, AI & visual architecture, and phased roadmap |
 | [docs/acceptance.md](docs/acceptance.md) | Three-gate acceptance process: CI, `surf-accept` real-machine runner, and pre-release manual checklist |
 | [docs/architecture.md](docs/architecture.md) | System, module, and feature-level architecture, current and target |
 | [docs/design/](docs/design/README.md) | UI design spec, design tokens, interactive prototype |
