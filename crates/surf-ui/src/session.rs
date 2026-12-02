@@ -30,7 +30,9 @@ use surf_midi::{LiveEvent, MidiHub, NoteSink, PortChange};
 use surf_plugin::client::{RenderNote, helper_log_path};
 use surf_plugin::protocol::RenderControl;
 use surf_plugin::scan::{self as vst_scan, PluginEntry};
-use surf_visual::export::{VideoExportOptions, VideoExportStats, export_video_mp4, find_ffmpeg};
+use surf_visual::export::{
+    ExportProgress, VideoExportOptions, VideoExportStats, export_video_mp4, find_ffmpeg,
+};
 use surf_visual::{ActiveBackend, RendererBackend, export_snapshot_png};
 
 use crate::plugin_host::{DoneSignal, HostHandle, PluginBackend, VstBackend};
@@ -2511,15 +2513,7 @@ impl Session {
                     ffmpeg_path: Some(ffmpeg_path),
                 };
                 export_video_mp4(&project_snapshot, &opts, &cancel, |p| {
-                    if p.frame == 1 || p.frame == p.total_frames || p.frame % 6 == 0 {
-                        let pct = (p.frame as f64 / p.total_frames.max(1) as f64) * 100.0;
-                        let _ = tx.send(RenderEvent::Status(format!(
-                            "Exporting MP4 ({}) {}/{} ({pct:.0}%)…",
-                            p.backend.short_label(),
-                            p.frame,
-                            p.total_frames
-                        )));
-                    }
+                    send_video_export_progress(&tx, &p);
                 })
             });
             let _ = std::fs::remove_dir_all(&stem_dir);
@@ -3705,6 +3699,20 @@ impl Drop for Session {
             });
         }
     }
+}
+
+/// Forward a progress tick from `surf_visual::export_video_mp4` to the UI
+/// status channel. The exporter already throttles callbacks to ~4 Hz of video
+/// time (plus first/last frames), so every tick is forwarded without extra
+/// modulo filtering.
+fn send_video_export_progress(tx: &Sender<RenderEvent>, p: &ExportProgress) {
+    let pct = (p.frame as f64 / p.total_frames.max(1) as f64) * 100.0;
+    let _ = tx.send(RenderEvent::Status(format!(
+        "Exporting MP4 ({}) {}/{} ({pct:.0}%)…",
+        p.backend.short_label(),
+        p.frame,
+        p.total_frames
+    )));
 }
 
 fn run_audio_bounce(
@@ -6956,5 +6964,50 @@ mod tests {
         assert!(bytes.len() > 64);
         assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn video_export_progress_reports_intermediate_frames_at_all_frame_rates() {
+        for fps in [24u32, 30, 60] {
+            let total_frames = fps * 2;
+            let stride = (fps / 4).max(1);
+            let (tx, rx) = mpsc::channel();
+            for frame in 0..total_frames {
+                if frame == 0 || frame + 1 == total_frames || frame % stride == 0 {
+                    send_video_export_progress(
+                        &tx,
+                        &ExportProgress {
+                            frame: frame + 1,
+                            total_frames,
+                            backend: ActiveBackend::Cpu,
+                        },
+                    );
+                }
+            }
+            drop(tx);
+            let statuses: Vec<String> = rx
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    RenderEvent::Status(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                statuses.len() >= 8,
+                "expected intermediate progress updates at {fps} fps, got {statuses:?}"
+            );
+            assert!(
+                statuses
+                    .iter()
+                    .any(|s| s.contains(&format!("{}/{total_frames}", stride + 1))),
+                "missing first interior tick at {fps} fps: {statuses:?}"
+            );
+            assert!(
+                statuses
+                    .last()
+                    .is_some_and(|s| s.contains(&format!("{total_frames}/{total_frames} (100%)"))),
+                "missing 100% completion tick at {fps} fps: {statuses:?}"
+            );
+        }
     }
 }
