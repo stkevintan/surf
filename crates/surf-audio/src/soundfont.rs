@@ -429,8 +429,8 @@ fn build_synth(font: &Arc<SoundFont>, sample_rate: i32, master_gain: f32) -> Res
     Ok(synth)
 }
 
-/// Ordered list of directories Surf searches for `.sf2` SoundFonts.
-pub fn search_dirs() -> Vec<PathBuf> {
+/// Ordered list of Surf's own and user-configured SoundFont directories.
+fn dedicated_soundfont_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |p: PathBuf| {
@@ -460,6 +460,23 @@ pub fn search_dirs() -> Vec<PathBuf> {
         push(cwd.join("assets").join("soundfonts"));
     }
 
+    dirs
+}
+
+/// Ordered list of directories Surf searches for `.sf2` SoundFonts.
+pub fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: PathBuf| {
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            dirs.push(p);
+        }
+    };
+
+    for dir in dedicated_soundfont_dirs() {
+        push(dir);
+    }
     for dir in platform_soundfont_dirs() {
         push(dir);
     }
@@ -519,8 +536,12 @@ pub fn scan_folder(dir: &Path) -> Vec<SoundFontEntry> {
 pub fn scan_dirs(dirs: &[PathBuf]) -> Vec<SoundFontEntry> {
     let mut entries = Vec::new();
     let mut seen_files = HashSet::new();
-    let mut seen_dirs = HashSet::new();
     for dir in dirs {
+        // Track visited directories per root so an overlapping ancestor root
+        // hitting MAX_SCAN_DEPTH cannot prevent a deeper standard root from
+        // walking its own full depth, while canonical path dedupe still guards
+        // against symlink cycles and duplicate files across roots.
+        let mut seen_dirs = HashSet::new();
         walk_dir(dir, 0, &mut seen_dirs, &mut seen_files, &mut entries);
     }
     entries.sort_by(|a, b| {
@@ -551,7 +572,10 @@ fn walk_dir(
     };
     for entry in read.flatten() {
         let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        // Follow symlinks so linked `.sf2` files and sample folders are
+        // discovered; `seen_dirs` / `seen_files` canonical keys prevent cycles
+        // and duplicates.
+        let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
         if meta.is_dir() {
@@ -572,14 +596,51 @@ fn walk_dir(
 
 /// Pick the default sampled piano `.sf2` path, respecting [`DEFAULT_SOUNDFONT_ENV`].
 ///
+/// Only auto-adopts piano-named banks or banks explicitly placed in Surf's
+/// dedicated directories (`SURF_SOUNDFONT_DIRS`, `soundfonts_dir()`, bundled
+/// `soundfonts/`), in search-root priority order, so unrelated system banks
+/// (such as drum kits or general MIDI soundbanks) are never silently adopted.
 /// Returns `None` when the user opted out via `SURF_DEFAULT_SOUNDFONT=builtin`
-/// (or `synth` / `none` / `off`), or when no SoundFont is installed.
+/// (or `synth` / `none` / `off`), or when no qualifying SoundFont is installed.
 pub fn default_soundfont_path(scanned: &[SoundFontEntry]) -> Option<PathBuf> {
     let env_override = std::env::var(DEFAULT_SOUNDFONT_ENV).ok();
-    default_soundfont_path_with_override(scanned, env_override.as_deref())
+    let dedicated = dedicated_soundfont_dirs();
+    let platform = platform_soundfont_dirs();
+    default_soundfont_path_in_roots(&dedicated, &platform, scanned, env_override.as_deref())
 }
 
-fn default_soundfont_path_with_override(
+fn is_piano_hint_name(name: &str) -> bool {
+    const PIANO_HINTS: &[&str] = &[
+        "piano",
+        "grand",
+        "upright",
+        "salamander",
+        "steinway",
+        "yamaha",
+        "kawai",
+        "bosendorfer",
+    ];
+    let lower = name.to_ascii_lowercase();
+    PIANO_HINTS.iter().any(|hint| lower.contains(hint))
+}
+
+fn entry_in_root(entry_path: &Path, root: &Path) -> bool {
+    let root_abs = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    if entry_path.starts_with(&root_abs) || entry_path.starts_with(root) {
+        return true;
+    }
+    if let (Ok(root_canon), Some(parent)) = (std::fs::canonicalize(root), entry_path.parent())
+        && let Ok(parent_canon) = std::fs::canonicalize(parent)
+        && parent_canon.starts_with(&root_canon)
+    {
+        return true;
+    }
+    false
+}
+
+fn default_soundfont_path_in_roots(
+    dedicated_roots: &[PathBuf],
+    platform_roots: &[PathBuf],
     scanned: &[SoundFontEntry],
     env_override: Option<&str>,
 ) -> Option<PathBuf> {
@@ -596,23 +657,39 @@ fn default_soundfont_path_with_override(
         return Some(PathBuf::from(trimmed));
     }
 
-    const PIANO_HINTS: &[&str] = &[
-        "piano",
-        "grand",
-        "upright",
-        "salamander",
-        "steinway",
-        "yamaha",
-        "kawai",
-        "bosendorfer",
-    ];
-    if let Some(entry) = scanned.iter().find(|e| {
-        let lower = e.name.to_ascii_lowercase();
-        PIANO_HINTS.iter().any(|hint| lower.contains(hint))
-    }) {
-        return Some(entry.path.clone());
+    // 1. Piano-named bank in Surf's dedicated dirs (in priority order).
+    for root in dedicated_roots {
+        if let Some(entry) = scanned
+            .iter()
+            .find(|e| entry_in_root(&e.path, root) && is_piano_hint_name(&e.name))
+        {
+            return Some(entry.path.clone());
+        }
     }
-    scanned.first().map(|e| e.path.clone())
+
+    // 2. Any bank explicitly placed in Surf's dedicated dirs (in priority order).
+    for root in dedicated_roots {
+        if let Some(entry) = scanned.iter().find(|e| entry_in_root(&e.path, root)) {
+            return Some(entry.path.clone());
+        }
+    }
+
+    // 3. Piano-named bank in OS shared/system SoundFont dirs (in priority order).
+    for root in platform_roots {
+        if let Some(entry) = scanned
+            .iter()
+            .find(|e| entry_in_root(&e.path, root) && is_piano_hint_name(&e.name))
+        {
+            return Some(entry.path.clone());
+        }
+    }
+
+    // 4. Piano-named bank from any other scanned location (never adopt an
+    //    arbitrary non-piano bank such as a drum kit or GM bank).
+    scanned
+        .iter()
+        .find(|e| is_piano_hint_name(&e.name))
+        .map(|e| e.path.clone())
 }
 
 fn display_name_for_path(path: &Path) -> String {
@@ -962,17 +1039,144 @@ mod tests {
         assert_eq!(scanned[0].name, "AcousticStrings");
         assert_eq!(scanned[1].name, "UprightPianoKW");
 
-        let chosen = default_soundfont_path_with_override(&scanned, None).unwrap();
+        let chosen =
+            default_soundfont_path_in_roots(&[], std::slice::from_ref(&root), &scanned, None)
+                .unwrap();
         assert_eq!(chosen, piano_sf2);
-        assert!(default_soundfont_path_with_override(&scanned, Some("builtin")).is_none());
+        assert!(
+            default_soundfont_path_in_roots(
+                &[],
+                std::slice::from_ref(&root),
+                &scanned,
+                Some("builtin"),
+            )
+            .is_none()
+        );
         assert_eq!(
-            default_soundfont_path_with_override(&scanned, Some("/custom/grand.sf2")),
+            default_soundfont_path_in_roots(
+                &[],
+                std::slice::from_ref(&root),
+                &scanned,
+                Some("/custom/grand.sf2"),
+            ),
             Some(PathBuf::from("/custom/grand.sf2"))
         );
 
         let loaded = SoundFontBank::load(&piano_sf2).unwrap();
         assert_eq!(loaded.name(), "UprightPianoKW");
         assert_eq!(loaded.path(), Some(piano_sf2.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_selection_respects_root_priority_and_skips_non_piano_system_banks() {
+        let root = std::env::temp_dir().join(format!("surf-sf2-prio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dedicated = root.join("surf-soundfonts");
+        let system = root.join("system-sf2");
+        std::fs::create_dir_all(&dedicated).unwrap();
+        std::fs::create_dir_all(&system).unwrap();
+        let bytes = synthetic_test_sf2();
+
+        // System-only non-piano banks (e.g. drum kits / FluidR3_GM) must never
+        // be silently adopted as Surf Piano.
+        let drum_sf2 = system.join("808Kit.sf2");
+        let gm_sf2 = system.join("FluidR3_GM.sf2");
+        std::fs::write(&drum_sf2, &bytes).unwrap();
+        std::fs::write(&gm_sf2, &bytes).unwrap();
+        let sys_only = scan_dirs(&[dedicated.clone(), system.clone()]);
+        assert_eq!(
+            default_soundfont_path_in_roots(
+                std::slice::from_ref(&dedicated),
+                std::slice::from_ref(&system),
+                &sys_only,
+                None,
+            ),
+            None
+        );
+
+        // A piano in Surf's dedicated folder must beat an alphabetically
+        // earlier piano in a system folder.
+        let sys_piano = system.join("AcousticPiano.sf2");
+        let user_piano = dedicated.join("UprightPianoKW.sf2");
+        std::fs::write(&sys_piano, &bytes).unwrap();
+        std::fs::write(&user_piano, &bytes).unwrap();
+        let both = scan_dirs(&[dedicated.clone(), system.clone()]);
+        assert_eq!(
+            default_soundfont_path_in_roots(
+                std::slice::from_ref(&dedicated),
+                std::slice::from_ref(&system),
+                &both,
+                None,
+            ),
+            Some(user_piano)
+        );
+
+        // Removing the dedicated piano falls back to the system piano (not 808Kit).
+        std::fs::remove_file(dedicated.join("UprightPianoKW.sf2")).unwrap();
+        let sys_with_piano = scan_dirs(&[dedicated.clone(), system.clone()]);
+        assert_eq!(
+            default_soundfont_path_in_roots(
+                std::slice::from_ref(&dedicated),
+                std::slice::from_ref(&system),
+                &sys_with_piano,
+                None,
+            ),
+            Some(sys_piano)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_dirs_overlapping_roots_preserve_per_root_depth_limit() {
+        let root = std::env::temp_dir().join(format!("surf-sf2-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub_root = root.join("a").join("b");
+        let deep = sub_root.join("c").join("d");
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_sf2 = deep.join("DeepPiano.sf2");
+        std::fs::write(&deep_sf2, synthetic_test_sf2()).unwrap();
+
+        // Depth from `root` to `deep` is 4 (> MAX_SCAN_DEPTH=3), while depth
+        // from `sub_root` to `deep` is 2 (<= MAX_SCAN_DEPTH). Scanning `root`
+        // first must not block `sub_root` from reaching `deep_sf2`.
+        let entries = scan_dirs(&[root.clone(), sub_root]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, deep_sf2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_dirs_follows_symlinked_files_and_dirs_without_cycling() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("surf-sf2-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_dir = root.join("real");
+        let linked_dir_target = root.join("linked-target");
+        let scan_root = root.join("scan");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&linked_dir_target).unwrap();
+        std::fs::create_dir_all(&scan_root).unwrap();
+
+        let bytes = synthetic_test_sf2();
+        let real_sf2 = real_dir.join("LinkedGrand.sf2");
+        let target_sf2 = linked_dir_target.join("DirUpright.sf2");
+        std::fs::write(&real_sf2, &bytes).unwrap();
+        std::fs::write(&target_sf2, &bytes).unwrap();
+
+        symlink(&real_sf2, scan_root.join("LinkedGrand.sf2")).unwrap();
+        symlink(&linked_dir_target, scan_root.join("more")).unwrap();
+        // Self-cycle back to scan_root must terminate cleanly.
+        symlink(&scan_root, linked_dir_target.join("loop")).unwrap();
+
+        let entries = scan_folder(&scan_root);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["DirUpright", "LinkedGrand"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }
