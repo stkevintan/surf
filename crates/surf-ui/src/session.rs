@@ -468,7 +468,17 @@ impl Session {
         }
         controls.sort_by_key(|c| c.tick);
         let note_end = notes.iter().map(|n| n.end()).max().unwrap_or(0);
-        let ctrl_end = controls.iter().map(|c| c.tick + 1).max().unwrap_or(0);
+        let ctrl_end = controls
+            .iter()
+            .map(|c| {
+                if c.controller == CC_SUSTAIN && c.value > 0 {
+                    c.tick + 1
+                } else {
+                    c.tick
+                }
+            })
+            .max()
+            .unwrap_or(0);
         let end = note_end.max(ctrl_end).max(bar);
         let index = self.project.track(track).map_or(0, |t| t.regions.len());
         let takes = self
@@ -1485,11 +1495,11 @@ impl Session {
     }
 
     pub fn can_export_midi(&mut self) -> bool {
-        let any = self
-            .project
-            .tracks
-            .iter()
-            .any(|t| t.regions.iter().any(|r| !r.notes.is_empty()));
+        let any = self.project.tracks.iter().any(|t| {
+            t.regions
+                .iter()
+                .any(|r| !r.notes.is_empty() || !r.controls.is_empty())
+        });
         if !any {
             self.status = "Nothing to export yet".to_string();
         }
@@ -4432,6 +4442,57 @@ mod tests {
             s.project.tracks[0].regions.len(),
             before_regions,
             "holding the pedal without playing or moving it must not create an empty take"
+        );
+    }
+
+    #[test]
+    fn control_only_project_can_export_midi_and_boundary_release_does_not_pad_bar() {
+        let mut s = Session::new();
+        let mut p = Project::new("pedal-only");
+        let tid = p.alloc();
+        p.tracks.push(surf_core::project::Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![],
+        });
+        s.set_project(p);
+        s.set_input_track(Some(tid));
+        assert!(!s.can_export_midi());
+
+        // Record a 1-bar take (at 120 BPM, 4/4 -> 1 bar = 2.0 s = 1920 ticks)
+        // ending with CC 64 = 0 right on the bar boundary.
+        s.toggle_record();
+        let t0 = Instant::now();
+        s.recorder.start(t0);
+        s.handle_live(LiveEvent::Sustain(127), t0, false);
+        s.handle_live(
+            LiveEvent::Sustain(0),
+            t0 + std::time::Duration::from_secs(2),
+            false,
+        );
+        s.toggle_record();
+
+        assert_eq!(s.project.tracks[0].regions.len(), 1);
+        assert_eq!(
+            s.project.tracks[0].regions[0]
+                .controls
+                .last()
+                .map(|c| (c.tick, c.value)),
+            Some((1920, 0))
+        );
+        assert_eq!(
+            s.project.tracks[0].regions[0].len, 1920,
+            "final CC 64 = 0 at bar end must not pad an extra empty bar"
+        );
+        assert!(
+            s.can_export_midi(),
+            "control-only take must be exportable to MIDI"
         );
     }
 }

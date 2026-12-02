@@ -480,57 +480,34 @@ impl Edit {
                     .collect();
                 let start = originals.iter().map(|(_, r)| r.start).min().unwrap_or(0);
                 let end = originals.iter().map(|(_, r)| r.end()).max().unwrap_or(0);
+                let ids: Vec<Id> = originals.iter().map(|(_, r)| r.id).collect();
                 let mut notes = Vec::new();
-                let mut controls = Vec::new();
-                let mut fresh_ids = new_controls.iter().copied();
-                let mut prev_end: Option<u64> = None;
-                let mut prev_sustain = 0u8;
-                for (idx, (_, r)) in originals.iter().enumerate() {
+                for (_, r) in &originals {
                     for n in r.notes.iter().filter(|n| n.start < r.len) {
                         let mut n = n.clone();
                         n.start += r.start - start;
                         notes.push(n);
                     }
-                    let contiguous = prev_end == Some(r.start);
-                    let mut checked_seam = false;
-                    let mut last_sustain = if contiguous { prev_sustain } else { 0 };
-                    for c in clipped_region_controls(r) {
-                        if c.tick > 0 {
-                            checked_seam = true;
-                        }
-                        if contiguous && !checked_seam && c.tick == 0 && c.controller == CC_SUSTAIN
-                        {
-                            checked_seam = true;
-                            if prev_sustain > 0 && c.value == prev_sustain {
-                                continue;
+                }
+                let mut fresh_ids = new_controls.iter().copied();
+                let mut controls = Vec::new();
+                for item in plan_join_controls(&p.tracks[ti], &ids, start, end) {
+                    match item {
+                        JoinedControl::Existing(c) => controls.push(c),
+                        JoinedControl::SyntheticRelease { tick } => {
+                            if let Some(id) = fresh_ids.next() {
+                                controls.push(ControlEvent {
+                                    id,
+                                    controller: CC_SUSTAIN,
+                                    value: 0,
+                                    tick,
+                                });
                             }
                         }
-                        if c.controller == CC_SUSTAIN {
-                            last_sustain = c.value;
-                        }
-                        let mut c = c.clone();
-                        c.tick += r.start - start;
-                        controls.push(c);
                     }
-                    let next = originals.get(idx + 1).map(|(_, next_r)| next_r);
-                    if needs_boundary_release(r, last_sustain, next, end) {
-                        if let Some(id) = fresh_ids.next() {
-                            controls.push(ControlEvent {
-                                id,
-                                controller: CC_SUSTAIN,
-                                value: 0,
-                                tick: r.end() - start,
-                            });
-                        }
-                        prev_sustain = 0;
-                    } else {
-                        prev_sustain = last_sustain;
-                    }
-                    prev_end = Some(r.end());
                 }
                 let first = originals[0].1.clone();
                 let track_id = p.tracks[ti].id;
-                let ids: Vec<Id> = originals.iter().map(|(_, r)| r.id).collect();
                 p.tracks[ti].regions.retain(|r| !ids.contains(&r.id));
                 let mut joined = Region {
                     id: first.id,
@@ -650,43 +627,134 @@ fn snapshot_all_controls(p: &Project, region: Id) -> Vec<ControlEvent> {
 /// Effective controls within a region's visible bounds, matching playback and
 /// MIDI export (`Project::region_controls`): excludes controls past `r.len` and
 /// excludes non-zero CC 64 presses strictly at `r.len`.
-fn clipped_region_controls(r: &Region) -> Vec<&ControlEvent> {
-    let mut out: Vec<&ControlEvent> = r
-        .controls
-        .iter()
-        .filter(|c| {
-            c.tick <= r.len && !(c.tick == r.len && c.controller == CC_SUSTAIN && c.value > 0)
-        })
-        .collect();
-    out.sort_by_key(|c| c.tick);
-    out
+enum JoinedControl {
+    Existing(ControlEvent),
+    SyntheticRelease { tick: u64 },
 }
 
-fn needs_boundary_release(
-    r: &Region,
-    last_sustain: u8,
-    next: Option<&Region>,
+/// Plan the joined region's controls by sweeping the full track in playback
+/// order `(start, end)`. Accounting for unselected regions keeps boundary
+/// releases identical before and after joining, while preserving playback
+/// order for same-start and overlapping regions.
+fn plan_join_controls(
+    track: &Track,
+    selected: &[Id],
+    joined_start: u64,
     joined_end: u64,
-) -> bool {
-    if last_sustain == 0 {
-        return false;
+) -> Vec<JoinedControl> {
+    let mut regions: Vec<&Region> = track.regions.iter().collect();
+    regions.sort_by_key(|r| (r.start, r.end()));
+    let n = regions.len();
+    if n == 0 {
+        return Vec::new();
     }
-    match next {
-        Some(next_r) => {
-            let next_sets_at_zero = next_r.start == r.end()
-                && clipped_region_controls(next_r)
-                    .iter()
-                    .any(|c| c.tick == 0 && c.controller == CC_SUSTAIN);
-            !next_sets_at_zero
+    let is_selected: Vec<bool> = regions.iter().map(|r| selected.contains(&r.id)).collect();
+
+    let mut events: Vec<(u64, usize, &ControlEvent)> = Vec::new();
+    let mut ends: Vec<(u64, usize)> = Vec::with_capacity(n);
+    for (ri, r) in regions.iter().enumerate() {
+        ends.push((r.end(), ri));
+        for c in crate::project::clipped_region_controls(r) {
+            events.push((r.start + c.tick, ri, c));
         }
-        None => r.end() < joined_end,
     }
+    events.sort_by_key(|&(tick, ri, _)| (tick, ri));
+    ends.sort_by_key(|&(tick, ri)| (tick, ri));
+
+    let mut out = Vec::new();
+    let mut region_sustain = vec![0u8; n];
+    let mut track_sustain = 0u8;
+    let mut joined_sustain = 0u8;
+    let mut ei = 0usize;
+    let mut di = 0usize;
+
+    while ei < events.len() || di < ends.len() {
+        let next_e = events.get(ei).map_or(u64::MAX, |e| e.0);
+        let next_d = ends.get(di).map_or(u64::MAX, |d| d.0);
+        let t_now = next_e.min(next_d);
+
+        let mut any_ending_held = false;
+        let mut any_selected_ended = false;
+        let mut any_selected_ending_held = false;
+        while di < ends.len() && ends[di].0 == t_now {
+            let ri = ends[di].1;
+            if is_selected[ri] {
+                any_selected_ended = true;
+            }
+            if region_sustain[ri] > 0 {
+                any_ending_held = true;
+                if is_selected[ri] {
+                    any_selected_ending_held = true;
+                }
+            }
+            region_sustain[ri] = 0;
+            di += 1;
+        }
+
+        let e_start = ei;
+        while ei < events.len() && events[ei].0 == t_now {
+            ei += 1;
+        }
+        let events_here = &events[e_start..ei];
+
+        if any_ending_held && track_sustain > 0 {
+            let other_active_holds = (0..n).any(|j| {
+                region_sustain[j] > 0 && regions[j].start <= t_now && t_now < regions[j].end()
+            });
+            let has_real_sustain_here = events_here
+                .iter()
+                .any(|e| e.2.controller.min(127) == CC_SUSTAIN);
+            if !other_active_holds && !has_real_sustain_here {
+                if t_now >= joined_start
+                    && t_now < joined_end
+                    && (any_selected_ending_held || joined_sustain > 0)
+                {
+                    out.push(JoinedControl::SyntheticRelease {
+                        tick: t_now - joined_start,
+                    });
+                    joined_sustain = 0;
+                }
+                track_sustain = 0;
+            }
+        }
+
+        let prior_sustain = track_sustain;
+        let mut saw_sustain_here = false;
+        for &(tick, ri, c) in events_here {
+            let controller = c.controller.min(127);
+            let value = c.value.min(127);
+            let is_sustain = controller == CC_SUSTAIN;
+            let skip_seam_dup = is_selected[ri]
+                && any_selected_ended
+                && !saw_sustain_here
+                && is_sustain
+                && c.tick == 0
+                && prior_sustain > 0
+                && value == prior_sustain;
+            if is_selected[ri] && !skip_seam_dup {
+                let mut moved = c.clone();
+                moved.tick = tick - joined_start;
+                out.push(JoinedControl::Existing(moved));
+            }
+            if is_sustain {
+                saw_sustain_here = true;
+                track_sustain = value;
+                if is_selected[ri] {
+                    joined_sustain = value;
+                }
+                if tick < regions[ri].end() {
+                    region_sustain[ri] = value;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// How many fresh control IDs `Edit::JoinRegions` needs in `new_controls` to
 /// materialize synthetic boundary sustain releases when joining `regions`.
 pub fn join_control_count(p: &Project, regions: &[Id]) -> usize {
-    let mut found: Vec<(usize, usize)> = regions
+    let found: Vec<(usize, usize)> = regions
         .iter()
         .filter_map(|id| p.region_index(*id))
         .collect();
@@ -694,33 +762,24 @@ pub fn join_control_count(p: &Project, regions: &[Id]) -> usize {
         return 0;
     }
     let ti = found[0].0;
-    found.sort_by_key(|(_, ri)| p.tracks[ti].regions[*ri].start);
-    let ordered: Vec<&Region> = found
+    let start = found
         .iter()
-        .map(|(_, ri)| &p.tracks[ti].regions[*ri])
+        .map(|(_, ri)| p.tracks[ti].regions[*ri].start)
+        .min()
+        .unwrap_or(0);
+    let end = found
+        .iter()
+        .map(|(_, ri)| p.tracks[ti].regions[*ri].end())
+        .max()
+        .unwrap_or(0);
+    let ids: Vec<Id> = found
+        .iter()
+        .map(|(_, ri)| p.tracks[ti].regions[*ri].id)
         .collect();
-    let end = ordered.iter().map(|r| r.end()).max().unwrap_or(0);
-    let mut count = 0usize;
-    let mut prev_end: Option<u64> = None;
-    let mut prev_sustain = 0u8;
-    for (idx, r) in ordered.iter().enumerate() {
-        let contiguous = prev_end == Some(r.start);
-        let mut last_sustain = if contiguous { prev_sustain } else { 0 };
-        for c in clipped_region_controls(r) {
-            if c.controller == CC_SUSTAIN {
-                last_sustain = c.value;
-            }
-        }
-        let next = ordered.get(idx + 1).copied();
-        if needs_boundary_release(r, last_sustain, next, end) {
-            count += 1;
-            prev_sustain = 0;
-        } else {
-            prev_sustain = last_sustain;
-        }
-        prev_end = Some(r.end());
-    }
-    count
+    plan_join_controls(&p.tracks[ti], &ids, start, end)
+        .into_iter()
+        .filter(|c| matches!(c, JoinedControl::SyntheticRelease { .. }))
+        .count()
 }
 
 /// How many control IDs `Edit::SplitRegion` needs in `new_controls` when
@@ -1607,5 +1666,163 @@ mod tests {
             .map(|c| (c.tick, c.value))
             .collect();
         assert_eq!(gap_cc, vec![(240, 127), (960, 0), (1440, 127)]);
+    }
+
+    #[test]
+    fn join_regions_preserves_same_start_playback_order_and_unselected_neighbors() {
+        // Case 1: same-start regions [0..1920] (127 @ 0) and [0..960] (0 @ 0).
+        // Playback order is (start, end) -> [0, 127], while surviving region ID
+        // stays the first by start (matching editing::join selection).
+        let mut p = Project::new("same-start");
+        let tid = p.alloc();
+        let long_r = p.alloc();
+        let short_r = p.alloc();
+        let c_long = p.alloc();
+        let c_short = p.alloc();
+        p.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: long_r,
+                    name: "Long".to_string(),
+                    start: 0,
+                    len: 1920,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: c_long,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: short_r,
+                    name: "Short".to_string(),
+                    start: 0,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: c_short,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 0,
+                    }],
+                },
+            ],
+        });
+        let before_playback: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(before_playback, vec![(0, 0), (0, 127), (1920, 0)]);
+        assert_eq!(join_control_count(&p, &[long_r, short_r]), 0);
+        Edit::JoinRegions {
+            regions: vec![long_r, short_r],
+            new_controls: vec![],
+        }
+        .apply(&mut p);
+        assert_eq!(p.tracks[0].regions[0].id, long_r);
+        let after_playback: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(after_playback, before_playback);
+
+        // Case 2: unselected neighbor B [960..1440] bridges sustain between
+        // selected A [0..960] and C [1440..1920]; joining A and C must NOT
+        // insert a synthetic release at 960.
+        let mut p2 = Project::new("unselected-bridge");
+        let tid = p2.alloc();
+        let a = p2.alloc();
+        let b = p2.alloc();
+        let c = p2.alloc();
+        let ca = p2.alloc();
+        let cb = p2.alloc();
+        let cc = p2.alloc();
+        p2.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: ca,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: b,
+                    name: "B".to_string(),
+                    start: 960,
+                    len: 480,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cb,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: c,
+                    name: "C".to_string(),
+                    start: 1440,
+                    len: 480,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cc,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+            ],
+        });
+        let before_bridge: Vec<(u64, u8)> = p2
+            .to_song()
+            .controls
+            .iter()
+            .map(|ev| (ev.tick, ev.value))
+            .collect();
+        assert_eq!(
+            before_bridge,
+            vec![(0, 127), (960, 127), (1440, 127), (1920, 0)]
+        );
+        assert_eq!(join_control_count(&p2, &[a, c]), 0);
+        Edit::JoinRegions {
+            regions: vec![a, c],
+            new_controls: vec![],
+        }
+        .apply(&mut p2);
+        let after_bridge: Vec<(u64, u8)> = p2
+            .to_song()
+            .controls
+            .iter()
+            .map(|ev| (ev.tick, ev.value))
+            .collect();
+        assert_eq!(after_bridge, before_bridge);
     }
 }

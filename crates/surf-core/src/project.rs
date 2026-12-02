@@ -510,29 +510,9 @@ fn track_name(channel: u8, several: bool) -> String {
     }
 }
 
-/// Control events inside one region at absolute ticks. Non-zero sustain events
-/// strictly at `r.len` are skipped (matching note clipping), and if the last
-/// in-range sustain value is non-zero a synthetic CC 64 = 0 is emitted at
-/// `r.start + r.len` so trimmed or split regions never leave sustain down.
-fn track_controls(t: &Track) -> Vec<(u64, u8, u8)> {
-    let mut regions: Vec<&Region> = t.regions.iter().collect();
-    regions.sort_by_key(|r| (r.start, r.end()));
-    let mut out = Vec::new();
-    for (idx, r) in regions.iter().enumerate() {
-        let next_sets_sustain = regions[idx + 1..].iter().any(|next| {
-            next.start == r.end()
-                && next.len > 0
-                && next
-                    .controls
-                    .iter()
-                    .any(|c| c.tick == 0 && c.controller == CC_SUSTAIN)
-        });
-        out.extend(region_controls(r, next_sets_sustain));
-    }
-    out
-}
-
-fn region_controls(r: &Region, suppress_tail_release: bool) -> Vec<(u64, u8, u8)> {
+/// In-range control events of a region, sorted stably by region-relative tick.
+/// Non-zero sustain events strictly at `r.len` are skipped (matching note clipping).
+pub(crate) fn clipped_region_controls(r: &Region) -> Vec<&ControlEvent> {
     let mut in_range: Vec<&ControlEvent> = r
         .controls
         .iter()
@@ -541,19 +521,88 @@ fn region_controls(r: &Region, suppress_tail_release: bool) -> Vec<(u64, u8, u8)
         })
         .collect();
     in_range.sort_by_key(|c| c.tick);
+    in_range
+}
 
-    let mut out = Vec::with_capacity(in_range.len() + 1);
-    let mut last_sustain = 0u8;
-    for c in in_range {
-        let controller = c.controller.min(127);
-        let value = c.value.min(127);
-        if controller == CC_SUSTAIN {
-            last_sustain = value;
-        }
-        out.push((r.start + c.tick, controller, value));
+/// Control events across all regions of a track at absolute ticks.
+///
+/// Regions are walked chronologically in playback order `(start, end)`.
+/// Non-zero sustain events strictly at `r.len` are skipped (matching note
+/// clipping). When a region that still held sustain ends at tick `T`, a
+/// synthetic CC 64 = 0 is emitted at `T` unless track sustain is already 0,
+/// another still-active overlapping region holds sustain, or a real CC 64
+/// event occurs at `T`.
+fn track_controls(t: &Track) -> Vec<(u64, u8, u8)> {
+    let mut regions: Vec<&Region> = t.regions.iter().collect();
+    regions.sort_by_key(|r| (r.start, r.end()));
+    let n = regions.len();
+    if n == 0 {
+        return Vec::new();
     }
-    if last_sustain > 0 && !suppress_tail_release {
-        out.push((r.start + r.len, CC_SUSTAIN, 0));
+
+    let mut events: Vec<(u64, usize, u8, u8)> = Vec::new();
+    let mut ends: Vec<(u64, usize)> = Vec::with_capacity(n);
+    for (ri, r) in regions.iter().enumerate() {
+        ends.push((r.end(), ri));
+        for c in clipped_region_controls(r) {
+            events.push((
+                r.start + c.tick,
+                ri,
+                c.controller.min(127),
+                c.value.min(127),
+            ));
+        }
+    }
+    events.sort_by_key(|&(tick, ri, _, _)| (tick, ri));
+    ends.sort_by_key(|&(tick, ri)| (tick, ri));
+
+    let mut out = Vec::with_capacity(events.len() + n);
+    let mut region_sustain = vec![0u8; n];
+    let mut track_sustain = 0u8;
+    let mut ei = 0usize;
+    let mut di = 0usize;
+
+    while ei < events.len() || di < ends.len() {
+        let next_e = events.get(ei).map_or(u64::MAX, |e| e.0);
+        let next_d = ends.get(di).map_or(u64::MAX, |d| d.0);
+        let t_now = next_e.min(next_d);
+
+        let mut any_ending_held = false;
+        while di < ends.len() && ends[di].0 == t_now {
+            let ri = ends[di].1;
+            if region_sustain[ri] > 0 {
+                any_ending_held = true;
+            }
+            region_sustain[ri] = 0;
+            di += 1;
+        }
+
+        let e_start = ei;
+        while ei < events.len() && events[ei].0 == t_now {
+            ei += 1;
+        }
+        let events_here = &events[e_start..ei];
+
+        if any_ending_held && track_sustain > 0 {
+            let other_active_holds = (0..n).any(|j| {
+                region_sustain[j] > 0 && regions[j].start <= t_now && t_now < regions[j].end()
+            });
+            let has_real_sustain_here = events_here.iter().any(|e| e.2 == CC_SUSTAIN);
+            if !other_active_holds && !has_real_sustain_here {
+                out.push((t_now, CC_SUSTAIN, 0));
+                track_sustain = 0;
+            }
+        }
+
+        for &(tick, ri, controller, value) in events_here {
+            if controller == CC_SUSTAIN {
+                track_sustain = value;
+                if tick < regions[ri].end() {
+                    region_sustain[ri] = value;
+                }
+            }
+            out.push((tick, controller, value));
+        }
     }
     out
 }
@@ -927,5 +976,85 @@ mod tests {
         });
         let p_closed = Project::from_song(&closed);
         assert_eq!(p_closed.tracks[0].regions[0].len, 1920);
+    }
+
+    #[test]
+    fn overlapping_regions_keep_sustain_alive_while_later_region_holds_it() {
+        let mut p = Project::new("overlap");
+        let tid = p.alloc();
+        let r1 = p.alloc();
+        let r2 = p.alloc();
+        let c1 = p.alloc();
+        let c2 = p.alloc();
+        p.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: r1,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: c1,
+                        controller: CC_SUSTAIN,
+                        value: 127,
+                        tick: 0,
+                    }],
+                },
+                Region {
+                    id: r2,
+                    name: "B".to_string(),
+                    start: 480,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: c2,
+                        controller: CC_SUSTAIN,
+                        value: 127,
+                        tick: 0,
+                    }],
+                },
+            ],
+        });
+        let cc: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(
+            cc,
+            vec![(0, 127), (480, 127), (1440, 0)],
+            "region A ending at 960 must not emit a synthetic 0 while region B holds sustain"
+        );
+
+        // If region B released sustain at 480 instead of holding it, region A
+        // ending at 960 must not emit a redundant release.
+        p.tracks[0].regions[1].controls[0].value = 0;
+        let cc_rel: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(cc_rel, vec![(0, 127), (480, 0)]);
+
+        // If region B has no sustain events at all, region A still releases at 960.
+        p.tracks[0].regions[1].controls.clear();
+        let cc_none: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(cc_none, vec![(0, 127), (960, 0)]);
     }
 }
