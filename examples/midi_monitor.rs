@@ -56,8 +56,11 @@ fn main() -> anyhow::Result<()> {
                     format!("parsed: NoteOn  key={key} vel={velocity}")
                 }
                 LiveEvent::NoteOff { key } => format!("parsed: NoteOff key={key}"),
-                LiveEvent::Sustain(down) => {
-                    format!("parsed: SUSTAIN {}", if down { "DOWN" } else { "UP" })
+                LiveEvent::Sustain(val) => {
+                    format!(
+                        "parsed: SUSTAIN {} ({val})",
+                        if val > 0 { "DOWN" } else { "UP" }
+                    )
                 }
             };
             println!("{line}");

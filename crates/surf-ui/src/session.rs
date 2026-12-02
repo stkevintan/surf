@@ -18,7 +18,7 @@ use surf_core::document::{self, Document};
 use surf_core::edit::{Edit, History, TrackField};
 use surf_core::project::{ControlEvent, Id, Project};
 use surf_core::recorder::Recorder;
-use surf_core::song::{RecordedNote, RecordedTake, Song, Timeline};
+use surf_core::song::{CC_SUSTAIN, RecordedNote, RecordedTake, Song, Timeline};
 use surf_midi::{LiveEvent, MidiHub, NoteSink, PortChange};
 use surf_plugin::client::{RenderNote, helper_log_path};
 use surf_plugin::protocol::RenderControl;
@@ -188,8 +188,9 @@ pub struct Session {
     /// Sustain pedal state, for the UI indicator and the held-note highlight:
     /// down while the hardware pedal or Musical Typing's pedal key is.
     pub sustain: bool,
-    /// The two pedals behind `sustain`. Each lifts only itself.
-    hw_pedal: bool,
+    /// The two pedals behind `sustain`. Hardware keeps its raw CC 64 value
+    /// (`0..=127`) for half-pedal depth; each lifts only itself.
+    hw_pedal: u8,
     typing_pedal: bool,
     /// Keys whose note-off arrived while the pedal was down. They sound until the
     /// pedal lifts, so the keyboard should keep showing them as ringing.
@@ -245,7 +246,7 @@ impl Session {
             let command = match event {
                 LiveEvent::NoteOn { key, velocity } => Command::NoteOn { key, velocity },
                 LiveEvent::NoteOff { key } => Command::NoteOff { key },
-                LiveEvent::Sustain(down) => Command::Sustain(down),
+                LiveEvent::Sustain(val) => Command::Sustain(val),
             };
             // Never blocks the driver's thread, and never drops a note-off.
             let _ = audio_tx.send(command);
@@ -298,7 +299,7 @@ impl Session {
             pending_vst: std::env::var_os("SURF_VST").map(PathBuf::from),
             plugin_scan,
             sustain: false,
-            hw_pedal: false,
+            hw_pedal: 0,
             typing_pedal: false,
             sustained_keys: HashSet::new(),
             record_arm: None,
@@ -397,8 +398,8 @@ impl Session {
         if self.recorder.is_recording() {
             let take = self.recorder.finish(Instant::now());
             self.stop_audio_keeping_pedals();
-            if take.notes.is_empty() {
-                self.status = "Recording stopped: no notes captured".to_string();
+            if take.notes.is_empty() && take.controls.is_empty() {
+                self.status = "Recording stopped: no notes or pedal events captured".to_string();
                 return;
             }
             self.add_take(&take);
@@ -406,8 +407,9 @@ impl Session {
             let now = Instant::now();
             self.recorder.start(now);
             // A pedal already held when the take starts holds its notes too.
-            if self.sustain {
-                self.recorder.sustain(true, now);
+            let sustain_val = self.live_sustain_value();
+            if sustain_val > 0 {
+                self.recorder.control_change(CC_SUSTAIN, sustain_val, now);
             }
             self.live_notes.clear();
             self.stop_audio_keeping_pedals();
@@ -449,10 +451,6 @@ impl Session {
                 len: end.saturating_sub(start).max(1),
             });
         }
-        if notes.is_empty() {
-            self.status = "Recording stopped: no notes captured".to_string();
-            return;
-        }
         let mut controls: Vec<ControlEvent> = take
             .controls
             .iter()
@@ -463,10 +461,14 @@ impl Session {
                 tick: self.project.sec_to_tick(c.time),
             })
             .collect();
-        controls.sort_by_key(|c| (c.tick, c.controller, c.value, c.id));
-        let note_end = notes.iter().map(|n| n.end()).max().unwrap_or(bar);
+        if notes.is_empty() && controls.is_empty() {
+            self.status = "Recording stopped: no notes or pedal events captured".to_string();
+            return;
+        }
+        controls.sort_by_key(|c| c.tick);
+        let note_end = notes.iter().map(|n| n.end()).max().unwrap_or(0);
         let ctrl_end = controls.iter().map(|c| c.tick + 1).max().unwrap_or(0);
-        let end = note_end.max(ctrl_end);
+        let end = note_end.max(ctrl_end).max(bar);
         let index = self.project.track(track).map_or(0, |t| t.regions.len());
         let takes = self
             .project
@@ -2106,13 +2108,22 @@ impl Session {
                     self.audio.note_off(key);
                 }
             }
-            LiveEvent::Sustain(down) => {
-                self.hw_pedal = down;
+            LiveEvent::Sustain(val) => {
+                let val = val.min(127);
+                self.hw_pedal = val;
                 if send_audio {
-                    self.audio.sustain(down);
+                    self.audio.sustain(val);
                 }
                 self.pedal_changed(at);
             }
+        }
+    }
+
+    fn live_sustain_value(&self) -> u8 {
+        if self.typing_pedal {
+            127
+        } else {
+            self.hw_pedal
         }
     }
 
@@ -2131,11 +2142,12 @@ impl Session {
 
     /// Update the combined pedal after one of the two moved.
     fn pedal_changed(&mut self, at: Instant) {
-        let down = self.hw_pedal || self.typing_pedal;
+        let value = self.live_sustain_value();
+        let down = value > 0;
         // The recorder hears every pedal event: it may have started a take (and
         // reset its own pedal) while one was already held.
         if self.recorder.is_recording() {
-            self.recorder.sustain(down, at);
+            self.recorder.control_change(CC_SUSTAIN, value, at);
         }
         if down == self.sustain {
             return;
@@ -2860,7 +2872,7 @@ mod tests {
         let t0 = Instant::now();
         s.typing_sustain(true);
         s.toggle_record();
-        s.handle_live(LiveEvent::Sustain(true), t0, false);
+        s.handle_live(LiveEvent::Sustain(127), t0, false);
         s.handle_live(
             LiveEvent::NoteOn {
                 key: 60,
@@ -2876,7 +2888,7 @@ mod tests {
         );
         s.typing_sustain(false);
         s.handle_live(
-            LiveEvent::Sustain(false),
+            LiveEvent::Sustain(0),
             t0 + std::time::Duration::from_millis(900),
             false,
         );
@@ -4367,5 +4379,32 @@ mod tests {
         );
         std::fs::remove_file(&dry_wav).ok();
         std::fs::remove_file(&wet_wav).ok();
+    }
+
+    #[test]
+    fn control_only_take_and_half_pedal_values_are_retained() {
+        let mut s = two_tracks();
+        let before_regions = s.project.tracks[0].regions.len();
+        s.toggle_record();
+        let t0 = Instant::now();
+        s.handle_live(LiveEvent::Sustain(48), t0, false);
+        s.handle_live(
+            LiveEvent::Sustain(0),
+            t0 + std::time::Duration::from_millis(200),
+            false,
+        );
+        s.toggle_record();
+        assert_eq!(
+            s.project.tracks[0].regions.len(),
+            before_regions + 1,
+            "a take with only pedal events must still create a region"
+        );
+        let take_region = s.project.tracks[0].regions.last().unwrap();
+        let vals: Vec<u8> = take_region.controls.iter().map(|c| c.value).collect();
+        assert_eq!(
+            vals,
+            vec![48, 0],
+            "half-pedal CC 64 value must be preserved"
+        );
     }
 }

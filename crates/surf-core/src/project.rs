@@ -86,13 +86,7 @@ impl Region {
     }
 
     pub(crate) fn sort_controls(&mut self) {
-        self.controls.sort_by(|a, b| {
-            a.tick
-                .cmp(&b.tick)
-                .then(a.controller.cmp(&b.controller))
-                .then(a.value.cmp(&b.value))
-                .then(a.id.cmp(&b.id))
-        });
+        self.controls.sort_by_key(|c| c.tick);
     }
 }
 
@@ -237,9 +231,7 @@ impl Project {
             by_channel.entry(n.channel).or_default().0.push(n);
         }
         for c in &song.controls {
-            if by_channel.contains_key(&c.channel) || song.notes.is_empty() {
-                by_channel.entry(c.channel).or_default().1.push(c);
-            }
+            by_channel.entry(c.channel).or_default().1.push(c);
         }
         if by_channel.is_empty() {
             by_channel.insert(0, (Vec::new(), Vec::new()));
@@ -320,18 +312,18 @@ impl Project {
                         duration_ticks: n.len.min(r.len - n.start).max(1),
                     });
                 }
-                for (tick, controller, value) in region_controls(r) {
-                    s.controls.push(ControlChange {
-                        controller,
-                        value,
-                        channel: t.channel,
-                        tick,
-                    });
-                }
+            }
+            for (tick, controller, value) in track_controls(t) {
+                s.controls.push(ControlChange {
+                    controller,
+                    value,
+                    channel: t.channel,
+                    tick,
+                });
             }
         }
         s.notes.sort_by_key(|n| (n.start_tick, n.key));
-        s.controls.sort_by_key(|c| (c.tick, c.controller, c.value));
+        s.controls.sort_by_key(|c| c.tick);
         s
     }
 
@@ -367,12 +359,7 @@ impl Project {
         };
         tl.notes
             .sort_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.key.cmp(&b.key)));
-        tl.controls.sort_by(|a, b| {
-            a.time
-                .total_cmp(&b.time)
-                .then_with(|| a.controller.cmp(&b.controller))
-                .then_with(|| a.value.cmp(&b.value))
-        });
+        tl.controls.sort_by(|a, b| a.time.total_cmp(&b.time));
         tl.duration = tl
             .notes
             .iter()
@@ -421,29 +408,27 @@ impl Project {
 
     /// Control events inside their regions, in seconds, with their track index.
     /// An active sustain pedal at a region's end receives a synthetic release
-    /// at `r.start + r.len` so trimmed or split regions never stick down.
+    /// at `r.start + r.len` so trimmed or split regions never stick down,
+    /// unless an adjacent region immediately sets sustain at its start.
     fn placed_controls(&self) -> impl Iterator<Item = (usize, TimedControl)> + '_ {
         let tempo = self.to_song_tempo();
         self.tracks.iter().enumerate().flat_map(move |(i, t)| {
             let tempo = tempo.clone();
-            t.regions.iter().flat_map(move |r| {
-                let tempo = tempo.clone();
-                region_controls(r)
-                    .into_iter()
-                    .map(move |(tick, controller, value)| {
-                        (
-                            i,
-                            TimedControl {
-                                controller,
-                                value,
-                                channel: t.channel,
-                                track: i as u16,
-                                track_id: t.id.0,
-                                time: tempo.tick_to_sec(tick),
-                            },
-                        )
-                    })
-            })
+            track_controls(t)
+                .into_iter()
+                .map(move |(tick, controller, value)| {
+                    (
+                        i,
+                        TimedControl {
+                            controller,
+                            value,
+                            channel: t.channel,
+                            track: i as u16,
+                            track_id: t.id.0,
+                            time: tempo.tick_to_sec(tick),
+                        },
+                    )
+                })
         })
     }
 
@@ -515,7 +500,25 @@ fn track_name(channel: u8, several: bool) -> String {
 /// strictly at `r.len` are skipped (matching note clipping), and if the last
 /// in-range sustain value is non-zero a synthetic CC 64 = 0 is emitted at
 /// `r.start + r.len` so trimmed or split regions never leave sustain down.
-fn region_controls(r: &Region) -> Vec<(u64, u8, u8)> {
+fn track_controls(t: &Track) -> Vec<(u64, u8, u8)> {
+    let mut regions: Vec<&Region> = t.regions.iter().collect();
+    regions.sort_by_key(|r| (r.start, r.end()));
+    let mut out = Vec::new();
+    for (idx, r) in regions.iter().enumerate() {
+        let next_sets_sustain = regions[idx + 1..].iter().any(|next| {
+            next.start == r.end()
+                && next.len > 0
+                && next
+                    .controls
+                    .iter()
+                    .any(|c| c.tick == 0 && c.controller == CC_SUSTAIN)
+        });
+        out.extend(region_controls(r, next_sets_sustain));
+    }
+    out
+}
+
+fn region_controls(r: &Region, suppress_tail_release: bool) -> Vec<(u64, u8, u8)> {
     let mut in_range: Vec<&ControlEvent> = r
         .controls
         .iter()
@@ -523,7 +526,7 @@ fn region_controls(r: &Region) -> Vec<(u64, u8, u8)> {
             c.tick < r.len || (c.tick == r.len && (c.controller != CC_SUSTAIN || c.value == 0))
         })
         .collect();
-    in_range.sort_by_key(|c| (c.tick, c.controller, c.value));
+    in_range.sort_by_key(|c| c.tick);
 
     let mut out = Vec::with_capacity(in_range.len() + 1);
     let mut last_sustain = 0u8;
@@ -535,7 +538,7 @@ fn region_controls(r: &Region) -> Vec<(u64, u8, u8)> {
         }
         out.push((r.start + c.tick, controller, value));
     }
-    if last_sustain > 0 {
+    if last_sustain > 0 && !suppress_tail_release {
         out.push((r.start + r.len, CC_SUSTAIN, 0));
     }
     out
@@ -739,8 +742,8 @@ mod tests {
             .collect();
         assert_eq!(tl_cc, vec![(240, CC_SUSTAIN, 127), (960, CC_SUSTAIN, 0)]);
 
-        // A second region starting right at 960 with pedal-down at tick 0 sorts
-        // after the first region's synthetic release, so sustain stays active.
+        // A second region starting right at 960 with pedal-down at tick 0
+        // continues sustain continuously without an artificial dip to 0.
         let r2_id = p.alloc();
         let c3 = p.alloc();
         let c4 = p.alloc();
@@ -765,8 +768,8 @@ mod tests {
                 },
             ],
         });
-        let song2 = p.to_song();
-        let song2_cc: Vec<(u64, u8, u8)> = song2
+        let song2_cc: Vec<(u64, u8, u8)> = p
+            .to_song()
             .controls
             .iter()
             .map(|c| (c.tick, c.controller, c.value))
@@ -775,12 +778,73 @@ mod tests {
             song2_cc,
             vec![
                 (240, CC_SUSTAIN, 127),
-                (960, CC_SUSTAIN, 0),
                 (960, CC_SUSTAIN, 127),
                 (1440, CC_SUSTAIN, 0),
             ],
-            "synthetic release precedes adjacent pedal-down and does not duplicate explicit end release"
+            "adjacent region starting with CC 64 continues sustain without an artificial 0 dip"
         );
+
+        // Moving the second region later opens a gap, so the first region closes
+        // sustain cleanly at 960.
+        p.tracks[0].regions[1].start = 1440;
+        let song3_cc: Vec<(u64, u8, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.controller, c.value))
+            .collect();
+        assert_eq!(
+            song3_cc,
+            vec![
+                (240, CC_SUSTAIN, 127),
+                (960, CC_SUSTAIN, 0),
+                (1440, CC_SUSTAIN, 127),
+                (1920, CC_SUSTAIN, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn from_song_imports_control_only_channel_and_preserves_equal_tick_order() {
+        let mut s = Song::empty();
+        s.notes.push(song::Note {
+            key: 60,
+            velocity: 100,
+            channel: 0,
+            start_tick: 0,
+            duration_ticks: 480,
+        });
+        // Channel 1 has only controls, including an explicit [127, 0] pair at
+        // the same tick whose source order must not be reversed.
+        s.controls.push(ControlChange {
+            controller: CC_SUSTAIN,
+            value: 127,
+            channel: 1,
+            tick: 240,
+        });
+        s.controls.push(ControlChange {
+            controller: CC_SUSTAIN,
+            value: 0,
+            channel: 1,
+            tick: 240,
+        });
+        let p = Project::from_song(&s);
+        assert_eq!(
+            p.tracks.len(),
+            2,
+            "control-only channel must become a track"
+        );
+        assert_eq!(p.tracks[1].channel, 1);
+        let vals: Vec<u8> = p.tracks[1].regions[0]
+            .controls
+            .iter()
+            .map(|c| c.value)
+            .collect();
+        assert_eq!(vals, vec![127, 0], "equal-tick source order preserved");
+        let rt_vals: Vec<u8> = p.to_song().controls.iter().map(|c| c.value).collect();
+        assert_eq!(rt_vals, vec![127, 0]);
+        let tl_vals: Vec<u8> = p.timeline().controls.iter().map(|c| c.value).collect();
+        assert_eq!(tl_vals, vec![127, 0]);
     }
 
     #[test]

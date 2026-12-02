@@ -749,7 +749,7 @@ fn timeline_from_notes(
             time: c.time,
         })
         .collect();
-    controls.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.value.cmp(&b.value)));
+    controls.sort_by(|a, b| a.time.total_cmp(&b.time));
     Timeline {
         notes: notes
             .iter()

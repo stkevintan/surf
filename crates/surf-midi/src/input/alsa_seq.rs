@@ -146,7 +146,7 @@ fn read_loop(seq: Seq, deliver: Deliver, stop: Arc<AtomicBool>) {
                 EventType::Controller => event
                     .get_data::<EvCtrl>()
                     .filter(|c| c.param == 64)
-                    .map(|c| LiveEvent::Sustain(c.value >= 64)),
+                    .map(|c| LiveEvent::Sustain(c.value.clamp(0, 127) as u8)),
                 _ => None,
             };
             if let Some(live) = live {

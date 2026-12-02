@@ -534,7 +534,7 @@ pub fn split_at_playhead(s: &mut Session, e: &mut Editing) {
         }
         let cut = at - r.start;
         let moving = r.notes.iter().filter(|n| n.start >= cut).count();
-        let moving_controls = r.controls.iter().filter(|c| c.tick >= cut).count();
+        let moving_controls = surf_core::edit::split_control_count(r, cut);
         let new_region = s.project.alloc();
         let new_notes = (0..moving).map(|_| s.project.alloc()).collect();
         let new_controls = (0..moving_controls).map(|_| s.project.alloc()).collect();
@@ -562,7 +562,7 @@ pub fn split_region_at(s: &mut Session, e: &mut Editing, region: Id, at: u64) {
     }
     let cut = at - r.start;
     let moving = r.notes.iter().filter(|n| n.start >= cut).count();
-    let moving_controls = r.controls.iter().filter(|c| c.tick >= cut).count();
+    let moving_controls = surf_core::edit::split_control_count(r, cut);
     let new_region = s.project.alloc();
     let new_notes = (0..moving).map(|_| s.project.alloc()).collect();
     let new_controls = (0..moving_controls).map(|_| s.project.alloc()).collect();

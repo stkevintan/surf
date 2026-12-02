@@ -49,8 +49,8 @@ pub enum Command {
     NoteOff {
         key: u8,
     },
-    /// The hardware sustain pedal.
-    Sustain(bool),
+    /// The hardware sustain pedal (raw CC 64 value, `0..=127`).
+    Sustain(u8),
     /// Musical Typing's pedal key. Held together with the hardware pedal, the
     /// pedal stays down until both are up.
     TypingSustain(bool),
@@ -205,9 +205,11 @@ struct Core {
     /// Where each live key went, so its note-off follows it even if the
     /// input track changes while the key is down.
     held: [Option<Route>; 128],
-    /// Which pedals are down: `HW_PEDAL` and `TYPING_PEDAL`. The instrument's
-    /// pedal is down while any is.
-    pedals: u8,
+    /// Live hardware sustain pedal depth (`0..=127`) and Musical Typing's
+    /// binary pedal key. Effective live sustain is `127` when `typing_sustain`
+    /// is down, otherwise `hw_sustain`.
+    hw_sustain: u8,
+    typing_sustain: bool,
     /// Last playback-driven CC 64 sustain value per (slot, channel). Kept
     /// separate from `pedals` so pausing/seeking lifts playback sustain without
     /// touching a pedal the live player holds down.
@@ -263,7 +265,8 @@ impl Core {
             routes: Vec::new(),
             input: 0,
             held: [None; 128],
-            pedals: 0,
+            hw_sustain: 0,
+            typing_sustain: false,
             playback_sustain: [[0; 16]; MAX_SLOTS],
             sent_sustain: [[0; 16]; MAX_SLOTS],
             timeline: None,
@@ -304,13 +307,22 @@ impl Core {
         // release of one must not be held back on behalf of a silenced note.
         self.active.clear();
         self.held = [None; 128];
-        self.pedals = 0;
+        self.hw_sustain = 0;
+        self.typing_sustain = false;
         self.playback_sustain = [[0; 16]; MAX_SLOTS];
         self.sent_sustain = [[0; 16]; MAX_SLOTS];
     }
 
+    fn live_sustain(&self) -> u8 {
+        if self.typing_sustain {
+            127
+        } else {
+            self.hw_sustain
+        }
+    }
+
     fn sustain(&self) -> bool {
-        self.pedals != 0
+        self.live_sustain() > 0
     }
 
     fn effective_sustain(&self, route: Route) -> u8 {
@@ -320,8 +332,8 @@ impl Core {
             return 0;
         }
         let playback = self.playback_sustain[slot][ch];
-        if self.sustain() && self.route(self.input) == route {
-            127
+        if self.route(self.input) == route {
+            self.live_sustain().max(playback)
         } else {
             playback
         }
@@ -436,13 +448,15 @@ impl Core {
     }
 
     fn stop_keeping_pedals(&mut self) {
-        let pedals = self.pedals;
+        let hw = self.hw_sustain;
+        let typing = self.typing_sustain;
         self.stop();
         // all_notes_off lifted the instrument's pedal: put it back down.
-        for which in [HW_PEDAL, TYPING_PEDAL] {
-            if pedals & which != 0 {
-                self.set_pedal(which, true);
-            }
+        self.hw_sustain = hw;
+        self.typing_sustain = typing;
+        if self.sustain() {
+            let route = self.route(self.input);
+            self.sync_sustain(route);
         }
     }
 
@@ -457,19 +471,18 @@ impl Core {
         self.shared.position_frames.store(0, Ordering::Release);
     }
 
-    /// Set one pedal; the instrument hears only the combined pedal changing.
-    fn set_pedal(&mut self, which: u8, down: bool) {
-        let was = self.sustain();
-        if down {
-            self.pedals |= which;
-        } else {
-            self.pedals &= !which;
-        }
-        let now = self.sustain();
-        if now != was {
-            let route = self.route(self.input);
-            self.sync_sustain(route);
-        }
+    /// Update hardware sustain depth (`0..=127`) and sync the input route.
+    fn set_hw_sustain(&mut self, value: u8) {
+        self.hw_sustain = value.min(127);
+        let route = self.route(self.input);
+        self.sync_sustain(route);
+    }
+
+    /// Update Musical Typing's pedal key and sync the input route.
+    fn set_typing_sustain(&mut self, down: bool) {
+        self.typing_sustain = down;
+        let route = self.route(self.input);
+        self.sync_sustain(route);
     }
 
     /// Whether a playback note or the player is sounding `key` on `route`.
@@ -570,8 +583,8 @@ impl Core {
                     i.note_off(route.channel, key);
                 }
             }
-            Command::Sustain(down) => self.set_pedal(HW_PEDAL, down),
-            Command::TypingSustain(down) => self.set_pedal(TYPING_PEDAL, down),
+            Command::Sustain(val) => self.set_hw_sustain(val),
+            Command::TypingSustain(down) => self.set_typing_sustain(down),
             Command::AllNotesOff => self.all_notes_off(),
             Command::SetSlot {
                 slot,
@@ -967,88 +980,134 @@ impl Core {
             return;
         }
 
-        // Note-offs first so back-to-back notes on the same key retrigger cleanly.
-        let ended = &mut self.ended;
-        ended.clear();
-        self.active.retain(|note| {
-            if note.end_frame <= end {
-                ended.push((note.route, note.key));
-                false
-            } else {
-                true
-            }
-        });
-        self.release_ended();
-
-        // Controls (e.g. CC 64 sustain) fire after ended note-offs and before
-        // new note-ons, so a repedal (0 then 127) at the same tick releases
-        // the old chord before catching the new one.
-        loop {
-            let Some(timeline) = &self.timeline else {
-                return;
-            };
-            let Some(ctrl) = timeline.controls.get(self.next_control) else {
-                break;
-            };
-            let ctrl = *ctrl;
-            let ctrl_frame = (ctrl.time.max(0.0) * self.sample_rate) as u64;
-            if ctrl_frame >= end {
-                break;
-            }
-            self.next_control += 1;
-            if ctrl_frame < start {
-                continue;
-            }
-            let route = self.route(ctrl.track);
-            if ctrl.controller == CC_SUSTAIN {
-                let slot = route.slot as usize;
-                let ch = (route.channel & 15) as usize;
-                if slot < MAX_SLOTS {
-                    self.playback_sustain[slot][ch] = ctrl.value.min(127);
-                    self.sync_sustain(route);
-                }
-            } else if let Some(i) = self.slot(route) {
-                i.control_change(route.channel, ctrl.controller.min(127), ctrl.value.min(127));
-            }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum NextKind {
+            NoteOff(usize),
+            Control,
+            NoteOn,
         }
 
+        // Dispatch NoteOff, Control, and NoteOn in chronological frame order
+        // within `[start, end)` without allocating. For equal frames,
+        // NoteOff (0) < Control (1) < NoteOn (2) so back-to-back notes on the
+        // same key retrigger cleanly and a same-tick repedal releases the old
+        // chord before catching the new one.
         loop {
-            let Some(timeline) = &self.timeline else {
-                return;
-            };
-            let Some(note) = timeline.notes.get(self.next_note) else {
-                return;
-            };
-            let note = *note;
-            let note_start = (note.start * self.sample_rate) as u64;
-            if note_start >= end {
+            while let Some(ctrl) = self
+                .timeline
+                .as_ref()
+                .and_then(|t| t.controls.get(self.next_control))
+            {
+                let f = (ctrl.time.max(0.0) * self.sample_rate) as u64;
+                if f < start {
+                    self.next_control += 1;
+                } else {
+                    break;
+                }
+            }
+            while let Some(note) = self
+                .timeline
+                .as_ref()
+                .and_then(|t| t.notes.get(self.next_note))
+            {
+                let f = (note.start.max(0.0) * self.sample_rate) as u64;
+                if f < start {
+                    self.next_note += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let mut best: Option<(u64, u8, NextKind)> = None;
+            for (idx, note) in self.active.iter().enumerate() {
+                if note.end_frame <= end && note.struck_at < start {
+                    let cand = (note.end_frame, 0u8, NextKind::NoteOff(idx));
+                    if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            if let Some(ctrl) = self
+                .timeline
+                .as_ref()
+                .and_then(|t| t.controls.get(self.next_control))
+            {
+                let f = (ctrl.time.max(0.0) * self.sample_rate) as u64;
+                if f < end {
+                    let cand = (f, 1u8, NextKind::Control);
+                    if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            if let Some(note) = self
+                .timeline
+                .as_ref()
+                .and_then(|t| t.notes.get(self.next_note))
+            {
+                let f = (note.start.max(0.0) * self.sample_rate) as u64;
+                if f < end {
+                    let cand = (f, 2u8, NextKind::NoteOn);
+                    if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+
+            let Some((_, _, kind)) = best else {
                 break;
+            };
+            match kind {
+                NextKind::NoteOff(idx) => {
+                    let note = self.active.remove(idx);
+                    self.release(note.route, note.key);
+                }
+                NextKind::Control => {
+                    let ctrl = self.timeline.as_ref().unwrap().controls[self.next_control];
+                    self.next_control += 1;
+                    let route = self.route(ctrl.track);
+                    if ctrl.controller == CC_SUSTAIN {
+                        let slot = route.slot as usize;
+                        let ch = (route.channel & 15) as usize;
+                        if slot < MAX_SLOTS {
+                            self.playback_sustain[slot][ch] = ctrl.value.min(127);
+                            self.sync_sustain(route);
+                        }
+                    } else if let Some(i) = self.slot(route) {
+                        i.control_change(
+                            route.channel,
+                            ctrl.controller.min(127),
+                            ctrl.value.min(127),
+                        );
+                    }
+                }
+                NextKind::NoteOn => {
+                    let note = self.timeline.as_ref().unwrap().notes[self.next_note];
+                    self.next_note += 1;
+                    let note_start = (note.start.max(0.0) * self.sample_rate) as u64;
+                    let route = self
+                        .routes
+                        .get(note.track as usize)
+                        .copied()
+                        .unwrap_or_default();
+                    // At the cap, drop the note rather than grow `active` here.
+                    if self.active.len() == self.active.capacity() {
+                        continue;
+                    }
+                    if self.slot(route).is_none() {
+                        continue;
+                    }
+                    self.strike_at(route, note.key, note.velocity, Some(start));
+                    let note_end = ((note.end * self.sample_rate) as u64).max(note_start + 1);
+                    self.active.push(ActiveNote {
+                        track_id: note.track_id,
+                        route,
+                        key: note.key,
+                        end_frame: note_end,
+                        struck_at: note_start,
+                    });
+                }
             }
-            self.next_note += 1;
-            if note_start < start {
-                continue;
-            }
-            let route = self
-                .routes
-                .get(note.track as usize)
-                .copied()
-                .unwrap_or_default();
-            // At the cap, drop the note rather than grow `active` here.
-            if self.active.len() == self.active.capacity() {
-                continue;
-            }
-            if self.slot(route).is_none() {
-                continue;
-            }
-            self.strike_at(route, note.key, note.velocity, Some(start));
-            let note_end = ((note.end * self.sample_rate) as u64).max(note_start + 1);
-            self.active.push(ActiveNote {
-                track_id: note.track_id,
-                route,
-                key: note.key,
-                end_frame: note_end,
-                struck_at: note_start,
-            });
         }
     }
 }
@@ -1606,8 +1665,8 @@ impl AudioEngine {
         self.send(Command::NoteOff { key });
     }
 
-    pub fn sustain(&self, down: bool) {
-        self.send(Command::Sustain(down));
+    pub fn sustain(&self, value: u8) {
+        self.send(Command::Sustain(value.min(127)));
     }
 
     pub fn typing_sustain(&self, down: bool) {
@@ -1704,9 +1763,6 @@ impl AudioEngine {
         }
     }
 }
-
-const HW_PEDAL: u8 = 1;
-const TYPING_PEDAL: u8 = 2;
 
 /// Commands the bounded queue holds. The callback drains it every block, so it
 /// only fills if the device stops calling back.
@@ -2458,7 +2514,7 @@ mod tests {
     fn transport_moves_keep_the_players_pedal_and_keys() {
         let (mut c, calls) = recorder_core();
         c.apply(Command::SetLoop(true));
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         c.apply(Command::NoteOn {
             key: 50,
             velocity: 90,
@@ -2495,15 +2551,15 @@ mod tests {
     fn hardware_and_typing_pedals_combine() {
         let (mut c, calls) = recorder_core();
         c.apply(Command::TypingSustain(true));
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         c.apply(Command::TypingSustain(false));
         assert_eq!(*calls.lock(), ["pedal true"], "Tab up kept the pedal");
-        c.apply(Command::Sustain(false));
+        c.apply(Command::Sustain(0));
         assert_eq!(*calls.lock(), ["pedal true", "pedal false"]);
         calls.lock().clear();
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         c.apply(Command::TypingSustain(true));
-        c.apply(Command::Sustain(false));
+        c.apply(Command::Sustain(0));
         assert_eq!(*calls.lock(), ["pedal true"], "pedal up kept Tab's");
         c.apply(Command::TypingSustain(false));
         assert_eq!(*calls.lock(), ["pedal true", "pedal false"]);
@@ -2524,8 +2580,8 @@ mod tests {
         );
         calls.lock().clear();
         c.apply(Command::TypingSustain(false));
-        c.apply(Command::Sustain(true));
-        c.apply(Command::Sustain(false));
+        c.apply(Command::Sustain(127));
+        c.apply(Command::Sustain(0));
         c.apply(Command::StopKeepingPedals);
         assert!(!c.sustain(), "released before the stop: stays up");
         assert!(!calls.lock().iter().skip(3).any(|e| e == "pedal true"));
@@ -2536,7 +2592,7 @@ mod tests {
     #[test]
     fn a_held_pedal_reaches_a_replaced_instrument() {
         let (mut c, calls) = recorder_core();
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         let fresh: Calls = Default::default();
         c.apply(Command::SetSlot {
             slot: 1,
@@ -2574,7 +2630,7 @@ mod tests {
             },
         ]));
         c.apply(Command::SetInput(1));
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         calls.lock().clear();
         // Track 0 deleted: track 1 (slot 1) is now index 0.
         c.apply(Command::SetRoutesAndInput {
@@ -2591,7 +2647,7 @@ mod tests {
     #[test]
     fn stop_resets_the_pedal() {
         let (mut c, calls) = recorder_core();
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         c.apply(Command::Stop);
         assert!(!c.sustain());
         assert!(calls.lock().contains(&"all off".to_string()));
@@ -3733,7 +3789,7 @@ mod tests {
     fn playback_sustain_does_not_clobber_live_pedal() {
         let (mut c, calls) = recorder_core();
         // Player holds the live pedal down.
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         assert_eq!(*calls.lock(), ["pedal true"]);
         calls.lock().clear();
 
@@ -3752,7 +3808,46 @@ mod tests {
         assert!(calls.lock().is_empty(), "got {:?}", *calls.lock());
 
         // Releasing live pedal finally lifts sustain.
-        c.apply(Command::Sustain(false));
+        c.apply(Command::Sustain(0));
         assert_eq!(*calls.lock(), ["pedal false"]);
+    }
+
+    #[test]
+    fn block_events_fire_in_chronological_order() {
+        let (mut c, calls) = recorder_core();
+        // At 44100 Hz with 64-frame blocks, block [128, 192) contains both
+        // pedal-down at frame 140 and note-off at frame 160.
+        let sr = c.sample_rate;
+        let t_pedal = 140.0 / sr;
+        let t_off = 160.0 / sr;
+        c.apply(Command::Play {
+            timeline: Timeline {
+                notes: vec![long(0, 60, 0.0, t_off)],
+                controls: vec![ctrl(0, 127, t_pedal)],
+                duration: 0.1,
+            },
+            from: 0.0,
+        });
+        secs(&mut c, 0.01);
+        let seen = calls.lock().clone();
+        let pos_pedal = seen.iter().position(|e| e == "pedal true").unwrap();
+        let pos_off = seen.iter().position(|e| e == "off 60").unwrap();
+        assert!(
+            pos_pedal < pos_off,
+            "pedal-down at frame 140 must precede note-off at frame 160: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn hardware_half_pedal_passes_raw_value_and_combines_with_typing() {
+        let (mut c, calls) = recorder_core();
+        c.apply(Command::Sustain(48));
+        c.apply(Command::TypingSustain(true));
+        c.apply(Command::TypingSustain(false));
+        c.apply(Command::Sustain(0));
+        assert_eq!(
+            *calls.lock(),
+            ["cc 64=48", "pedal true", "cc 64=48", "pedal false"]
+        );
     }
 }

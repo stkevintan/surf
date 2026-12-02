@@ -40,9 +40,15 @@ use winmm as backend;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LiveEvent {
-    NoteOn { key: u8, velocity: u8 },
-    NoteOff { key: u8 },
-    Sustain(bool),
+    NoteOn {
+        key: u8,
+        velocity: u8,
+    },
+    NoteOff {
+        key: u8,
+    },
+    /// Raw CC 64 damper pedal value (`0..=127`), preserving half-pedal depth.
+    Sustain(u8),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -281,7 +287,7 @@ fn tracking(held: Arc<Held>, sink: NoteSink, tx: Sender<TimedMidi>) -> Deliver {
             LiveEvent::NoteOff { key } => {
                 held.keys[key as usize & 127].store(false, Ordering::Relaxed)
             }
-            LiveEvent::Sustain(down) => held.pedal.store(down, Ordering::Relaxed),
+            LiveEvent::Sustain(val) => held.pedal.store(val > 0, Ordering::Relaxed),
         }
         sink(event);
         let _ = tx.send(TimedMidi { at, event });
@@ -303,7 +309,7 @@ fn release_held(held: &Held, sink: &NoteSink, tx: &Sender<TimedMidi>) {
         }
     }
     if held.pedal.swap(false, Ordering::Relaxed) {
-        send(LiveEvent::Sustain(false));
+        send(LiveEvent::Sustain(0));
     }
 }
 
@@ -382,7 +388,7 @@ pub(crate) fn parse_message(status_byte: u8, data1: u8, data2: u8) -> Option<Liv
             }
         }
         0x80 => Some(LiveEvent::NoteOff { key }),
-        0xB0 if key == 64 => Some(LiveEvent::Sustain(value >= 64)),
+        0xB0 if key == 64 => Some(LiveEvent::Sustain(value)),
         _ => None,
     }
 }
@@ -515,12 +521,12 @@ mod tests {
             velocity: 90,
         });
         deliver(LiveEvent::NoteOff { key: 64 });
-        deliver(LiveEvent::Sustain(true));
+        deliver(LiveEvent::Sustain(127));
         seen.lock().unwrap().clear();
         let _: Vec<_> = rx.try_iter().collect();
 
         release_held(&held, &sink, &tx);
-        let want = vec![LiveEvent::NoteOff { key: 60 }, LiveEvent::Sustain(false)];
+        let want = vec![LiveEvent::NoteOff { key: 60 }, LiveEvent::Sustain(0)];
         assert_eq!(*seen.lock().unwrap(), want, "to the audio engine");
         let ui: Vec<_> = rx.try_iter().map(|m| m.event).collect();
         assert_eq!(ui, want, "to the UI");
@@ -531,8 +537,9 @@ mod tests {
 
     #[test]
     fn only_cc64_is_sustain() {
-        assert_eq!(parse_message(0xB0, 64, 127), Some(LiveEvent::Sustain(true)));
-        assert_eq!(parse_message(0xB0, 64, 10), Some(LiveEvent::Sustain(false)));
+        assert_eq!(parse_message(0xB0, 64, 127), Some(LiveEvent::Sustain(127)));
+        assert_eq!(parse_message(0xB0, 64, 48), Some(LiveEvent::Sustain(48)));
+        assert_eq!(parse_message(0xB0, 64, 0), Some(LiveEvent::Sustain(0)));
         assert_eq!(parse_message(0xB0, 1, 127), None);
         assert_eq!(parse_message(0xE0, 0, 64), None);
     }

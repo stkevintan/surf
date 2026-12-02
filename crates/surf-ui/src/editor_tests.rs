@@ -629,7 +629,7 @@ fn shift_is_not_the_sustain_pedal(cx: &mut TestAppContext) {
     // A pedal held on a keyboard is not lifted by letting go of Shift.
     view.update(vcx, |a, _| {
         a.session.handle_live(
-            surf_midi::LiveEvent::Sustain(true),
+            surf_midi::LiveEvent::Sustain(127),
             std::time::Instant::now(),
             true,
         )
@@ -654,7 +654,7 @@ fn tab_is_the_musical_typing_pedal(cx: &mut TestAppContext) {
     // A hardware pedal already down: Tab neither takes it over nor lifts it.
     view.update(vcx, |a, _| {
         a.session.handle_live(
-            surf_midi::LiveEvent::Sustain(true),
+            surf_midi::LiveEvent::Sustain(127),
             std::time::Instant::now(),
             true,
         )
@@ -669,7 +669,7 @@ fn tab_is_the_musical_typing_pedal(cx: &mut TestAppContext) {
     let hw = |vcx: &mut gpui::VisualTestContext, down: bool| {
         view.update(vcx, |a, _| {
             a.session.handle_live(
-                surf_midi::LiveEvent::Sustain(down),
+                surf_midi::LiveEvent::Sustain(if down { 127 } else { 0 }),
                 std::time::Instant::now(),
                 true,
             )
@@ -1031,5 +1031,66 @@ fn delete_never_removes_hidden_sustain_points(cx: &mut TestAppContext) {
         app.session.project.tracks[0].regions[0]
             .control(cid)
             .is_some()
+    );
+}
+
+#[gpui::test]
+fn sustain_drag_off_center_keeps_value_and_slop_reverts(cx: &mut TestAppContext) {
+    use crate::editing::RollLane;
+    use surf_core::project::ControlEvent;
+    use surf_core::song::CC_SUSTAIN;
+
+    let mut app = app(cx);
+    let region = app.session.project.tracks[0].regions[0].id;
+    let cid = app.session.project.alloc();
+    app.session.apply(
+        "Add Sustain",
+        surf_core::edit::Edit::AddControls {
+            region,
+            controls: vec![ControlEvent {
+                id: cid,
+                controller: CC_SUSTAIN,
+                value: 64,
+                tick: 480,
+            }],
+        },
+    );
+    app.ui.edit.roll_lane = RollLane::Sustain;
+    app.ui.edit.roll_tool = Tool::Pointer;
+
+    // Exact center of handle at (480, 64), then grab 8 px above it (still within
+    // the 12 px hit radius) and drag horizontally by 1 beat: value must stay 64.
+    let tick_w = app.ui.roll_beat_w / app.session.project.ticks_per_beat() as f32;
+    let lane_top = ROLL_ORIGIN.1 + 300.0 - sz::ROLL_VELOCITY_H + 8.0;
+    let lane_bot = ROLL_ORIGIN.1 + 300.0 - 4.0;
+    let y_64 = lane_bot - (64.0 / 127.0) * (lane_bot - lane_top);
+    let x_480 = ROLL_ORIGIN.0 + sz::ROLL_KEYS_W + 480.0 * tick_w;
+    let x_960 = ROLL_ORIGIN.0 + sz::ROLL_KEYS_W + 960.0 * tick_w;
+    let grab = point(px(x_480), px(y_64 - 8.0));
+    let moved = point(px(x_960), px(y_64 - 8.0));
+
+    piano_roll::pointer_down(&mut app, &down(grab, Modifiers::default(), 1));
+    piano_roll::pointer_move(&mut app, &drag(moved));
+    let c = app.session.project.tracks[0].regions[0]
+        .control(cid)
+        .unwrap();
+    assert_eq!(c.tick, 960);
+    assert_eq!(
+        c.value, 64,
+        "dragging horizontally from an off-center grab must not jump the sustain value"
+    );
+
+    // Drag back within DRAG_SLOP and release: position reverts and no extra undo
+    // step is committed.
+    piano_roll::pointer_move(&mut app, &drag(point(px(x_480 + 1.0), px(y_64 - 8.0))));
+    piano_roll::pointer_up(&mut app);
+    let c = app.session.project.tracks[0].regions[0]
+        .control(cid)
+        .unwrap();
+    assert_eq!((c.tick, c.value), (480, 64));
+    assert_eq!(
+        app.session.history.undo_label(),
+        Some("Add Sustain"),
+        "returning within slop must cancel the drag preview without adding an undo entry"
     );
 }

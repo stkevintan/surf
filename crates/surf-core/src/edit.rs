@@ -7,6 +7,7 @@
 //! stacking a new one, and [`History::commit`] seals it on pointer-up.
 
 use crate::project::{ControlEvent, Id, Note, Project, Region, Track};
+use crate::song::CC_SUSTAIN;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
@@ -405,26 +406,41 @@ impl Edit {
                         n
                     })
                     .collect();
-                let (left_controls, right_controls): (Vec<ControlEvent>, Vec<ControlEvent>) =
-                    original
-                        .controls
-                        .iter()
-                        .cloned()
-                        .partition(|c| c.tick < cut);
-                let right_controls = right_controls
-                    .into_iter()
-                    .zip(new_controls.iter())
-                    .map(|(mut c, id)| {
-                        c.id = *id;
-                        c.tick -= cut;
-                        c
-                    })
-                    .collect();
+                let (left_controls, right_raw): (Vec<ControlEvent>, Vec<ControlEvent>) = original
+                    .controls
+                    .iter()
+                    .cloned()
+                    .partition(|c| c.tick < cut);
+                let active_sustain = active_sustain_before(&left_controls, cut);
+                let right_has_sustain_at_cut = right_raw
+                    .iter()
+                    .any(|c| c.tick == cut && c.controller == CC_SUSTAIN);
+                let carry_sustain =
+                    (active_sustain > 0 && !right_has_sustain_at_cut).then_some(active_sustain);
+                let mut control_ids = new_controls.iter().copied();
+                let mut right_controls =
+                    Vec::with_capacity(right_raw.len() + usize::from(carry_sustain.is_some()));
+                if let Some(value) = carry_sustain
+                    && new_controls.len() > right_raw.len()
+                    && let Some(id) = control_ids.next()
+                {
+                    right_controls.push(ControlEvent {
+                        id,
+                        controller: CC_SUSTAIN,
+                        value,
+                        tick: 0,
+                    });
+                }
+                for (mut c, id) in right_raw.into_iter().zip(control_ids) {
+                    c.id = id;
+                    c.tick -= cut;
+                    right_controls.push(c);
+                }
                 let r = &mut p.tracks[ti].regions[ri];
                 r.notes = left;
                 r.controls = left_controls;
                 r.len = cut;
-                let right = Region {
+                let mut right = Region {
                     id: *new_region,
                     name: original.name.clone(),
                     start: *at,
@@ -432,6 +448,7 @@ impl Edit {
                     notes: right_notes,
                     controls: right_controls,
                 };
+                right.sort_controls();
                 p.tracks[ti].regions.insert(ri + 1, right);
                 Edit::Batch(vec![
                     Edit::RemoveRegion { region: *region },
@@ -463,17 +480,40 @@ impl Edit {
                 let end = originals.iter().map(|(_, r)| r.end()).max().unwrap_or(0);
                 let mut notes = Vec::new();
                 let mut controls = Vec::new();
+                let mut prev_end: Option<u64> = None;
+                let mut prev_sustain = 0u8;
                 for (_, r) in &originals {
                     for n in r.notes.iter().filter(|n| n.start < r.len) {
                         let mut n = n.clone();
                         n.start += r.start - start;
                         notes.push(n);
                     }
-                    for c in r.controls.iter().filter(|c| c.tick <= r.len) {
+                    let contiguous = prev_end == Some(r.start);
+                    let mut dropped_seam = false;
+                    let mut last_sustain = if contiguous { prev_sustain } else { 0 };
+                    let mut r_controls: Vec<&ControlEvent> =
+                        r.controls.iter().filter(|c| c.tick <= r.len).collect();
+                    r_controls.sort_by_key(|c| c.tick);
+                    for c in r_controls {
+                        if contiguous
+                            && !dropped_seam
+                            && prev_sustain > 0
+                            && c.tick == 0
+                            && c.controller == CC_SUSTAIN
+                            && c.value == prev_sustain
+                        {
+                            dropped_seam = true;
+                            continue;
+                        }
+                        if c.controller == CC_SUSTAIN {
+                            last_sustain = c.value;
+                        }
                         let mut c = c.clone();
                         c.tick += r.start - start;
                         controls.push(c);
                     }
+                    prev_end = Some(r.end());
+                    prev_sustain = last_sustain;
                 }
                 let first = originals[0].1.clone();
                 let track_id = p.tracks[ti].id;
@@ -598,6 +638,31 @@ fn snapshot_controls(p: &Project, region: Id, controls: &[Id]) -> Vec<ControlEve
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// How many control IDs `Edit::SplitRegion` needs in `new_controls` when
+/// splitting `region` at region-relative tick `cut` (moved controls plus one
+/// synthetic re-engage CC 64 when sustain is held across the cut).
+pub fn split_control_count(region: &Region, cut: u64) -> usize {
+    let moving = region.controls.iter().filter(|c| c.tick >= cut).count();
+    let active = active_sustain_before(&region.controls, cut);
+    let has_at_cut = region
+        .controls
+        .iter()
+        .any(|c| c.tick == cut && c.controller == CC_SUSTAIN);
+    moving + usize::from(active > 0 && !has_at_cut)
+}
+
+fn active_sustain_before(controls: &[ControlEvent], cut: u64) -> u8 {
+    let mut before: Vec<&ControlEvent> = controls.iter().filter(|c| c.tick < cut).collect();
+    before.sort_by_key(|c| c.tick);
+    let mut active = 0u8;
+    for c in before {
+        if c.controller == CC_SUSTAIN {
+            active = c.value.min(127);
+        }
+    }
+    active
 }
 
 fn sort_regions(t: &mut Track) {
@@ -982,12 +1047,15 @@ mod tests {
             .map(|c| (c.tick, c.controller, c.value))
             .collect();
         let ids: Vec<Id> = (0..4).map(|i| Id(10_000 + i)).collect();
+        let ctrl_count = split_control_count(&p.tracks[0].regions[0], 960);
+        assert_eq!(ctrl_count, 2, "moved pedal-up plus carried pedal-down");
+        let ctrl_ids: Vec<Id> = (0..ctrl_count as u64).map(|i| Id(15_000 + i)).collect();
         Edit::SplitRegion {
             region: r,
             at: 960,
             new_region: Id(20_000),
             new_notes: ids,
-            new_controls: vec![Id(15_000)],
+            new_controls: ctrl_ids,
         }
         .apply(&mut p);
         assert_eq!(p.tracks[0].regions.len(), 2);
@@ -998,8 +1066,24 @@ mod tests {
         );
         assert_eq!(p.tracks[0].regions[0].controls.len(), 1);
         assert_eq!(p.tracks[0].regions[0].controls[0].tick, 240);
-        assert_eq!(p.tracks[0].regions[1].controls.len(), 1);
-        assert_eq!(p.tracks[0].regions[1].controls[0].tick, 240);
+        let right_cc: Vec<(u64, u8)> = p.tracks[0].regions[1]
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(
+            right_cc,
+            vec![(0, 127), (240, 0)],
+            "right half preserves active sustain at tick 0"
+        );
+        // Flattening the split pair must not insert a synthetic pedal-up dip at 960.
+        let split_song_cc: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(split_song_cc, vec![(240, 127), (960, 127), (1200, 0)]);
         Edit::JoinRegions {
             regions: vec![r, Id(20_000)],
         }

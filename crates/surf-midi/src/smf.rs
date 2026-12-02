@@ -156,7 +156,7 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
             .then_with(|| a.key.cmp(&b.key))
     });
     controls.retain(|c| c.channel != DRUM_CHANNEL);
-    controls.sort_by_key(|c| (c.tick, c.controller, c.value));
+    controls.sort_by_key(|c| c.tick);
 
     Ok(Song {
         name: name.to_string(),
@@ -259,7 +259,7 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
         events.push((
             control.tick,
             1,
-            value,
+            0,
             Ev::Control {
                 controller: control.controller.min(127),
                 value,
@@ -533,5 +533,28 @@ mod tests {
         assert!((tl.notes[1].start - 0.5).abs() < 1e-9);
         assert_eq!(tl.controls.len(), 3);
         assert!((tl.controls[2].time - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn equal_tick_controls_preserve_source_order_across_smf_roundtrip() {
+        let mut song = demo();
+        song.controls = vec![
+            ControlChange {
+                controller: CC_SUSTAIN,
+                value: 127,
+                channel: 0,
+                tick: 480,
+            },
+            ControlChange {
+                controller: CC_SUSTAIN,
+                value: 0,
+                channel: 0,
+                tick: 480,
+            },
+        ];
+        let bytes = to_bytes(&song).unwrap();
+        let parsed = from_bytes(&bytes, "same-tick").unwrap();
+        let vals: Vec<(u64, u8)> = parsed.controls.iter().map(|c| (c.tick, c.value)).collect();
+        assert_eq!(vals, vec![(480, 127), (480, 0)]);
     }
 }

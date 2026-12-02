@@ -79,11 +79,14 @@ pub fn render_with_instrument(
     // A plugin that reports latency delays every sample; render that much extra
     // and discard the leading silence so the exported file stays in sync.
     let latency = instrument.latency_samples() as u64;
+    let song_end = (timeline.duration.max(0.0) * sample_rate).ceil() as u64;
     let content_frames = ((timeline.duration + tail) * sample_rate).ceil() as u64;
     let total_frames = content_frames + latency;
     let mut next_note = 0usize;
     let mut next_control = 0usize;
-    let mut active: Vec<(u8, u8, u64)> = Vec::new();
+    let mut active: Vec<(u8, u8, u64, u64)> = Vec::new();
+    let mut sustain = [0u8; 16];
+    let mut tail_released = false;
     let mut pos = 0u64;
     // 64 frames matches the VST3 host block size used by the live engine, so
     // the same code path works for the built-in synth and for Kontakt.
@@ -91,59 +94,106 @@ pub fn render_with_instrument(
     let mut peak = 0.0f32;
     let mut written = 0u64;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NextKind {
+        NoteOff(usize),
+        Control,
+        NoteOn,
+    }
+
     while pos < total_frames {
         let chunk = (block.len() / 2).min((total_frames - pos) as usize);
         let end = pos + chunk as u64;
 
-        let mut ended = Vec::new();
-        active.retain(|(channel, key, note_end)| {
-            if *note_end <= end {
-                ended.push((*channel, *key));
-                false
-            } else {
-                true
+        // Dispatch NoteOff, Control, and NoteOn in chronological frame order
+        // within `[pos, end)`. At equal frames: NoteOff (0) < Control (1) < NoteOn (2).
+        loop {
+            while next_note < timeline.notes.len()
+                && ((timeline.notes[next_note].start.max(0.0) * sample_rate) as u64) < pos
+            {
+                next_note += 1;
             }
-        });
-        for (channel, key) in ended {
-            instrument.note_off(channel, key);
-        }
-        while next_control < timeline.controls.len() {
-            let control = &timeline.controls[next_control];
-            let at = (control.time.max(0.0) * sample_rate) as u64;
-            if at >= end {
-                break;
-            }
-            next_control += 1;
-            if control.controller == CC_SUSTAIN {
-                match control.value.min(127) {
-                    0 => instrument.set_sustain(control.channel, false),
-                    127 => instrument.set_sustain(control.channel, true),
-                    v => instrument.control_change(control.channel, CC_SUSTAIN, v),
+
+            let mut best: Option<(u64, u8, NextKind)> = None;
+            for (idx, &(_, _, note_end, struck_at)) in active.iter().enumerate() {
+                if note_end <= end && struck_at < pos {
+                    let cand = (note_end, 0u8, NextKind::NoteOff(idx));
+                    if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                        best = Some(cand);
+                    }
                 }
-            } else {
-                instrument.control_change(
-                    control.channel,
-                    control.controller.min(127),
-                    control.value.min(127),
-                );
+            }
+            if let Some(control) = timeline.controls.get(next_control) {
+                let at = (control.time.max(0.0) * sample_rate) as u64;
+                if at < end {
+                    let cand = (at, 1u8, NextKind::Control);
+                    if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            if let Some(note) = timeline.notes.get(next_note) {
+                let start = (note.start.max(0.0) * sample_rate) as u64;
+                if start < end {
+                    let cand = (start, 2u8, NextKind::NoteOn);
+                    if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+
+            let Some((_, _, kind)) = best else {
+                break;
+            };
+            match kind {
+                NextKind::NoteOff(idx) => {
+                    let (channel, key, _, _) = active.remove(idx);
+                    instrument.note_off(channel, key);
+                }
+                NextKind::Control => {
+                    let control = timeline.controls[next_control];
+                    next_control += 1;
+                    let val = control.value.min(127);
+                    if control.controller == CC_SUSTAIN {
+                        sustain[(control.channel & 15) as usize] = val;
+                        match val {
+                            0 => instrument.set_sustain(control.channel, false),
+                            127 => instrument.set_sustain(control.channel, true),
+                            v => instrument.control_change(control.channel, CC_SUSTAIN, v),
+                        }
+                    } else {
+                        instrument.control_change(
+                            control.channel,
+                            control.controller.min(127),
+                            val,
+                        );
+                    }
+                }
+                NextKind::NoteOn => {
+                    let note = timeline.notes[next_note];
+                    next_note += 1;
+                    let start = (note.start.max(0.0) * sample_rate) as u64;
+                    instrument.note_on(note.channel, note.key, note.velocity);
+                    active.push((
+                        note.channel,
+                        note.key,
+                        ((note.end * sample_rate) as u64).max(start + 1),
+                        start,
+                    ));
+                }
             }
         }
-        while next_note < timeline.notes.len() {
-            let note = &timeline.notes[next_note];
-            let start = (note.start * sample_rate) as u64;
-            if start >= end {
-                break;
+
+        // Once past the content boundary, lift any pedal still held so the
+        // release tail captures natural damper decay instead of hanging notes.
+        if !tail_released && end > song_end {
+            tail_released = true;
+            for (ch, depth) in sustain.iter_mut().enumerate() {
+                if *depth != 0 {
+                    *depth = 0;
+                    instrument.set_sustain(ch as u8, false);
+                }
             }
-            next_note += 1;
-            if start < pos {
-                continue;
-            }
-            instrument.note_on(note.channel, note.key, note.velocity);
-            active.push((
-                note.channel,
-                note.key,
-                ((note.end * sample_rate) as u64).max(start + 1),
-            ));
         }
 
         instrument.process(&mut block[..chunk * 2], chunk);
@@ -350,5 +400,80 @@ mod tests {
         );
         std::fs::remove_file(dry_path).ok();
         std::fs::remove_file(ped_path).ok();
+    }
+
+    #[test]
+    fn render_orders_events_chronologically_and_releases_sustain_before_tail() {
+        use std::sync::{Arc, Mutex};
+        use surf_core::song::{TimedControl, TimedNote};
+
+        struct Spy(Arc<Mutex<Vec<String>>>);
+        impl Instrument for Spy {
+            fn name(&self) -> &str {
+                "spy"
+            }
+            fn note_on(&mut self, _ch: u8, key: u8, _vel: u8) {
+                self.0.lock().unwrap().push(format!("on {key}"));
+            }
+            fn note_off(&mut self, _ch: u8, key: u8) {
+                self.0.lock().unwrap().push(format!("off {key}"));
+            }
+            fn set_sustain(&mut self, _ch: u8, down: bool) {
+                self.0.lock().unwrap().push(format!("pedal {down}"));
+            }
+            fn control_change(&mut self, _ch: u8, cc: u8, value: u8) {
+                self.0.lock().unwrap().push(format!("cc {cc}={value}"));
+            }
+            fn all_notes_off(&mut self) {
+                self.0.lock().unwrap().push("all off".to_string());
+            }
+            fn process(&mut self, out: &mut [f32], frames: usize) {
+                out[..frames * 2].fill(0.0);
+            }
+        }
+
+        let sr = 48_000.0;
+        let timeline = Timeline {
+            notes: vec![TimedNote {
+                key: 60,
+                velocity: 100,
+                channel: 0,
+                track: 0,
+                track_id: 1,
+                start: 0.0,
+                end: 160.0 / sr, // frame 160
+            }],
+            controls: vec![TimedControl {
+                controller: CC_SUSTAIN,
+                value: 127,
+                channel: 0,
+                track: 0,
+                track_id: 1,
+                time: 140.0 / sr, // frame 140, same [128, 192) block before note-off
+            }],
+            duration: 0.02,
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut spy = Spy(Arc::clone(&log));
+        let path = std::env::temp_dir().join(format!("surf-spy-{}.wav", std::process::id()));
+        render_with_instrument(
+            &timeline,
+            &mut spy,
+            &path,
+            &RenderOptions {
+                sample_rate: sr as u32,
+                tail_secs: 0.05,
+                gain: 1.0,
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(path).ok();
+
+        let events = log.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec!["on 60", "pedal true", "off 60", "pedal false", "all off"],
+            "pedal-down must precede same-block note-off and lift before the tail ends"
+        );
     }
 }

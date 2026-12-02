@@ -725,7 +725,7 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                                 .iter()
                                 .filter(|c| c.controller == CC_SUSTAIN)
                                 .collect();
-                            events.sort_by_key(|c| (c.tick, c.value, c.id));
+                            events.sort_by_key(|c| c.tick);
                             let y_base = y_of_val(0.0);
                             let mut prev_val = 0u8;
                             for (i, ev) in events.iter().enumerate() {
@@ -1414,11 +1414,38 @@ pub(crate) fn pointer_move(app: &mut SurfApp, e: &MouseMoveEvent) -> bool {
             adding,
         } => {
             if (x - x0).abs() < DRAG_SLOP && (y - y0).abs() < DRAG_SLOP {
-                return false;
+                if adding {
+                    let restored = base
+                        .iter()
+                        .map(|&(id, tick, value)| ControlEvent {
+                            id,
+                            controller: CC_SUSTAIN,
+                            value,
+                            tick,
+                        })
+                        .collect();
+                    app.session.preview(
+                        "Add Sustain",
+                        Edit::AddControls {
+                            region,
+                            controls: restored,
+                        },
+                    );
+                    if let [(_, tick, val)] = base.as_slice() {
+                        app.session.status = format!(
+                            "Sustain {val} · {}",
+                            position_label(&app.session.project, g.region_start + *tick)
+                        );
+                    }
+                    return true;
+                }
+                app.session.history.cancel(&mut app.session.project);
+                app.session.project_changed();
+                return true;
             }
             let dt = snap(((x - x0) / g.tick_w) as f64, grid);
             let dv = ((y0 - y) * 127.0 / (size::ROLL_VELOCITY_H - 12.0)).round() as i32;
-            let controls: Vec<(Id, u64, u8)> = if let [(id, tick, _)] = base.as_slice() {
+            let controls: Vec<(Id, u64, u8)> = if adding && let [(id, tick, _)] = base.as_slice() {
                 let new_tick = (*tick as i64 + dt).max(0) as u64;
                 let new_val = lane_value_at(&g, y);
                 vec![(*id, new_tick, new_val)]
