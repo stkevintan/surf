@@ -1146,6 +1146,54 @@ fn global_tempo_lane_add_drag_ramp_delete_and_undo(cx: &mut TestAppContext) {
     assert_eq!(app.session.project.tempos[1].bpm, before_bpm);
     assert_eq!(app.session.history.undo_label(), Some("Add Tempo Point"));
 
+    // 2b. Dragging an existing point horizontally from an off-center vertical
+    //     grab preserves its exact BPM (no grab-offset jump); dragging purely
+    //     vertically preserves an off-grid tick without snapping it.
+    use surf_core::song::Tempo;
+    editing::set_tempos(
+        &mut app.session,
+        "Off-Grid Point",
+        vec![Tempo::step(0, 120.0), Tempo::step(1957, 132.0)],
+    );
+    let grab_off = point(px(tempo_x(1957)), px(tempo_y(132.0) + 4.0));
+    let horiz_end = point(px(tempo_x(1957) + 480.0 * tick_w), px(tempo_y(132.0) + 4.0));
+    tracks::pointer_down(&mut app, &down(grab_off, Modifiers::default(), 1));
+    tracks::pointer_move(&mut app, &drag(horiz_end));
+    tracks::pointer_up(&mut app, horiz_end);
+    assert_eq!(app.session.project.tempos[1].bpm, 132.0);
+    assert_eq!(app.session.project.tempos[1].tick, 1957 + 480);
+    app.session.undo();
+
+    let vert_start = point(px(tempo_x(1957) + 3.0), px(tempo_y(132.0)));
+    let vert_end = point(px(tempo_x(1957) + 3.0), px(tempo_y(132.0) - 10.0));
+    tracks::pointer_down(&mut app, &down(vert_start, Modifiers::default(), 1));
+    tracks::pointer_move(&mut app, &drag(vert_end));
+    tracks::pointer_up(&mut app, vert_end);
+    assert_eq!(app.session.project.tempos[1].tick, 1957);
+    assert!(app.session.project.tempos[1].bpm > 132.0);
+    app.session.undo();
+    app.session.undo();
+
+    // 2c. ±5 BPM nudges on imported out-of-range tempos (e.g. 320 or 12 BPM)
+    //     clamp only in the direction pressed and never jump backward.
+    editing::set_tempos(
+        &mut app.session,
+        "Extreme Tempos",
+        vec![Tempo::step(0, 320.0), Tempo::step(1920, 12.0)],
+    );
+    tracks::nudge_tempo_bpm(&mut app, 0, 5.0);
+    assert_eq!(app.session.project.tempos[0].bpm, 320.0);
+    assert_eq!(app.session.history.undo_label(), Some("Extreme Tempos"));
+    tracks::nudge_tempo_bpm(&mut app, 0, -5.0);
+    assert_eq!(app.session.project.tempos[0].bpm, 315.0);
+    tracks::nudge_tempo_bpm(&mut app, 1920, -5.0);
+    assert_eq!(app.session.project.tempos[1].bpm, 12.0);
+    tracks::nudge_tempo_bpm(&mut app, 1920, 5.0);
+    assert_eq!(app.session.project.tempos[1].bpm, 17.0);
+    app.session.undo();
+    app.session.undo();
+    app.session.undo();
+
     // 3. Double-clicking a tempo point toggles Step <-> Ramp.
     let hit_pt = point(px(tempo_x(1920)), px(tempo_y(before_bpm)));
     tracks::pointer_down(&mut app, &down(hit_pt, Modifiers::default(), 2));

@@ -541,11 +541,15 @@ fn set_tempo_curve(app: &mut SurfApp, tick: u64, curve: TempoCurve) {
     }
 }
 
-fn nudge_tempo_bpm(app: &mut SurfApp, tick: u64, delta: f64) {
+pub(crate) fn nudge_tempo_bpm(app: &mut SurfApp, tick: u64, delta: f64) {
     let mut tempos = app.session.project.tempos.clone();
     normalize_tempos(&mut tempos);
     if let Some(pt) = tempos.iter_mut().find(|t| t.tick == tick) {
-        let next = (pt.bpm + delta).clamp(MIN_BPM, MAX_BPM);
+        let next = if delta > 0.0 {
+            (pt.bpm + delta).min(MAX_BPM.max(pt.bpm))
+        } else {
+            (pt.bpm + delta).max(MIN_BPM.min(pt.bpm))
+        };
         if (next - pt.bpm).abs() < 1e-9 {
             return;
         }
@@ -1438,7 +1442,18 @@ pub(crate) fn pointer_move(app: &mut SurfApp, e: &MouseMoveEvent) -> bool {
             let Some(orig) = base.get(index) else {
                 return false;
             };
-            let bpm = bpm_at_y(y, size::RULER_TRACKS_H, g.tempo_h, e.modifiers.shift);
+            let bpm = if adding {
+                bpm_at_y(y, size::RULER_TRACKS_H, g.tempo_h, e.modifiers.shift)
+            } else {
+                let pad = 8.0;
+                let inner = (g.tempo_h - pad * 2.0).max(1.0);
+                let delta_bpm = -((y - y0) as f64 / inner as f64) * (MAX_BPM - MIN_BPM);
+                let step = if e.modifiers.shift { 0.5 } else { 1.0 };
+                let q_delta = (delta_bpm / step).round() * step;
+                let lo_bpm = MIN_BPM.min(orig.bpm);
+                let hi_bpm = MAX_BPM.max(orig.bpm);
+                (orig.bpm + q_delta).clamp(lo_bpm, hi_bpm)
+            };
             let tick = if orig.tick == 0 {
                 0
             } else {
@@ -1449,7 +1464,14 @@ pub(crate) fn pointer_move(app: &mut SurfApp, e: &MouseMoveEvent) -> bool {
                     .get(index + 1)
                     .map_or(u64::MAX, |t| t.tick.saturating_sub(1));
                 if lo <= hi {
-                    (snap(g.tick_at(x) as f64, grid).max(1) as u64).clamp(lo, hi)
+                    let raw = if adding {
+                        snap(g.tick_at(x) as f64, grid).max(1) as u64
+                    } else {
+                        let d_ticks = (x - x0) as f64 / (g.tick_w as f64).max(1e-6);
+                        let delta = snap(d_ticks, grid);
+                        orig.tick.saturating_add_signed(delta).max(1)
+                    };
+                    raw.clamp(lo, hi)
                 } else {
                     orig.tick
                 }

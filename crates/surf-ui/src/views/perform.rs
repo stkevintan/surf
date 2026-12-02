@@ -79,7 +79,7 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .filter(|t| p.audible(t))
         .map(|t| (t.id, views::track_color(t)))
         .collect();
-    let mut active_hands: std::collections::HashMap<u8, Hand> = std::collections::HashMap::new();
+    let active_hands = active_hands_at(&s.timeline, position, split_key);
     let song: Vec<(f64, f64, u8, gpui::Rgba)> = p
         .timed_notes()
         .into_iter()
@@ -87,9 +87,6 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .filter_map(|(t, n)| {
             let track_col = colors.get(&t)?;
             let hand = n.hand.unwrap_or_else(|| Hand::for_key_at(n.key, split_key));
-            if n.start <= position && n.end > position {
-                active_hands.insert(n.key, hand);
-            }
             let c = match color_mode {
                 PerformColorMode::Track => *track_col,
                 PerformColorMode::Hand => views::hand_color(hand),
@@ -348,9 +345,23 @@ fn key_at(app: &SurfApp, p: gpui::Point<Pixels>) -> Option<u8> {
     (21u8..=108).filter(|k| !is_black(*k)).find(|k| hit(*k))
 }
 
+fn active_hands_at(
+    timeline: &surf_core::song::Timeline,
+    position: f64,
+    split_key: u8,
+) -> std::collections::HashMap<u8, Hand> {
+    let mut active_hands = std::collections::HashMap::new();
+    for n in timeline.sounding_at(position) {
+        let hand = n.hand.unwrap_or_else(|| Hand::for_key_at(n.key, split_key));
+        active_hands.insert(n.key, hand);
+    }
+    active_hands
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use surf_core::song::{CC_SUSTAIN, DEFAULT_HAND_SPLIT_KEY, TimedControl, TimedNote, Timeline};
 
     #[test]
     fn keyboard_spans_88_keys_edge_to_edge() {
@@ -362,5 +373,53 @@ mod tests {
             "C8 ends at the right edge"
         );
         assert!(keys[22].black && keys[22].x > keys[21].x);
+    }
+
+    #[test]
+    fn sustained_notes_retain_assigned_hand_after_key_release() {
+        // High key (E5 = 76) explicitly tagged Left Hand, released at 0.5s while
+        // CC 64 sustain pedal holds it until 2.0s.
+        let tl = Timeline {
+            duration: 2.5,
+            notes: vec![TimedNote {
+                start: 0.0,
+                end: 0.5,
+                key: 76,
+                velocity: 90,
+                channel: 0,
+                track: 0,
+                track_id: 1,
+                hand: Some(Hand::Left),
+                voice: 0,
+            }],
+            controls: vec![
+                TimedControl {
+                    time: 0.1,
+                    controller: CC_SUSTAIN,
+                    value: 127,
+                    channel: 0,
+                    track: 0,
+                    track_id: 1,
+                },
+                TimedControl {
+                    time: 2.0,
+                    controller: CC_SUSTAIN,
+                    value: 0,
+                    channel: 0,
+                    track: 0,
+                    track_id: 1,
+                },
+            ],
+        };
+        let hands = active_hands_at(&tl, 1.0, DEFAULT_HAND_SPLIT_KEY);
+        assert_eq!(
+            hands.get(&76),
+            Some(&Hand::Left),
+            "released key still sustained by CC 64 must keep its LH tag"
+        );
+        assert!(
+            active_hands_at(&tl, 2.1, DEFAULT_HAND_SPLIT_KEY).is_empty(),
+            "key stops sounding after sustain release"
+        );
     }
 }
