@@ -194,6 +194,7 @@ fn headers(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 .opacity(if audible { 1.0 } else { 0.55 })
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                    this.ui.selected_tempo = None;
                     this.ui.edit.select_track(id);
                     this.ui.edit.focus = Focus::Tracks;
                     cx.notify();
@@ -407,21 +408,34 @@ fn headers(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         )
 }
 
+/// The tempo point targeted by the Global Tempo header controls: either the
+/// explicitly selected point or the latest point at or before the playhead's
+/// fractional tick (never rounding forward into a future tempo change).
+pub(crate) fn active_tempo_point(app: &SurfApp) -> Option<Tempo> {
+    let p = &app.session.project;
+    if let Some(tick) = app.ui.selected_tempo
+        && let Some(pt) = p.tempos.iter().find(|t| t.tick == tick)
+    {
+        return Some(*pt);
+    }
+    let now_tick = p.sec_to_tick_f64(app.session.position());
+    p.tempos
+        .iter()
+        .rev()
+        .find(|t| (t.tick as f64) <= now_tick)
+        .or_else(|| p.tempos.first())
+        .copied()
+}
+
 /// Header for the Global Tempo track when expanded.
 fn tempo_header(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let p = &app.session.project;
     let selected_pt = app
         .ui
         .selected_tempo
-        .and_then(|tick| p.tempos.iter().find(|t| t.tick == tick));
-    let active_pt = selected_pt.or_else(|| {
-        let now_tick = p.sec_to_tick(app.session.position());
-        p.tempos
-            .iter()
-            .rev()
-            .find(|t| t.tick <= now_tick)
-            .or_else(|| p.tempos.first())
-    });
+        .and_then(|tick| p.tempos.iter().find(|t| t.tick == tick))
+        .copied();
+    let active_pt = active_tempo_point(app);
     let display_bpm = selected_pt
         .map(|t| t.bpm)
         .unwrap_or_else(|| p.bpm_at_sec(app.session.position()));
@@ -1367,6 +1381,7 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
             }
         }
         Hit::Nothing => {
+            app.ui.selected_tempo = None;
             app.ui.edit.regions.clear();
             app.ui.marquee = Some((e.position, e.position));
             app.ui.drag = Some(Drag::Marquee { tracks: true });

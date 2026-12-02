@@ -279,7 +279,7 @@ fn local_inspector(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement
                             on_click(
                                 segment(text, active_hand == Some(value)).id(id).flex_1(),
                                 cx,
-                                move |a| editing::set_note_hand(&mut a.session, &a.ui.edit, value),
+                                move |a| apply_inspector_hand(a, value),
                             )
                         }),
                     ),
@@ -287,13 +287,7 @@ fn local_inspector(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement
                 .child(on_click(
                     button(format!("Split at {split_name}")).id("roll-split-hand"),
                     cx,
-                    |a| {
-                        editing::split_notes_by_hand(
-                            &mut a.session,
-                            &a.ui.edit,
-                            surf_core::song::DEFAULT_HAND_SPLIT_KEY,
-                        )
-                    },
+                    apply_inspector_split_hand,
                 )),
         )
         .child(
@@ -309,7 +303,7 @@ fn local_inspector(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement
                         .id(SharedString::from(format!("roll-v{v}")))
                         .flex_1(),
                     cx,
-                    move |a| editing::set_note_voice(&mut a.session, &a.ui.edit, v),
+                    move |a| apply_inspector_voice(a, v),
                 )
             }))),
         )
@@ -332,6 +326,25 @@ fn caption(text: impl Into<SharedString>) -> gpui::Div {
             .text_color(color::TEXT_TERTIARY)
             .child(text.into()),
     )
+}
+
+pub(crate) fn apply_inspector_hand(app: &mut SurfApp, hand: Option<Hand>) {
+    app.ui.edit.focus = Focus::Roll;
+    editing::set_note_hand(&mut app.session, &app.ui.edit, hand);
+}
+
+pub(crate) fn apply_inspector_split_hand(app: &mut SurfApp) {
+    app.ui.edit.focus = Focus::Roll;
+    editing::split_notes_by_hand(
+        &mut app.session,
+        &app.ui.edit,
+        surf_core::song::DEFAULT_HAND_SPLIT_KEY,
+    );
+}
+
+pub(crate) fn apply_inspector_voice(app: &mut SurfApp, voice: u8) {
+    app.ui.edit.focus = Focus::Roll;
+    editing::set_note_voice(&mut app.session, &app.ui.edit, voice);
 }
 
 fn vel_step(cx: &mut Context<SurfApp>, text: &'static str, delta: i32) -> impl IntoElement {

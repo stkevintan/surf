@@ -1298,6 +1298,82 @@ fn global_tempo_lane_add_drag_ramp_delete_and_undo(cx: &mut TestAppContext) {
     tracks::pointer_up(&mut app, region_pt);
     assert!(app.ui.edit.regions.contains(&r.id));
     assert_eq!(app.ui.selected_tempo, None);
+
+    // 8. Clicking the empty background below the last track (Hit::Nothing)
+    //    clears `selected_tempo` so Delete cannot remove a stale tempo point.
+    app.ui.selected_tempo = Some(1920);
+    app.ui.edit.regions.clear();
+    let bg_y = TRACKS_ORIGIN.1
+        + sz::RULER_TRACKS_H
+        + sz::TEMPO_LANE_H
+        + (app.session.project.tracks.len() as f32 + 1.0) * sz::LANE_H;
+    let bg_pt = point(px(TRACKS_ORIGIN.0 + 40.0), px(bg_y));
+    tracks::pointer_down(&mut app, &down(bg_pt, Modifiers::default(), 1));
+    tracks::pointer_up(&mut app, bg_pt);
+    assert_eq!(app.ui.selected_tempo, None);
+    app.handle_delete();
+    assert_eq!(app.session.project.tempos.len(), 2);
+
+    // 9. With no selected point, `active_tempo_point` never rounds forward
+    //    past a tick boundary: just before tick 24 at PPQ 24 (0.494792 s),
+    //    the header targets tick 0 (120 BPM), not tick 24 (180 BPM).
+    app.session.project.ppq = 24;
+    editing::set_tempos(
+        &mut app.session,
+        "Boundary Tempos",
+        vec![Tempo::step(0, 120.0), Tempo::step(24, 180.0)],
+    );
+    app.ui.selected_tempo = None;
+    set_playhead(&mut app, 0.494792);
+    let active = tracks::active_tempo_point(&app).expect("active tempo");
+    assert_eq!(active.tick, 0);
+    tracks::nudge_tempo_bpm(&mut app, active.tick, 5.0);
+    assert!((app.session.project.tempos[0].bpm - 125.0).abs() < 1e-6);
+    assert!((app.session.project.tempos[1].bpm - 180.0).abs() < 1e-6);
+    app.ui.selected_tempo = None;
+    let at_24 = app.session.project.tick_to_sec(24);
+    set_playhead(&mut app, at_24);
+    assert_eq!(tracks::active_tempo_point(&app).map(|t| t.tick), Some(24));
+}
+
+#[gpui::test]
+fn roll_inspector_hand_and_voice_switch_focus_to_roll(cx: &mut TestAppContext) {
+    use surf_core::song::Hand;
+
+    let mut app = app(cx);
+    let rid = app.session.project.tracks[0].regions[0].id;
+    let first_note = app.session.project.tracks[0].regions[0].notes[0].id;
+    let initial_notes = app.session.project.tracks[0].regions[0].notes.len();
+    app.ui.edit.select_region(&app.session.project, rid, false);
+    app.ui.edit.notes.clear();
+    app.ui.edit.notes.insert(first_note);
+
+    // Hand button switches focus from Tracks -> Roll.
+    app.ui.edit.focus = Focus::Tracks;
+    crate::views::piano_roll::apply_inspector_hand(&mut app, Some(Hand::Left));
+    assert_eq!(app.ui.edit.focus, Focus::Roll);
+
+    // Split button switches focus from Tracks -> Roll.
+    app.ui.edit.focus = Focus::Tracks;
+    crate::views::piano_roll::apply_inspector_split_hand(&mut app);
+    assert_eq!(app.ui.edit.focus, Focus::Roll);
+
+    // Voice button switches focus from Tracks -> Roll, so Delete removes only
+    // the selected note rather than the whole selected region.
+    app.ui.edit.focus = Focus::Tracks;
+    crate::views::piano_roll::apply_inspector_voice(&mut app, 2);
+    assert_eq!(app.ui.edit.focus, Focus::Roll);
+
+    app.handle_delete();
+    assert_eq!(
+        app.session.project.tracks[0].regions.len(),
+        1,
+        "Delete after Piano Roll inspector edit must not remove the region"
+    );
+    assert_eq!(
+        app.session.project.tracks[0].regions[0].notes.len(),
+        initial_notes - 1
+    );
 }
 
 #[gpui::test]
