@@ -158,7 +158,7 @@ fn session_async_load_save_reopen_and_wav_export_roundtrip() {
     //    fixture's default gain, and verify the real helper relaunches and restores
     //    the embedded project state rather than falling back to the new default.
     drop(session);
-    std::fs::write(&plugin, r#"{"name":"Studio Synth","gain":0.1}"#)
+    std::fs::write(&plugin, r#"{"name":"Studio Synth","default_gain":0.1}"#)
         .expect("update fixture default gain");
 
     let mut reopened = Session::new_with_test_plugin_host();
