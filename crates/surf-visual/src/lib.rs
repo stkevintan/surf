@@ -530,6 +530,110 @@ mod tests {
     }
 
     #[test]
+    fn bar_markers_respect_time_signature_denominator() {
+        for (sig, expected_bar_ticks, expected_beat_ticks) in [
+            ((6, 8), 1440u64, 240u64),
+            ((3, 8), 720, 240),
+            ((4, 4), 1920, 480),
+        ] {
+            let mut p = Project::empty();
+            p.time_signature = sig;
+            assert_eq!(p.ticks_per_bar(), expected_bar_ticks);
+
+            let tl = VisualTimeline::from_project(&p, &VisualConfig::default());
+            let bars: Vec<f64> = tl
+                .beats
+                .iter()
+                .filter(|b| b.is_bar)
+                .map(|b| b.time)
+                .collect();
+            assert!(bars.len() >= 3, "expected >=3 bar lines for {sig:?}");
+            let expected_bar_sec = p.tick_to_sec(expected_bar_ticks);
+            let expected_beat_sec = p.tick_to_sec(expected_beat_ticks);
+            assert!(
+                (bars[1] - expected_bar_sec).abs() < 1e-6,
+                "sig={sig:?}: bar[1]={} expected={expected_bar_sec}",
+                bars[1]
+            );
+            assert!(
+                (bars[2] - 2.0 * expected_bar_sec).abs() < 1e-6,
+                "sig={sig:?}: bar[2]={} expected={}",
+                bars[2],
+                2.0 * expected_bar_sec
+            );
+            assert!(
+                (tl.beats[1].time - expected_beat_sec).abs() < 1e-6,
+                "sig={sig:?}: beat[1]={} expected={expected_beat_sec}",
+                tl.beats[1].time
+            );
+        }
+    }
+
+    #[test]
+    fn note_released_at_pedal_down_tick_is_not_sustained() {
+        let mut p = Project::empty();
+        let rid = p.alloc();
+        let n_before = p.alloc();
+        let n_inside = p.alloc();
+        let c_down = p.alloc();
+        let c_up = p.alloc();
+        p.tracks[0].regions.push(Region {
+            id: rid,
+            name: "Boundary".to_string(),
+            start: 0,
+            len: 1920,
+            notes: vec![
+                // Releases at exact tick 480 when CC 64 goes down: must NOT be sustained.
+                Note {
+                    id: n_before,
+                    key: 60,
+                    velocity: 96,
+                    start: 0,
+                    len: 480,
+                    hand: None,
+                    voice: 0,
+                },
+                // Releases at tick 720 strictly after CC 64 goes down at 480: MUST be sustained.
+                Note {
+                    id: n_inside,
+                    key: 64,
+                    velocity: 96,
+                    start: 480,
+                    len: 240,
+                    hand: None,
+                    voice: 0,
+                },
+            ],
+            controls: vec![
+                ControlEvent {
+                    id: c_down,
+                    controller: CC_SUSTAIN,
+                    tick: 480,
+                    value: 127,
+                },
+                ControlEvent {
+                    id: c_up,
+                    controller: CC_SUSTAIN,
+                    tick: 1440,
+                    value: 0,
+                },
+            ],
+        });
+
+        let tl = VisualTimeline::from_project(&p, &VisualConfig::default());
+        let released_at_down = tl.notes.iter().find(|n| n.key == 60).unwrap();
+        let released_under_pedal = tl.notes.iter().find(|n| n.key == 64).unwrap();
+        assert!(
+            tl.sustain_release_for(released_at_down).is_none(),
+            "note released at exact pedal-down tick must not be sustained"
+        );
+        assert!(
+            tl.sustain_release_for(released_under_pedal).is_some(),
+            "note released strictly after pedal-down must be sustained"
+        );
+    }
+
+    #[test]
     fn auto_and_cpu_backends_render_16x9_and_9x16_non_blank_frames() {
         let p = demo_project();
         for aspect in AspectPreset::ALL {

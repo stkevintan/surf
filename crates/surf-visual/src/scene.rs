@@ -268,16 +268,22 @@ impl VisualTimeline {
         }
 
         // Precompute variable-tempo beat/bar markers across the full song + tail + look-ahead.
-        let tpb = project.ticks_per_beat().max(1);
+        // `ticks_per_beat()` is quarter-note PPQ; scale beats by the time-signature
+        // denominator and anchor every `num`-th marker to `ticks_per_bar()`.
         let per_bar = project.time_signature.0.max(1) as u64;
+        let ticks_per_bar = project.ticks_per_bar().max(1);
+        let beat_ticks_f = (ticks_per_bar as f64 / per_bar as f64).max(1.0);
         let max_sec = duration + config.look_ahead_secs as f64 + 4.0;
-        let last_beat = (project.sec_to_tick_f64(max_sec) / tpb as f64)
+        let last_beat = (project.sec_to_tick_f64(max_sec) / beat_ticks_f)
             .ceil()
             .max(0.0) as u64;
         let beats = (0..=last_beat.min(100_000))
-            .map(|b| BeatMarker {
-                time: project.tick_to_sec(b * tpb),
-                is_bar: b.is_multiple_of(per_bar),
+            .map(|b| {
+                let tick = (b / per_bar) * ticks_per_bar + (b % per_bar) * ticks_per_bar / per_bar;
+                BeatMarker {
+                    time: project.tick_to_sec(tick),
+                    is_bar: b.is_multiple_of(per_bar),
+                }
             })
             .collect();
 
@@ -304,12 +310,13 @@ impl VisualTimeline {
     }
 
     /// Return the end time of the active sustain interval covering `note.end`,
-    /// if the pedal was down on the note's instrument + channel when it released.
+    /// if the pedal was already down on the note's instrument + channel strictly
+    /// before it released (matching audio's NoteOff-before-Control dispatch).
     pub fn sustain_release_for(&self, note: &VisualNote) -> Option<f64> {
         self.sustains
             .iter()
             .find(|s| {
-                s.sustain_group == note.sustain_group && note.end >= s.start && note.end < s.end
+                s.sustain_group == note.sustain_group && note.end > s.start && note.end < s.end
             })
             .map(|s| s.end)
     }

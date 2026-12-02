@@ -302,7 +302,7 @@ pub fn export_video_mp4(
     // Close stdin so ffmpeg flushes its encoder and exits cleanly.
     drop(stdin);
 
-    if cancelled {
+    if cancelled || cancel.load(Ordering::Relaxed) {
         let _ = child.kill();
         let _ = child.wait();
         if let Some(h) = stderr_handle {
@@ -311,7 +311,25 @@ pub fn export_video_mp4(
         bail!("video export cancelled");
     }
 
-    let status = child.wait().context("failed waiting for ffmpeg to exit")?;
+    // Poll child exit while observing cancellation so cancelling during encoder
+    // flush / `+faststart` remux aborts promptly instead of overwriting output.
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed polling ffmpeg process status")?
+        {
+            break status;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            bail!("video export cancelled");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     let stderr_text = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -328,6 +346,10 @@ pub fn export_video_mp4(
             bail!("ffmpeg exited with status {status}");
         }
         bail!("ffmpeg failed ({status}): {detail}");
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        bail!("video export cancelled");
     }
 
     // Atomically replace any existing destination directly without deleting it
@@ -596,6 +618,68 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "unexpected leftover temp files: {leftovers:?}"
+        );
+
+        // 4. Cancellation triggered during ffmpeg finalization (after the final
+        //    frame has been piped and while the encoder is flushing) aborts the
+        //    export, cleans up the temp file, and preserves the existing output.
+        #[cfg(windows)]
+        let slow_finalize_ffmpeg = {
+            let p = dir.join("mock-ffmpeg-slow.cmd");
+            std::fs::write(
+                &p,
+                "@echo off\r\nsetlocal\r\n:loop\r\nif \"%~2\"==\"\" goto done\r\nshift\r\ngoto loop\r\n:done\r\nset \"SURF_OUT=%~1\"\r\npowershell -NoProfile -Command \"$in=[Console]::OpenStandardInput(); $buf=New-Object byte[] 65536; while($in.Read($buf,0,$buf.Length) -gt 0){}; Start-Sleep -Milliseconds 1500; if (Test-Path $env:SURF_OUT) { [IO.File]::WriteAllText($env:SURF_OUT, 'should-not-publish') }\"\r\nexit /b %ERRORLEVEL%\r\n",
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let slow_finalize_ffmpeg = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("mock-ffmpeg-slow.sh");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\nout=\"\"\nfor a in \"$@\"; do out=\"$a\"; done\ncat > /dev/null\nsleep 1.5\nprintf 'should-not-publish' > \"$out\"\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        std::fs::write(&out_mp4, b"keep-existing-mp4").unwrap();
+        let late_cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_on_finalize = std::sync::Arc::clone(&late_cancel);
+        let slow_opts = VideoExportOptions {
+            ffmpeg_path: Some(slow_finalize_ffmpeg),
+            ..opts
+        };
+        let err = export_video_mp4(&project, &slow_opts, &late_cancel, move |p| {
+            if p.frame == p.total_frames {
+                let c = std::sync::Arc::clone(&cancel_on_finalize);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    c.store(true, Ordering::Relaxed);
+                });
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "err={err:#}");
+        assert_eq!(
+            std::fs::read(&out_mp4).unwrap(),
+            b"keep-existing-mp4",
+            "cancelling during ffmpeg finalization must preserve existing destination"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".surf-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover temp files after finalization cancel: {leftovers:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
