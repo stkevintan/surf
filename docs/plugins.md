@@ -1,6 +1,21 @@
-# Using plugin instruments
+# Using SoundFonts and plugin instruments
 
-Surf plays through its built-in piano by default. It can also host VST3 and VST2 instruments. On Windows both formats are tested with real instruments, including their editors. On macOS, Kontakt 8 (VST3) is tested: it loads, saves its state, and its editor opens. VST2 audio, MIDI, state and rendering are tested there with test plugins; VST2 editors don't open on macOS yet. Every plugin runs in its own `surf-vst-host` process, so a crashing plugin never takes down the app: Surf falls back to the built-in piano and keeps playing.
+Surf plays through its built-in piano by default, and upgrades `Surf Piano` automatically to a real sampled piano when a SoundFont (`.sf2`) is installed in its soundfonts folder. It can also load any `.sf2` file per track in-process, or host VST3 and VST2 instruments out-of-process. On Windows both VST formats are tested with real instruments, including their editors. On macOS, Kontakt 8 (VST3) is tested: it loads, saves its state, and its editor opens. VST2 audio, MIDI, state and rendering are tested there with test plugins; VST2 editors don't open on macOS yet. Every VST plugin runs in its own `surf-vst-host` process, so a crashing plugin never takes down the app: Surf falls back to `Surf Piano` and keeps playing.
+
+## Sampled piano and SoundFont 2 (`.sf2`)
+
+SoundFont 2 files run directly in Surf's pure-Rust synthesizer (`rustysynth`) with full CC 64 sustain pedal support, shared bank memory across tracks, per-track faders/meters, and identical offline WAV export:
+
+1. **Install the CC0 sampled piano (recommended):**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tools/fetch-piano-sf2.ps1   # Windows
+   sh tools/fetch-piano-sf2.sh                                           # macOS / Linux
+   ```
+   This downloads and SHA-256-verifies FreePats **Upright Piano KW (small)** (Creative Commons CC0 1.0 Public Domain) into Surf's soundfonts folder (`%APPDATA%\Surf\soundfonts` on Windows, `~/Library/Application Support/Surf/soundfonts` on macOS, `~/.local/share/surf/soundfonts` on Linux). Restart Surf (or click `SCAN`) and `Surf Piano` shows the `SF2` badge.
+2. **Load any `.sf2` per track:** pick one under **SoundFonts (SF2)** in the Library, click **`Add SoundFont (.sf2)…`**, or point **`LOAD VST`** at a folder containing `.sf2` files.
+3. **Environment overrides:**
+   - `SURF_DEFAULT_SOUNDFONT=/path/to/piano.sf2` forces a specific default piano, or `SURF_DEFAULT_SOUNDFONT=builtin` (also `synth`, `none`, `off`) disables sampled-piano auto-discovery and stays on the built-in synth.
+   - `SURF_SOUNDFONT_DIRS` adds extra directories to scan (separated by `;` on Windows, `:` on macOS/Linux). Standard OS locations (such as `~/Library/Audio/Sounds/Banks` on macOS and `/usr/share/sounds/sf2` on Linux) are also scanned automatically.
 
 ## Loading an instrument
 

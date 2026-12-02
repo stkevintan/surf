@@ -5,9 +5,11 @@
 
 pub mod engine;
 pub mod render;
+pub mod soundfont;
 pub mod synth;
 
 pub use engine::{AudioEngine, Command, CommandTx, EngineStatus, MAX_SLOTS, OutputEvent, Route};
+pub use soundfont::{SoundFontBank, SoundFontEntry, SoundFontInstrument, is_soundfont_path};
 pub use synth::Synth;
 
 pub const MIN_KEY: u8 = 21;

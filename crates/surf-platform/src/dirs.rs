@@ -43,6 +43,11 @@ pub fn data_dir() -> PathBuf {
     .clone()
 }
 
+/// Directory for user-installed SoundFont (`.sf2`) instruments.
+pub fn soundfonts_dir() -> PathBuf {
+    data_dir().join("soundfonts")
+}
+
 fn platform_data_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {

@@ -242,7 +242,12 @@ pub trait Instrument: Send {          // surf-audio/src/lib.rs
 }
 ```
 
-`Instrument` is the seam that lets the engine stay unaware of where sound comes from. Implementations: `Synth` (built-in, ignores the channel), `RemoteInstrument` (a plugin in a host, via shared memory), and inside the host binary `VstInstrument` / `Vst2Instrument`, which put the channel on the MIDI they send.
+`Instrument` is the seam that lets the engine stay unaware of where sound comes from. Implementations: `Synth` (built-in fallback, ignores the channel), `SoundFontInstrument` (`soundfont.rs`, pure-Rust SoundFont 2 synthesizer via `rustysynth` with shared immutable `Arc<SoundFont>` banks and full CC 64 sustain), `RemoteInstrument` (a plugin in a host, via shared memory), and inside the host binary `VstInstrument` / `Vst2Instrument`, which put the channel on the MIDI they send.
+
+**SoundFont 2 (`soundfont.rs`)**:
+- `SoundFontBank` parses `.sf2` files off the UI thread (`Session` loads them on background worker threads) and shares one `Arc<rustysynth::SoundFont>` across all tracks referencing the same file.
+- Each SoundFont track gets its own dedicated `Source::SoundFont(track_id, path)` engine slot (real fader gain and per-track meter, no CC 7 sharing), while `.surf` project files reference `.sf2` tracks by path without writing VST state blobs.
+- On startup, `Session::new` scans `surf_platform::soundfonts_dir()`, executable-adjacent `soundfonts/`, and system SoundFont directories (plus `SURF_SOUNDFONT_DIRS`) and upgrades the default `Surf Piano` slots (`Source::Piano` / slot 0) from `Synth` to a sampled piano automatically when a `.sf2` is installed (controllable via `SURF_DEFAULT_SOUNDFONT`, including `builtin`/`none`/`off` to force the built-in synth). Offline WAV export (`export_wav_to`) uses the exact same `SoundFontBank` for both per-track `.sf2` and default sampled piano stems.
 
 **Engine** (`engine.rs`):
 - `AudioEngine::new()` opens the default cpal output with every instrument slot empty. If no output is available, it starts a `NullClock` thread that renders 240-frame blocks every 5 ms, so the timeline keeps moving without a device.
@@ -503,7 +508,9 @@ Each of these comes from a reproduced failure; details are in [troubleshooting.m
 | `SURF_NO_CHDIR` | skip the host's chdir / `SetDllDirectoryW` |
 | `SURF_HELPER_LOG` | host log path (default `data_dir()/surf-vst-host.log`) |
 | `SURF_AUDIO_CUSHION` | host ring target depth in frames (128–16384, default 512) |
-| `SURF_STATE_DIR` | override `data_dir()` |
+| `SURF_STATE_DIR` | override `data_dir()` (and therefore `soundfonts_dir()`) |
+| `SURF_DEFAULT_SOUNDFONT` | explicit `.sf2` path for the default `Surf Piano`, or `builtin`/`synth`/`none`/`off` to stay on the built-in synth |
+| `SURF_SOUNDFONT_DIRS` | extra `.sf2` scan roots, separated by `;` (Windows) or `:` (Unix) |
 | `SURF_ALLOW_TEST_PLUGIN` | set to `1` on helpers spawned by `VstClient::load_test` to enable the opt-in `.surf-test` synthetic plugin backend |
 | `SURF_TEST_CLOSE_EDITOR_AFTER_MS` | test only (macOS): the host presses its editor's close button this long after opening; used by `editor_reopen` |
 
@@ -532,7 +539,7 @@ See [product.md](product.md#4-phased-roadmap) for product goals, monetization bo
 | 1 ✅ | Workspace split + platform layer; macOS builds and runs built-in synth + MIDI + playback; Windows behavior unchanged | §1.6, §1.7, §2.7 |
 | 2 ✅ | `surf-core` model + commands + undo; Logic-style shell; editing in Tracks and Piano Roll; Perform view in GPUI | §2.1, §2.6, §3.1 |
 | 3 | Per-track instruments ✅ (Kontakt shared by MIDI channel ✅, stem export ✅, off-UI-thread host ops ✅, audio device-loss recovery ✅, 3-gate acceptance ✅); sample-accurate plugin MIDI | §2.3, §2.6, §3.2, §3.8, §3.13 |
-| 4 | Piano DAW polish (CC 64 pedal lane, bundled sampled piano, hand/voice tags) + `surf-visual` SeeMusic-grade `wgpu` renderer & 16:9 / 9:16 MP4 export | §1.5, §2.8, [product.md](product.md) |
+| 4 | Piano DAW polish (CC 64 pedal lane ✅, sampled piano / SoundFont 2 engine ✅, hand/voice tags) + `surf-visual` SeeMusic-grade `wgpu` renderer & 16:9 / 9:16 MP4 export | §1.5, §2.3, §2.8, [product.md](product.md) |
 | 5 | Cloud foundation (auth, Pro subscription, async jobs) + AI recorded MIDI → Score + `surf-score` (Verovio) `Score` tab & PDF export | §1.5, §2.9, §2.10, [product.md](product.md) |
 | 6 | AI PDF → editable MIDI (OMR) + side-by-side PDF / Piano Roll confidence-guided correction UI | §2.6, §2.10, [product.md](product.md) |
 | 7 | One-click web interactive player share pages → online piano creator community | §1.5, §2.10, [product.md](product.md) |

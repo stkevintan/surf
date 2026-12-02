@@ -7,4 +7,4 @@ pub mod dirs;
 pub mod rt;
 pub mod shm;
 
-pub use dirs::data_dir;
+pub use dirs::{data_dir, soundfonts_dir};

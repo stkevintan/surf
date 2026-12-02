@@ -18,6 +18,21 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .or_else(|| s.project.tracks.first());
     let loaded = track.and_then(|t| t.instrument.clone());
     let using_builtin = loaded.is_none();
+    let default_piano_badge = if s.default_soundfont_name().is_some() {
+        "SF2"
+    } else if s.is_loading_default_soundfont() {
+        "Loading…"
+    } else {
+        "Built-in"
+    };
+
+    let mut soundfonts = Vec::new();
+    for (index, entry) in s.soundfont_scan.iter().enumerate() {
+        let selected = loaded.as_ref() == Some(&entry.path);
+        let row = item(("lib-sf2", index), entry.name.clone(), "SF2", selected);
+        let row = on_click(row, cx, move |a| a.session.load_scanned_soundfont(index));
+        soundfonts.push(row);
+    }
 
     let mut vst3 = Vec::new();
     let mut vst2 = Vec::new();
@@ -70,12 +85,24 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                     item(
                         "lib-builtin",
                         "Surf Piano".into(),
-                        "Built-in",
+                        default_piano_badge,
                         using_builtin,
                     ),
                     cx,
                     |a| a.session.unload_vst(),
                 ))
+                .child(category("SoundFonts (SF2)"))
+                .when(soundfonts.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .text_size(px(font::SMALL))
+                            .text_color(color::TEXT_DISABLED)
+                            .child("None found · Add SF2…"),
+                    )
+                })
+                .children(soundfonts)
                 .child(category("VST3 Instruments"))
                 .children(vst3)
                 .when(!vst2.is_empty(), |this| {
@@ -94,20 +121,31 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .child(
             div()
                 .flex()
-                .flex_row()
+                .flex_col()
                 .gap(px(6.0))
                 .p(px(8.0))
                 .border_t_1()
                 .border_color(color::LINE)
-                .child(on_click(
-                    button("Rescan").id("lib-rescan").flex_1(),
-                    cx,
-                    |a| a.session.scan_plugins(),
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(on_click(
+                            button("Rescan").id("lib-rescan").flex_1(),
+                            cx,
+                            |a| a.session.scan_plugins(),
+                        ))
+                        .child(on_click_cx(
+                            button("Folder…").id("lib-folder").flex_1(),
+                            cx,
+                            |_, cx| shell::pick_plugin_folder(cx),
+                        )),
+                )
                 .child(on_click_cx(
-                    button("Folder…").id("lib-folder").flex_1(),
+                    button("Add SoundFont (.sf2)…").id("lib-add-sf2").w_full(),
                     cx,
-                    |_, cx| shell::pick_plugin_folder(cx),
+                    |_, cx| shell::pick_soundfont_file(cx),
                 )),
         )
 }
