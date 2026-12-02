@@ -1334,6 +1334,23 @@ fn global_tempo_lane_add_drag_ramp_delete_and_undo(cx: &mut TestAppContext) {
     let at_24 = app.session.project.tick_to_sec(24);
     set_playhead(&mut app, at_24);
     assert_eq!(tracks::active_tempo_point(&app).map(|t| t.tick), Some(24));
+
+    // Multi-segment boundary at PPQ 480: exact `tick_to_sec(3840)` targets
+    // tick 3840 (60 BPM), not the previous segment at tick 1920 (88 BPM).
+    app.session.project.ppq = 480;
+    editing::set_tempos(
+        &mut app.session,
+        "Multi-Segment Boundary Tempos",
+        vec![
+            Tempo::step(0, 60.0),
+            Tempo::step(1920, 88.0),
+            Tempo::step(3840, 60.0),
+        ],
+    );
+    app.ui.selected_tempo = None;
+    let at_3840 = app.session.project.tick_to_sec(3840);
+    set_playhead(&mut app, at_3840);
+    assert_eq!(tracks::active_tempo_point(&app).map(|t| t.tick), Some(3840));
 }
 
 #[gpui::test]

@@ -554,7 +554,7 @@ impl Song {
         if !sec.is_finite() || sec <= 0.0 {
             return 0.0;
         }
-        let mut remaining = sec;
+        let mut elapsed = 0.0;
         let mut prev_tick = 0u64;
         let mut prev_bpm = 120.0;
         let mut prev_curve = TempoCurve::Step;
@@ -562,18 +562,27 @@ impl Song {
             let next_bpm = sanitize_bpm(tempo.bpm);
             let seg_ticks = tempo.tick.saturating_sub(prev_tick);
             let seg_secs = segment_secs(seg_ticks, self.ppq, prev_bpm, next_bpm, prev_curve);
-            if remaining < seg_secs {
+            // Accumulate segment-end times in the same left-to-right order as
+            // `tick_to_sec` so exact tempo boundaries never drift into the
+            // previous segment from repeated subtraction.
+            let next_elapsed = elapsed + seg_secs;
+            if sec < next_elapsed {
                 let dt = secs_to_ticks_in_segment(
-                    remaining, seg_ticks, self.ppq, prev_bpm, next_bpm, prev_curve,
+                    (sec - elapsed).max(0.0),
+                    seg_ticks,
+                    self.ppq,
+                    prev_bpm,
+                    next_bpm,
+                    prev_curve,
                 );
                 return prev_tick as f64 + dt;
             }
-            remaining -= seg_secs;
+            elapsed = next_elapsed;
             prev_tick = tempo.tick;
             prev_bpm = next_bpm;
             prev_curve = tempo.curve;
         }
-        prev_tick as f64 + secs_to_ticks_const(remaining, self.ppq, prev_bpm)
+        prev_tick as f64 + secs_to_ticks_const((sec - elapsed).max(0.0), self.ppq, prev_bpm)
     }
 
     /// Inverse of [`Self::tick_to_sec`].
@@ -776,6 +785,34 @@ mod tests {
         let just_before = 23.75 / 24.0 * 0.5;
         assert_eq!(step_song.bpm_at_sec(just_before), 120.0);
         assert_eq!(step_song.bpm_at_sec(0.5), 180.0);
+
+        // Multi-segment boundary round-trip: accumulating segment-end times
+        // must match `tick_to_sec` exactly at every boundary without 1-ULP
+        // drift into the previous segment.
+        let mut multi = Song::empty();
+        multi.ppq = 480;
+        multi.tempos = vec![
+            Tempo::step(0, 60.0),
+            Tempo::step(1920, 88.0),
+            Tempo::step(3840, 60.0),
+            Tempo::ramp(5760, 93.0),
+            Tempo::step(7680, 137.0),
+        ];
+        for pt in &multi.tempos {
+            let sec = multi.tick_to_sec(pt.tick);
+            assert_eq!(
+                multi.sec_to_tick_f64(sec),
+                pt.tick as f64,
+                "boundary tick {} drifted",
+                pt.tick
+            );
+            assert_eq!(
+                multi.bpm_at_sec(sec),
+                pt.bpm,
+                "boundary tick {} reported wrong BPM",
+                pt.tick
+            );
+        }
     }
 
     #[test]
