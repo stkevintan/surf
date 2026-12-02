@@ -307,6 +307,7 @@ impl VstClient {
     }
 
     pub fn save_state(&mut self, path: &Path) -> Result<usize> {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let id = self.request(&HelperRequest::SaveState {
             path: path.display().to_string(),
         })?;
@@ -319,6 +320,7 @@ impl VstClient {
     }
 
     pub fn load_state(&mut self, path: &Path) -> Result<()> {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let id = self.request(&HelperRequest::LoadState {
             path: path.display().to_string(),
         })?;
@@ -356,6 +358,11 @@ impl VstClient {
             } => Ok((path, duration, peak)),
             _ => anyhow::bail!("unexpected render response"),
         }
+    }
+
+    /// OS process ID of the out-of-process `surf-vst-host` helper.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Whether the helper is still playing: its process is running and its
