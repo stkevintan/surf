@@ -12,3 +12,5 @@ cpal.workspace = true
 crossbeam-channel.workspace = true
 hound.workspace = true
 parking_lot.workspace = true
+rustysynth.workspace = true
+surf-platform.workspace = true

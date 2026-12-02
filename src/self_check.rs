@@ -10,6 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use surf_audio::Instrument;
+use surf_audio::render::{RenderOptions, render_with_instrument};
+use surf_audio::soundfont::{SoundFontBank, synthetic_test_sf2};
+use surf_core::song::{CC_SUSTAIN, TimedControl, TimedNote, Timeline};
 use surf_plugin::client::{RenderNote, TEST_PLUGIN_EXTENSION, VstClient};
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -143,15 +146,120 @@ pub fn run() -> Result<()> {
     drop(instrument);
     drop(client);
 
+    let (sf_live_peak, sf_render_peak) =
+        verify_soundfont_engine(dir.path()).context("SoundFont 2 self-check failed")?;
+
     println!(
-        "surf self-check passed (live_peak={live_peak:.3}, render_peak={render_peak:.3}, wav={duration:.2}s, state={saved_bytes}B)"
+        "surf self-check passed (live_peak={live_peak:.3}, render_peak={render_peak:.3}, sf_peak={sf_live_peak:.3}, sf_render={sf_render_peak:.3}, wav={duration:.2}s, state={saved_bytes}B)"
     );
     Ok(())
 }
 
+fn verify_soundfont_engine(dir: &Path) -> Result<(f32, f32)> {
+    let sf2 = synthetic_test_sf2();
+    let bank = SoundFontBank::from_bytes("SelfCheck Piano", &sf2)
+        .context("failed to parse synthetic SoundFont 2 bank")?;
+    let mut inst = bank
+        .instantiate(SAMPLE_RATE)
+        .context("failed to instantiate SoundFont instrument")?;
+
+    // Exercise live SoundFont playback with CC 64 sustain holding past note-off.
+    let mut buf = [0.0f32; 512];
+    inst.set_sustain(0, true);
+    inst.note_on(0, 60, 110);
+    for _ in 0..2 {
+        inst.process(&mut buf, 256);
+    }
+    inst.note_off(0, 60);
+    let mut sf_live_peak = 0.0f32;
+    for _ in 0..8 {
+        inst.process(&mut buf, 256);
+        for &s in &buf {
+            sf_live_peak = sf_live_peak.max(s.abs());
+        }
+    }
+    inst.all_notes_off();
+    if sf_live_peak < 0.01 {
+        bail!("SoundFont live sustain produced silence (peak {sf_live_peak:.4})");
+    }
+
+    // Exercise offline WAV render with SoundFont + CC 64 sustain.
+    let timeline = Timeline {
+        notes: vec![TimedNote {
+            key: 60,
+            velocity: 100,
+            channel: 0,
+            track: 0,
+            track_id: 0,
+            start: 0.0,
+            end: 0.12,
+        }],
+        controls: vec![
+            TimedControl {
+                controller: CC_SUSTAIN,
+                value: 127,
+                channel: 0,
+                track: 0,
+                track_id: 0,
+                time: 0.0,
+            },
+            TimedControl {
+                controller: CC_SUSTAIN,
+                value: 0,
+                channel: 0,
+                track: 0,
+                track_id: 0,
+                time: 0.25,
+            },
+        ],
+        duration: 0.3,
+    };
+    let sf_wav = dir.join("sf2-stem.wav");
+    let mut offline = bank
+        .instantiate(SAMPLE_RATE)
+        .context("failed to instantiate offline SoundFont instrument")?;
+    let report = render_with_instrument(
+        &timeline,
+        &mut offline,
+        &sf_wav,
+        &RenderOptions {
+            sample_rate: SAMPLE_RATE,
+            tail_secs: 0.1,
+            gain: 1.0,
+        },
+    )
+    .context("SoundFont offline WAV render failed")?;
+    if report.peak < 0.01 {
+        bail!(
+            "SoundFont offline render produced silence (peak {:.4})",
+            report.peak
+        );
+    }
+    let wav_bytes = std::fs::read(&sf_wav)
+        .with_context(|| format!("SoundFont WAV missing at {}", sf_wav.display()))?;
+    if wav_bytes.len() <= 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        bail!(
+            "SoundFont rendered file is not a valid WAV ({} bytes)",
+            wav_bytes.len()
+        );
+    }
+
+    Ok((sf_live_peak, report.peak))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{TempDir, sibling_helper_name, verify_sibling_helper_in_dir};
+    use super::{
+        TempDir, sibling_helper_name, verify_sibling_helper_in_dir, verify_soundfont_engine,
+    };
+
+    #[test]
+    fn self_check_verifies_soundfont_engine() {
+        let dir = TempDir::create().unwrap();
+        let (live_peak, render_peak) = verify_soundfont_engine(dir.path()).unwrap();
+        assert!(live_peak >= 0.01, "live_peak={live_peak}");
+        assert!(render_peak >= 0.01, "render_peak={render_peak}");
+    }
 
     #[test]
     fn self_check_requires_helper_next_to_exe_not_in_parent() {

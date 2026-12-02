@@ -985,6 +985,21 @@ pub fn pick_plugin_folder(cx: &mut Context<SurfApp>) {
     });
 }
 
+pub fn pick_soundfont_file(cx: &mut Context<SurfApp>) {
+    crate::dialogs::open(cx, "Load SoundFont", false, |app, path| {
+        if surf_audio::is_soundfont_path(&path) {
+            app.session.load_soundfont_path(path);
+        } else {
+            app.session.status = format!(
+                "{} is not a SoundFont (.sf2) file",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            );
+        }
+    });
+}
+
 /// Like [`on_click`], for actions that also need the context (dialogs).
 pub fn on_click_cx<E: InteractiveElement + StatefulInteractiveElement>(
     el: E,

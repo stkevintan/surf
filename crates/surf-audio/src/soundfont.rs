@@ -1,0 +1,898 @@
+//! SoundFont 2 (`.sf2`) sampled instrument playback and discovery.
+//!
+//! Powered by `rustysynth` (pure Rust, MIT). A [`SoundFontBank`] parses an SF2
+//! file once and shares its immutable sample PCM behind an [`Arc`]; each track
+//! or offline render stem constructs its own lightweight [`SoundFontInstrument`]
+//! with independent voice state and pre-allocated render scratch buffers so
+//! `Instrument::process` never allocates on the real-time audio thread.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufReader, Cursor};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
+use surf_core::song::CC_SUSTAIN;
+
+use crate::Instrument;
+
+/// File extension for SoundFont 2 banks (case-insensitive).
+pub const EXTENSION: &str = "sf2";
+
+/// Extra SoundFont directories (OS path-list syntax: `;` on Windows, `:` on Unix).
+pub const EXTRA_DIRS_ENV: &str = "SURF_SOUNDFONT_DIRS";
+
+/// Explicit default sampled piano `.sf2` path, or `"builtin"` / `"synth"` /
+/// `"none"` / `"off"` to force the built-in additive synthesizer.
+pub const DEFAULT_SOUNDFONT_ENV: &str = "SURF_DEFAULT_SOUNDFONT";
+
+/// Maximum depth when scanning directories for `.sf2` files.
+const MAX_SCAN_DEPTH: usize = 3;
+
+/// Valid sample-rate bounds enforced by `rustysynth::SynthesizerSettings`.
+const MIN_SAMPLE_RATE: i32 = 16_000;
+const MAX_SAMPLE_RATE: i32 = 192_000;
+
+/// Pre-allocated per-channel scratch length for real-time rendering.
+const SCRATCH_FRAMES: usize = 512;
+
+/// Polyphony headroom for sustained stereo piano passages.
+const MAX_POLYPHONY: usize = 128;
+
+/// Base master volume for `rustysynth` (matches SF2 headroom conventions so
+/// dense sustained chords do not clip before track/master gain stages).
+const BASE_MASTER_VOLUME: f32 = 0.5;
+
+/// MIDI CC numbers tracked across sample-rate rebuilds.
+const CC_BANK_SELECT_MSB: u8 = 0;
+const CC_VOLUME: u8 = 7;
+
+/// Does `path` have a `.sf2` extension (case-insensitive)?
+pub fn is_soundfont_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
+}
+
+/// Metadata for a SoundFont discovered on disk (no sample data read yet).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundFontEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// Summary of one preset inside a loaded [`SoundFontBank`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetInfo {
+    pub bank: i32,
+    pub program: i32,
+    pub name: String,
+}
+
+/// A parsed SoundFont 2 bank whose sample PCM is shared across instances.
+#[derive(Clone)]
+pub struct SoundFontBank {
+    name: String,
+    bank_name: String,
+    path: Option<PathBuf>,
+    font: Arc<SoundFont>,
+    default_preset: PresetInfo,
+    presets: Vec<PresetInfo>,
+    has_percussion_bank: bool,
+}
+
+impl std::fmt::Debug for SoundFontBank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SoundFontBank")
+            .field("name", &self.name)
+            .field("bank_name", &self.bank_name)
+            .field("path", &self.path)
+            .field("default_preset", &self.default_preset)
+            .field("preset_count", &self.presets.len())
+            .finish()
+    }
+}
+
+impl SoundFontBank {
+    /// Load and parse a `.sf2` file from disk.
+    ///
+    /// Reading large SoundFonts (tens or hundreds of MB) can take noticeably
+    /// long; callers on a UI thread should invoke this on a background worker.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = File::open(path)
+            .with_context(|| format!("could not open SoundFont {}", path.display()))?;
+        let mut reader = BufReader::new(file);
+        let name = display_name_for_path(path);
+        let font = SoundFont::new(&mut reader)
+            .map_err(|e| anyhow::anyhow!("invalid SoundFont {}: {e}", path.display()))?;
+        Self::from_soundfont(name, Some(path.to_path_buf()), font)
+    }
+
+    /// Parse a SoundFont 2 bank from in-memory bytes.
+    pub fn from_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Self> {
+        let name = name.into();
+        let mut cursor = Cursor::new(bytes);
+        let font = SoundFont::new(&mut cursor)
+            .map_err(|e| anyhow::anyhow!("invalid SoundFont {name}: {e}"))?;
+        Self::from_soundfont(name, None, font)
+    }
+
+    fn from_soundfont(name: String, path: Option<PathBuf>, font: SoundFont) -> Result<Self> {
+        let mut presets: Vec<PresetInfo> = font
+            .get_presets()
+            .iter()
+            .map(|p| PresetInfo {
+                bank: p.get_bank_number(),
+                program: p.get_patch_number(),
+                name: p.get_name().trim().to_string(),
+            })
+            .collect();
+        if presets.is_empty() {
+            bail!("SoundFont {name} contains no presets");
+        }
+        presets.sort_by_key(|p| (p.bank, p.program));
+        let default_preset = choose_default_preset(&presets);
+        let has_percussion_bank = presets.iter().any(|p| p.bank >= 128);
+        let bank_name = font.get_info().get_bank_name().trim().to_string();
+
+        Ok(Self {
+            name,
+            bank_name,
+            path,
+            font: Arc::new(font),
+            default_preset,
+            presets,
+            has_percussion_bank,
+        })
+    }
+
+    /// Display name (file stem for disk banks, or caller-supplied name).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Internal `INAM` bank name from the SoundFont header (may be empty).
+    pub fn bank_name(&self) -> &str {
+        &self.bank_name
+    }
+
+    /// Source file path if loaded from disk.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Preset selected by default when constructing a [`SoundFontInstrument`].
+    pub fn default_preset(&self) -> &PresetInfo {
+        &self.default_preset
+    }
+
+    /// All presets contained in this bank, sorted by `(bank, program)`.
+    pub fn presets(&self) -> &[PresetInfo] {
+        &self.presets
+    }
+
+    /// Create an instrument instance sharing this bank's sample memory.
+    pub fn instantiate(&self, sample_rate: u32) -> Result<SoundFontInstrument> {
+        SoundFontInstrument::new(self.clone(), sample_rate)
+    }
+}
+
+fn choose_default_preset(presets: &[PresetInfo]) -> PresetInfo {
+    if let Some(p) = presets.iter().find(|p| p.bank == 0 && p.program == 0) {
+        return p.clone();
+    }
+    if let Some(p) = presets.iter().find(|p| p.bank < 128) {
+        return p.clone();
+    }
+    presets[0].clone()
+}
+
+/// Real-time and offline SoundFont 2 [`Instrument`].
+pub struct SoundFontInstrument {
+    bank: SoundFontBank,
+    synth: Synthesizer,
+    sample_rate: i32,
+    master_gain: f32,
+    channel_bank: [u8; 16],
+    channel_program: [u8; 16],
+    channel_volume: [u8; 16],
+    sustain: [bool; 16],
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+impl SoundFontInstrument {
+    /// Construct a new SoundFont instrument sharing `bank`'s sample PCM.
+    pub fn new(bank: SoundFontBank, sample_rate: u32) -> Result<Self> {
+        let clamped_sr = clamp_sample_rate(sample_rate as f32);
+        let default_bank = bank.default_preset.bank.clamp(0, 127) as u8;
+        let default_program = bank.default_preset.program.clamp(0, 127) as u8;
+        let mut inst = Self {
+            synth: build_synth(&bank.font, clamped_sr, 1.0)?,
+            bank,
+            sample_rate: clamped_sr,
+            master_gain: 1.0,
+            channel_bank: [default_bank; 16],
+            channel_program: [default_program; 16],
+            channel_volume: [100; 16],
+            sustain: [false; 16],
+            left: vec![0.0; SCRATCH_FRAMES],
+            right: vec![0.0; SCRATCH_FRAMES],
+        };
+        inst.apply_channel_state();
+        Ok(inst)
+    }
+
+    /// Adjust the overall output level multiplier (default `1.0`).
+    pub fn set_master_gain(&mut self, gain: f32) {
+        self.master_gain = gain.clamp(0.0, 4.0);
+        self.synth
+            .set_master_volume(BASE_MASTER_VOLUME * self.master_gain);
+    }
+
+    /// Select a SoundFont bank and program on `channel` (0..=15).
+    pub fn select_preset(&mut self, channel: u8, bank: u8, program: u8) {
+        let ch = (channel & 15) as usize;
+        let bank = bank & 127;
+        let program = program & 127;
+        self.channel_bank[ch] = bank;
+        self.channel_program[ch] = program;
+        self.synth
+            .process_midi_message(ch as i32, 0xB0, CC_BANK_SELECT_MSB as i32, bank as i32);
+        self.synth
+            .process_midi_message(ch as i32, 0xC0, program as i32, 0);
+    }
+
+    /// The shared SoundFont bank backing this instrument.
+    pub fn bank(&self) -> &SoundFontBank {
+        &self.bank
+    }
+
+    fn apply_channel_state(&mut self) {
+        self.synth
+            .set_master_volume(BASE_MASTER_VOLUME * self.master_gain);
+        for ch in 0..16 {
+            // Preserve GM drums on channel 9 only when the SoundFont actually
+            // contains a percussion bank (bank >= 128).
+            let select_default =
+                ch != Synthesizer::PERCUSSION_CHANNEL || !self.bank.has_percussion_bank;
+            if select_default {
+                self.synth.process_midi_message(
+                    ch as i32,
+                    0xB0,
+                    CC_BANK_SELECT_MSB as i32,
+                    self.channel_bank[ch] as i32,
+                );
+                self.synth.process_midi_message(
+                    ch as i32,
+                    0xC0,
+                    self.channel_program[ch] as i32,
+                    0,
+                );
+            }
+            self.synth.process_midi_message(
+                ch as i32,
+                0xB0,
+                CC_VOLUME as i32,
+                self.channel_volume[ch] as i32,
+            );
+            self.synth.process_midi_message(
+                ch as i32,
+                0xB0,
+                CC_SUSTAIN as i32,
+                if self.sustain[ch] { 127 } else { 0 },
+            );
+        }
+    }
+}
+
+impl Instrument for SoundFontInstrument {
+    fn note_on(&mut self, channel: u8, key: u8, velocity: u8) {
+        self.synth.note_on(
+            (channel & 15) as i32,
+            (key & 127) as i32,
+            (velocity & 127) as i32,
+        );
+    }
+
+    fn note_off(&mut self, channel: u8, key: u8) {
+        self.synth
+            .note_off((channel & 15) as i32, (key & 127) as i32);
+    }
+
+    fn all_notes_off(&mut self) {
+        // Clear CC 64 hold pedal on every channel before releasing voices so
+        // sustained notes cannot hang after transport stop/seek.
+        for ch in 0..16 {
+            self.sustain[ch] = false;
+            self.synth
+                .process_midi_message(ch as i32, 0xB0, CC_SUSTAIN as i32, 0);
+        }
+        self.synth.note_off_all(false);
+    }
+
+    fn set_sustain(&mut self, channel: u8, down: bool) {
+        self.control_change(channel, CC_SUSTAIN, if down { 127 } else { 0 });
+    }
+
+    fn control_change(&mut self, channel: u8, controller: u8, value: u8) {
+        let ch = (channel & 15) as usize;
+        let cc = controller & 127;
+        let val = value & 127;
+        match cc {
+            CC_BANK_SELECT_MSB => self.channel_bank[ch] = val,
+            CC_VOLUME => self.channel_volume[ch] = val,
+            CC_SUSTAIN => self.sustain[ch] = val >= 64,
+            _ => {}
+        }
+        self.synth
+            .process_midi_message(ch as i32, 0xB0, cc as i32, val as i32);
+    }
+
+    fn process(&mut self, out: &mut [f32], frames: usize) {
+        let total = frames.min(out.len() / 2);
+        let mut done = 0;
+        while done < total {
+            let chunk = (total - done).min(SCRATCH_FRAMES);
+            let left = &mut self.left[..chunk];
+            let right = &mut self.right[..chunk];
+            self.synth.render(left, right);
+            let dst = &mut out[done * 2..(done + chunk) * 2];
+            for i in 0..chunk {
+                let l = left[i];
+                let r = right[i];
+                dst[i * 2] = if l.is_finite() { l } else { 0.0 };
+                dst[i * 2 + 1] = if r.is_finite() { r } else { 0.0 };
+            }
+            done += chunk;
+        }
+    }
+
+    fn latency_samples(&self) -> u32 {
+        0
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: f32) {
+        let sr = clamp_sample_rate(sample_rate);
+        if sr == self.sample_rate {
+            return;
+        }
+        if let Ok(synth) = build_synth(&self.bank.font, sr, self.master_gain) {
+            self.synth = synth;
+            self.sample_rate = sr;
+            self.apply_channel_state();
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.bank.name()
+    }
+}
+
+fn clamp_sample_rate(sample_rate: f32) -> i32 {
+    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return crate::SAMPLE_RATE as i32;
+    }
+    (sample_rate.round() as i32).clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE)
+}
+
+fn build_synth(font: &Arc<SoundFont>, sample_rate: i32, master_gain: f32) -> Result<Synthesizer> {
+    let mut settings = SynthesizerSettings::new(sample_rate);
+    settings.maximum_polyphony = MAX_POLYPHONY;
+    settings.enable_reverb_and_chorus = true;
+    let mut synth = Synthesizer::new(font, &settings)
+        .map_err(|e| anyhow::anyhow!("could not initialize SoundFont synth: {e}"))?;
+    synth.set_master_volume(BASE_MASTER_VOLUME * master_gain);
+    Ok(synth)
+}
+
+/// Ordered list of directories Surf searches for `.sf2` SoundFonts.
+pub fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: PathBuf| {
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            dirs.push(p);
+        }
+    };
+
+    if let Some(extra) = std::env::var_os(EXTRA_DIRS_ENV) {
+        for path in std::env::split_paths(&extra) {
+            if !path.as_os_str().is_empty() {
+                push(path);
+            }
+        }
+    }
+
+    push(surf_platform::soundfonts_dir());
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        push(parent.join("soundfonts"));
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        push(cwd.join("assets").join("soundfonts"));
+    }
+
+    dirs
+}
+
+/// Walk all standard SoundFont directories and return discovered `.sf2` files.
+pub fn scan_soundfonts() -> Vec<SoundFontEntry> {
+    scan_dirs(&search_dirs())
+}
+
+/// Walk a single directory for `.sf2` files (up to [`MAX_SCAN_DEPTH`] deep).
+pub fn scan_folder(dir: &Path) -> Vec<SoundFontEntry> {
+    scan_dirs(&[dir.to_path_buf()])
+}
+
+/// Walk the given directories for `.sf2` files, deduplicated by canonical path.
+pub fn scan_dirs(dirs: &[PathBuf]) -> Vec<SoundFontEntry> {
+    let mut entries = Vec::new();
+    let mut seen_files = HashSet::new();
+    let mut seen_dirs = HashSet::new();
+    for dir in dirs {
+        walk_dir(dir, 0, &mut seen_dirs, &mut seen_files, &mut entries);
+    }
+    entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    entries
+}
+
+fn walk_dir(
+    dir: &Path,
+    depth: usize,
+    seen_dirs: &mut HashSet<PathBuf>,
+    seen_files: &mut HashSet<PathBuf>,
+    out: &mut Vec<SoundFontEntry>,
+) {
+    if depth > MAX_SCAN_DEPTH || !dir.is_dir() {
+        return;
+    }
+    let dir_key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !seen_dirs.insert(dir_key) {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            walk_dir(&path, depth + 1, seen_dirs, seen_files, out);
+        } else if meta.is_file() && is_soundfont_path(&path) {
+            let abs = std::path::absolute(&path).unwrap_or(path);
+            let file_key = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+            if seen_files.insert(file_key) {
+                out.push(SoundFontEntry {
+                    name: display_name_for_path(&abs),
+                    size_bytes: meta.len(),
+                    path: abs,
+                });
+            }
+        }
+    }
+}
+
+/// Pick the default sampled piano `.sf2` path, respecting [`DEFAULT_SOUNDFONT_ENV`].
+///
+/// Returns `None` when the user opted out via `SURF_DEFAULT_SOUNDFONT=builtin`
+/// (or `synth` / `none` / `off`), or when no SoundFont is installed.
+pub fn default_soundfont_path(scanned: &[SoundFontEntry]) -> Option<PathBuf> {
+    let env_override = std::env::var(DEFAULT_SOUNDFONT_ENV).ok();
+    default_soundfont_path_with_override(scanned, env_override.as_deref())
+}
+
+fn default_soundfont_path_with_override(
+    scanned: &[SoundFontEntry],
+    env_override: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("builtin")
+            || trimmed.eq_ignore_ascii_case("synth")
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+
+    const PIANO_HINTS: &[&str] = &[
+        "piano",
+        "grand",
+        "upright",
+        "salamander",
+        "steinway",
+        "yamaha",
+        "kawai",
+        "bosendorfer",
+    ];
+    if let Some(entry) = scanned.iter().find(|e| {
+        let lower = e.name.to_ascii_lowercase();
+        PIANO_HINTS.iter().any(|hint| lower.contains(hint))
+    }) {
+        return Some(entry.path.clone());
+    }
+    scanned.first().map(|e| e.path.clone())
+}
+
+fn display_name_for_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Construct a minimal spec-compliant SoundFont 2.01 file in memory containing
+/// a looped 440 Hz sine wave (root key 69 / A4) under Bank 0 Program 0.
+///
+/// Used by unit tests, integration tests, and `--self-check` so CI verifies
+/// real `rustysynth` loading, sustain pedal handling, and offline WAV export
+/// without committing multi-megabyte binary SoundFonts to Git.
+#[doc(hidden)]
+pub fn synthetic_test_sf2() -> Vec<u8> {
+    fn push_chunk(dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        dst.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            dst.push(0);
+        }
+    }
+
+    fn push_list(dst: &mut Vec<u8>, form: &[u8; 4], body: &[u8]) {
+        let mut payload = Vec::with_capacity(4 + body.len());
+        payload.extend_from_slice(form);
+        payload.extend_from_slice(body);
+        push_chunk(dst, b"LIST", &payload);
+    }
+
+    fn fixed20(s: &str) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(19);
+        out[..n].copy_from_slice(&bytes[..n]);
+        out
+    }
+
+    fn push_gen(dst: &mut Vec<u8>, oper: u16, amount: i16) {
+        dst.extend_from_slice(&oper.to_le_bytes());
+        dst.extend_from_slice(&amount.to_le_bytes());
+    }
+
+    // 1. INFO list
+    let mut info = Vec::new();
+    push_chunk(&mut info, b"ifil", &[2, 0, 1, 0]); // SF2 version 2.01
+    push_chunk(&mut info, b"isng", b"EMU8000\0");
+    push_chunk(&mut info, b"INAM", b"Surf Test Piano\0");
+
+    // 2. sdta list: 109-sample single cycle (~440.37 Hz at 48 kHz) repeated for
+    // clean interpolation plus 46 trailing zero samples per SF2 spec.
+    const SAMPLE_RATE: u32 = 48_000;
+    const CYCLE: usize = 109;
+    const LOOP_START: u32 = 8;
+    const LOOP_END: u32 = (8 + CYCLE) as u32;
+    const DATA_END: u32 = (16 + CYCLE * 2) as u32;
+    const TOTAL_SAMPLES: usize = DATA_END as usize + 46;
+
+    let mut smpl = Vec::with_capacity(TOTAL_SAMPLES * 2);
+    for i in 0..TOTAL_SAMPLES {
+        let s = if (i as u32) < DATA_END {
+            let phase = (i as f64 / CYCLE as f64) * std::f64::consts::TAU;
+            (phase.sin() * 24_000.0).round() as i16
+        } else {
+            0i16
+        };
+        smpl.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut sdta = Vec::new();
+    push_chunk(&mut sdta, b"smpl", &smpl);
+
+    // 3. pdta list
+    let mut pdta = Vec::new();
+
+    // phdr: 1 preset + terminal EOP (38 bytes each)
+    let mut phdr = Vec::with_capacity(38 * 2);
+    phdr.extend_from_slice(&fixed20("Test Piano"));
+    phdr.extend_from_slice(&0u16.to_le_bytes()); // preset = 0
+    phdr.extend_from_slice(&0u16.to_le_bytes()); // bank = 0
+    phdr.extend_from_slice(&0u16.to_le_bytes()); // preset_bag_ndx = 0
+    phdr.extend_from_slice(&0u32.to_le_bytes()); // library
+    phdr.extend_from_slice(&0u32.to_le_bytes()); // genre
+    phdr.extend_from_slice(&0u32.to_le_bytes()); // morphology
+    // Terminal EOP
+    phdr.extend_from_slice(&fixed20("EOP"));
+    phdr.extend_from_slice(&0u16.to_le_bytes());
+    phdr.extend_from_slice(&0u16.to_le_bytes());
+    phdr.extend_from_slice(&1u16.to_le_bytes()); // preset_bag_ndx = 1
+    phdr.extend_from_slice(&0u32.to_le_bytes());
+    phdr.extend_from_slice(&0u32.to_le_bytes());
+    phdr.extend_from_slice(&0u32.to_le_bytes());
+    push_chunk(&mut pdta, b"phdr", &phdr);
+
+    // pbag: 1 zone + terminal (4 bytes each)
+    let mut pbag = Vec::with_capacity(8);
+    pbag.extend_from_slice(&0u16.to_le_bytes()); // gen_ndx = 0
+    pbag.extend_from_slice(&0u16.to_le_bytes()); // mod_ndx = 0
+    pbag.extend_from_slice(&1u16.to_le_bytes()); // terminal gen_ndx = 1
+    pbag.extend_from_slice(&0u16.to_le_bytes());
+    push_chunk(&mut pdta, b"pbag", &pbag);
+
+    // pmod: terminal only (10 zero bytes)
+    push_chunk(&mut pdta, b"pmod", &[0u8; 10]);
+
+    // pgen: 1 generator (instrument = 0) + terminal (4 bytes each)
+    let mut pgen = Vec::with_capacity(8);
+    push_gen(&mut pgen, 41, 0); // oper 41 = instrument
+    push_gen(&mut pgen, 0, 0); // terminal
+    push_chunk(&mut pdta, b"pgen", &pgen);
+
+    // inst: 1 instrument + terminal EOI (22 bytes each)
+    let mut inst = Vec::with_capacity(44);
+    inst.extend_from_slice(&fixed20("Test Piano Inst"));
+    inst.extend_from_slice(&0u16.to_le_bytes()); // inst_bag_ndx = 0
+    inst.extend_from_slice(&fixed20("EOI"));
+    inst.extend_from_slice(&1u16.to_le_bytes()); // terminal inst_bag_ndx = 1
+    push_chunk(&mut pdta, b"inst", &inst);
+
+    // ibag: 1 zone + terminal (4 bytes each)
+    let mut ibag = Vec::with_capacity(8);
+    ibag.extend_from_slice(&0u16.to_le_bytes()); // gen_ndx = 0
+    ibag.extend_from_slice(&0u16.to_le_bytes()); // mod_ndx = 0
+    ibag.extend_from_slice(&3u16.to_le_bytes()); // terminal gen_ndx = 3
+    ibag.extend_from_slice(&0u16.to_le_bytes());
+    push_chunk(&mut pdta, b"ibag", &ibag);
+
+    // imod: terminal only (10 zero bytes)
+    push_chunk(&mut pdta, b"imod", &[0u8; 10]);
+
+    // igen: releaseVolEnv (~60ms = -4800 timecents), sampleModes = 1 (loop),
+    // sampleID = 0, plus terminal (4 bytes each)
+    let mut igen = Vec::with_capacity(16);
+    push_gen(&mut igen, 38, -4800); // oper 38 = releaseVolEnv (~62 ms)
+    push_gen(&mut igen, 54, 1); // oper 54 = sampleModes (1 = loop continuously)
+    push_gen(&mut igen, 53, 0); // oper 53 = sampleID = 0 (must be last in zone)
+    push_gen(&mut igen, 0, 0); // terminal
+    push_chunk(&mut pdta, b"igen", &igen);
+
+    // shdr: 1 sample + terminal EOS (46 bytes each)
+    let mut shdr = Vec::with_capacity(92);
+    shdr.extend_from_slice(&fixed20("SineA4"));
+    shdr.extend_from_slice(&0u32.to_le_bytes()); // start
+    shdr.extend_from_slice(&DATA_END.to_le_bytes()); // end
+    shdr.extend_from_slice(&LOOP_START.to_le_bytes()); // start_loop
+    shdr.extend_from_slice(&LOOP_END.to_le_bytes()); // end_loop
+    shdr.extend_from_slice(&SAMPLE_RATE.to_le_bytes()); // sample_rate
+    shdr.push(69); // original_pitch = A4
+    shdr.push(0); // pitch_correction
+    shdr.extend_from_slice(&0u16.to_le_bytes()); // sample_link
+    shdr.extend_from_slice(&1u16.to_le_bytes()); // sample_type = monoSample
+    // Terminal EOS
+    shdr.extend_from_slice(&fixed20("EOS"));
+    shdr.extend_from_slice(&[0u8; 26]);
+    push_chunk(&mut pdta, b"shdr", &shdr);
+
+    // Assemble RIFF sfbk
+    let mut body = Vec::new();
+    body.extend_from_slice(b"sfbk");
+    push_list(&mut body, b"INFO", &info);
+    push_list(&mut body, b"sdta", &sdta);
+    push_list(&mut body, b"pdta", &pdta);
+
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{RenderOptions, render_with_instrument};
+    use surf_core::song::{TimedControl, TimedNote, Timeline};
+
+    fn test_bank() -> SoundFontBank {
+        SoundFontBank::from_bytes("Test Piano", &synthetic_test_sf2())
+            .expect("synthetic SF2 should parse")
+    }
+
+    fn rms(buf: &[f32]) -> f32 {
+        if buf.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = buf.iter().map(|s| s * s).sum();
+        (sum / buf.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn parses_synthetic_sf2_and_renders_audio() {
+        let bank = test_bank();
+        assert_eq!(bank.name(), "Test Piano");
+        assert_eq!(bank.bank_name(), "Surf Test Piano");
+        assert_eq!(bank.default_preset().bank, 0);
+        assert_eq!(bank.default_preset().program, 0);
+        assert_eq!(bank.presets().len(), 1);
+
+        let mut inst = bank.instantiate(48_000).unwrap();
+        inst.note_on(0, 60, 100);
+        let mut buf = vec![0.0f32; 4800 * 2];
+        inst.process(&mut buf, 4800);
+        assert!(rms(&buf) > 1e-3, "expected audible SoundFont output");
+        assert!(buf.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn sustain_pedal_holds_released_note_until_pedal_up() {
+        let mut inst = test_bank().instantiate(48_000).unwrap();
+        let mut buf = vec![0.0f32; 4800 * 2];
+
+        inst.set_sustain(0, true);
+        inst.note_on(0, 64, 100);
+        inst.process(&mut buf, 1200);
+        inst.note_off(0, 64);
+
+        // Wait 400 ms (well beyond the 62 ms release time) with pedal held.
+        for _ in 0..4 {
+            inst.process(&mut buf, 4800);
+        }
+        assert!(
+            rms(&buf) > 1e-3,
+            "note should keep sustaining while CC 64 is held"
+        );
+
+        // Lift pedal and wait for release + reverb tail to fade.
+        inst.set_sustain(0, false);
+        let mut quiet = vec![0.0f32; 4800 * 2];
+        for _ in 0..15 {
+            inst.process(&mut quiet, 4800);
+        }
+        assert!(
+            rms(&quiet) < 1e-3,
+            "note should decay after CC 64 pedal lifts (rms={})",
+            rms(&quiet)
+        );
+    }
+
+    #[test]
+    fn all_notes_off_releases_sustained_voices() {
+        let mut inst = test_bank().instantiate(48_000).unwrap();
+        let mut buf = vec![0.0f32; 4800 * 2];
+
+        inst.set_sustain(0, true);
+        inst.note_on(0, 60, 100);
+        inst.process(&mut buf, 1200);
+        inst.note_off(0, 60);
+        inst.all_notes_off();
+
+        for _ in 0..15 {
+            inst.process(&mut buf, 4800);
+        }
+        assert!(
+            rms(&buf) < 1e-3,
+            "all_notes_off must clear sustain and release voices (rms={})",
+            rms(&buf)
+        );
+    }
+
+    #[test]
+    fn sample_rate_change_preserves_state_and_renders() {
+        let mut inst = test_bank().instantiate(48_000).unwrap();
+        inst.control_change(0, CC_VOLUME, 120);
+        inst.set_sample_rate(44_100.0);
+        inst.note_on(0, 69, 100);
+        let mut buf = vec![0.0f32; 4410 * 2];
+        inst.process(&mut buf, 4410);
+        assert!(rms(&buf) > 1e-3);
+    }
+
+    #[test]
+    fn invalid_sf2_bytes_return_error() {
+        let err = SoundFontBank::from_bytes("broken", b"not a riff file").unwrap_err();
+        assert!(err.to_string().contains("invalid SoundFont"));
+    }
+
+    #[test]
+    fn offline_wav_render_with_soundfont_and_sustain() {
+        let mut inst = test_bank().instantiate(48_000).unwrap();
+        let timeline = Timeline {
+            notes: vec![TimedNote {
+                key: 60,
+                velocity: 100,
+                start: 0.0,
+                end: 0.1,
+                track: 0,
+                track_id: 1,
+                channel: 0,
+            }],
+            controls: vec![
+                TimedControl {
+                    time: 0.0,
+                    controller: CC_SUSTAIN,
+                    value: 127,
+                    track: 0,
+                    track_id: 1,
+                    channel: 0,
+                },
+                TimedControl {
+                    time: 0.5,
+                    controller: CC_SUSTAIN,
+                    value: 0,
+                    track: 0,
+                    track_id: 1,
+                    channel: 0,
+                },
+            ],
+            duration: 0.6,
+        };
+        let path =
+            std::env::temp_dir().join(format!("surf-sf2-render-test-{}.wav", std::process::id()));
+        let stats = render_with_instrument(
+            &timeline,
+            &mut inst,
+            &path,
+            &RenderOptions {
+                sample_rate: 48_000,
+                tail_secs: 0.4,
+                gain: 1.0,
+            },
+        )
+        .unwrap();
+        assert!(stats.peak > 0.01);
+        assert!(stats.frames >= 48_000);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn scan_and_default_selection_prefers_piano_names() {
+        let root = std::env::temp_dir().join(format!("surf-sf2-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("pianos");
+        std::fs::create_dir_all(&sub).unwrap();
+        let bytes = synthetic_test_sf2();
+        let strings_sf2 = root.join("AcousticStrings.sf2");
+        let piano_sf2 = sub.join("UprightPianoKW.SF2");
+        let ignored = root.join("readme.txt");
+        std::fs::write(&strings_sf2, &bytes).unwrap();
+        std::fs::write(&piano_sf2, &bytes).unwrap();
+        std::fs::write(&ignored, b"hello").unwrap();
+
+        let scanned = scan_folder(&root);
+        assert_eq!(scanned.len(), 2);
+        assert_eq!(scanned[0].name, "AcousticStrings");
+        assert_eq!(scanned[1].name, "UprightPianoKW");
+
+        let chosen = default_soundfont_path_with_override(&scanned, None).unwrap();
+        assert_eq!(chosen, piano_sf2);
+        assert!(default_soundfont_path_with_override(&scanned, Some("builtin")).is_none());
+        assert_eq!(
+            default_soundfont_path_with_override(&scanned, Some("/custom/grand.sf2")),
+            Some(PathBuf::from("/custom/grand.sf2"))
+        );
+
+        let loaded = SoundFontBank::load(&piano_sf2).unwrap();
+        assert_eq!(loaded.name(), "UprightPianoKW");
+        assert_eq!(loaded.path(), Some(piano_sf2.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

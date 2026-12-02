@@ -21,8 +21,11 @@ use crate::plugin_host::HostHandle;
 /// What an engine slot holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// A built-in piano for one track.
+    /// A built-in piano (or default sampled piano) for one track.
     Piano(Id),
+    /// A SoundFont (`.sf2`) instrument for one track; shares its parsed sample
+    /// bank in memory while keeping a dedicated engine slot and fader gain.
+    SoundFont(Id, PathBuf),
     /// A plugin host, shared by every track that names this plugin.
     Plugin(PathBuf),
 }
@@ -93,10 +96,16 @@ impl Rack {
     }
 }
 
-/// What a track should play, given the plugins that failed.
+/// What a track should play, given the plugins or SoundFonts that failed.
 pub fn wanted(track: &Track, failed: &HashSet<PathBuf>) -> Source {
     match &track.instrument {
-        Some(path) if !failed.contains(path) => Source::Plugin(path.clone()),
+        Some(path) if !failed.contains(path) => {
+            if surf_audio::is_soundfont_path(path) {
+                Source::SoundFont(track.id, path.clone())
+            } else {
+                Source::Plugin(path.clone())
+            }
+        }
         _ => Source::Piano(track.id),
     }
 }
@@ -280,5 +289,32 @@ mod tests {
         );
         assert_eq!(plan.routes[1].slot, 0, "no slot of its own: the spare");
         assert!(plan.gains.contains(&(0, 1.0)));
+    }
+
+    #[test]
+    fn soundfont_tracks_get_dedicated_slots_and_gains_without_cc7() {
+        let sf2 = PathBuf::from("/soundfonts/UprightPiano.sf2");
+        let mut p = project(2);
+        p.tracks[0].instrument = Some(sf2.clone());
+        p.tracks[0].volume = 0.8;
+        p.tracks[1].instrument = Some(sf2.clone());
+        p.tracks[1].volume = 0.4;
+        let mut slots = vec![None; MAX_SLOTS];
+        slots[1] = Some(Source::SoundFont(p.tracks[0].id, sf2.clone()));
+        slots[2] = Some(Source::SoundFont(p.tracks[1].id, sf2));
+        let plan = plan(&p, &slots, &HashSet::new());
+        assert_eq!(plan.routes[0].slot, 1);
+        assert_eq!(plan.routes[1].slot, 2);
+        assert_eq!(plan.gains, vec![(1, 0.8), (2, 0.4)]);
+        assert!(plan.cc7.is_empty());
+    }
+
+    #[test]
+    fn failed_soundfont_falls_back_to_track_piano() {
+        let sf2 = PathBuf::from("/soundfonts/Missing.sf2");
+        let mut p = project(1);
+        p.tracks[0].instrument = Some(sf2.clone());
+        let failed: HashSet<PathBuf> = [sf2].into();
+        assert_eq!(wanted(&p.tracks[0], &failed), Source::Piano(p.tracks[0].id));
     }
 }

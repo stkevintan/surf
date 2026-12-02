@@ -23,8 +23,9 @@ pub fn track_color(t: &surf_core::project::Track) -> Rgba {
     color::TRACKS[t.color % color::TRACKS.len()]
 }
 
-/// What a track plays: its plugin's name, or the built-in piano. A plugin
-/// that would not load says so, since its track falls back to the piano.
+/// What a track plays: its plugin or SoundFont name, or Surf Piano. An
+/// instrument that would not load says so, since its track falls back to the
+/// piano.
 pub fn instrument_name(s: &Session, track: &surf_core::project::Track) -> String {
     match &track.instrument {
         None => "Surf Piano".to_string(),
@@ -33,6 +34,7 @@ pub fn instrument_name(s: &Session, track: &surf_core::project::Track) -> String
                 .rack
                 .host(path)
                 .map(|h| h.name.clone())
+                .or_else(|| s.soundfont_name(path).map(str::to_string))
                 .unwrap_or_else(|| {
                     path.file_stem()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -40,7 +42,7 @@ pub fn instrument_name(s: &Session, track: &surf_core::project::Track) -> String
                 });
             if s.rack.failed.contains(path) {
                 format!("{name} (offline)")
-            } else if s.is_loading_plugin(path) {
+            } else if s.is_loading_instrument(path) {
                 format!("{name} (loading…)")
             } else {
                 name
