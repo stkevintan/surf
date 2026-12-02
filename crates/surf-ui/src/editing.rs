@@ -74,6 +74,25 @@ impl Snap {
     }
 }
 
+/// Which bottom automation lane the Piano Roll shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RollLane {
+    #[default]
+    Velocity,
+    Sustain,
+}
+
+impl RollLane {
+    pub const ALL: [RollLane; 2] = [RollLane::Velocity, RollLane::Sustain];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RollLane::Velocity => "Velocity",
+            RollLane::Sustain => "Sustain",
+        }
+    }
+}
+
 /// What the user has selected and where they are working.
 pub struct Editing {
     pub focus: Focus,
@@ -82,6 +101,9 @@ pub struct Editing {
     /// The region the Piano Roll and Event List show.
     pub edit_region: Option<Id>,
     pub notes: BTreeSet<Id>,
+    /// Selected control events in the Piano Roll automation lane.
+    pub controls: BTreeSet<Id>,
+    pub roll_lane: RollLane,
     pub tracks_tool: Tool,
     pub roll_tool: Tool,
     pub tracks_snap: Snap,
@@ -113,6 +135,8 @@ impl Default for Editing {
             regions: BTreeSet::new(),
             edit_region: None,
             notes: BTreeSet::new(),
+            controls: BTreeSet::new(),
+            roll_lane: RollLane::Velocity,
             tracks_tool: Tool::Pointer,
             roll_tool: Tool::Pointer,
             tracks_snap: Snap::Beat,
@@ -141,11 +165,14 @@ impl Editing {
                 .or_else(|| p.tracks.iter().find_map(|t| t.regions.first()))
                 .map(|r| r.id);
             self.notes.clear();
+            self.controls.clear();
         }
         if let Some((_, r)) = self.edit_region.and_then(|id| p.find_region(id)) {
             self.notes.retain(|n| r.note(*n).is_some());
+            self.controls.retain(|c| r.control(*c).is_some());
         } else {
             self.notes.clear();
+            self.controls.clear();
         }
     }
 
@@ -169,6 +196,7 @@ impl Editing {
         if self.edit_region != Some(region) {
             self.edit_region = Some(region);
             self.notes.clear();
+            self.controls.clear();
         }
     }
 
@@ -208,12 +236,17 @@ fn removal(e: &Editing) -> Option<(String, Edit)> {
     match e.focus {
         Focus::Roll => {
             let region = e.edit_region?;
-            if e.notes.is_empty() {
-                return None;
+            if !e.notes.is_empty() {
+                let notes: Vec<Id> = e.notes.iter().copied().collect();
+                let label = plural("Delete Note", notes.len());
+                Some((label, Edit::DeleteNotes { region, notes }))
+            } else if e.roll_lane == RollLane::Sustain && !e.controls.is_empty() {
+                let controls: Vec<Id> = e.controls.iter().copied().collect();
+                let label = plural("Delete Sustain", controls.len());
+                Some((label, Edit::DeleteControls { region, controls }))
+            } else {
+                None
             }
-            let notes: Vec<Id> = e.notes.iter().copied().collect();
-            let label = plural("Delete Note", notes.len());
-            Some((label, Edit::DeleteNotes { region, notes }))
         }
         Focus::Tracks => {
             if e.regions.is_empty() {
@@ -232,7 +265,10 @@ fn removal(e: &Editing) -> Option<(String, Edit)> {
 
 fn clear_selection(s: &Session, e: &mut Editing) {
     match e.focus {
-        Focus::Roll => e.notes.clear(),
+        Focus::Roll => {
+            e.notes.clear();
+            e.controls.clear();
+        }
         Focus::Tracks => e.regions.clear(),
     }
     e.reconcile(&s.project);
@@ -241,6 +277,7 @@ fn clear_selection(s: &Session, e: &mut Editing) {
 pub fn select_all(s: &Session, e: &mut Editing) {
     match e.focus {
         Focus::Roll => {
+            e.controls.clear();
             if let Some((_, r)) = e.edit_region(&s.project) {
                 e.notes = r.notes.iter().map(|n| n.id).collect();
             }
@@ -370,6 +407,7 @@ pub fn paste(s: &mut Session, e: &mut Editing) {
             s.apply("Paste", Edit::Batch(edits));
             e.focus = Focus::Roll;
             e.notes = ids;
+            e.controls.clear();
         }
         Some(Clipboard::Regions(regions)) => {
             let p = &mut s.project;
@@ -391,6 +429,9 @@ pub fn paste(s: &mut Session, e: &mut Editing) {
                 for n in &mut r.notes {
                     n.id = p.alloc();
                 }
+                for c in &mut r.controls {
+                    c.id = p.alloc();
+                }
                 ids.push(r.id);
                 edits.push(Edit::InsertRegion {
                     track: p.tracks[target].id,
@@ -404,6 +445,7 @@ pub fn paste(s: &mut Session, e: &mut Editing) {
             if let Some(first) = ids.first() {
                 e.edit_region = Some(*first);
                 e.notes.clear();
+                e.controls.clear();
             }
         }
     }
@@ -483,42 +525,61 @@ pub fn split_at_playhead(s: &mut Session, e: &mut Editing) {
     } else {
         e.regions.iter().copied().collect()
     };
+    let mut blocked_by_controls = false;
     for id in candidates {
-        let Some((_, r)) = s.project.find_region(id) else {
+        let Some((t, r)) = s.project.find_region(id) else {
             continue;
         };
         if at <= r.start || at >= r.end() {
             continue;
         }
+        if !surf_core::edit::can_split_region(&s.project, id, at) {
+            blocked_by_controls = true;
+            continue;
+        }
         let cut = at - r.start;
         let moving = r.notes.iter().filter(|n| n.start >= cut).count();
+        let moving_controls = surf_core::edit::split_control_count(t, r, cut);
         let new_region = s.project.alloc();
         let new_notes = (0..moving).map(|_| s.project.alloc()).collect();
+        let new_controls = (0..moving_controls).map(|_| s.project.alloc()).collect();
         edits.push(Edit::SplitRegion {
             region: id,
             at,
             new_region,
             new_notes,
+            new_controls,
         });
     }
     if edits.is_empty() {
-        s.status = "Put the playhead inside a region to split it".to_string();
+        s.status = if blocked_by_controls {
+            "Cannot split region where overlapping controls would change playback".to_string()
+        } else {
+            "Put the playhead inside a region to split it".to_string()
+        };
         return;
     }
     s.apply("Split Region", Edit::Batch(edits));
 }
 
 pub fn split_region_at(s: &mut Session, e: &mut Editing, region: Id, at: u64) {
-    let Some((_, r)) = s.project.find_region(region) else {
+    let Some((t, r)) = s.project.find_region(region) else {
         return;
     };
     if at <= r.start || at >= r.end() {
         return;
     }
+    if !surf_core::edit::can_split_region(&s.project, region, at) {
+        s.status =
+            "Cannot split region where overlapping controls would change playback".to_string();
+        return;
+    }
     let cut = at - r.start;
     let moving = r.notes.iter().filter(|n| n.start >= cut).count();
+    let moving_controls = surf_core::edit::split_control_count(t, r, cut);
     let new_region = s.project.alloc();
     let new_notes = (0..moving).map(|_| s.project.alloc()).collect();
+    let new_controls = (0..moving_controls).map(|_| s.project.alloc()).collect();
     s.apply(
         "Split Region",
         Edit::SplitRegion {
@@ -526,6 +587,7 @@ pub fn split_region_at(s: &mut Session, e: &mut Editing, region: Id, at: u64) {
             at,
             new_region,
             new_notes,
+            new_controls,
         },
     );
     e.regions = [region, new_region].into();
@@ -542,14 +604,29 @@ pub fn join(s: &mut Session, e: &mut Editing) {
         s.status = "Select two or more regions on one track to join".to_string();
         return;
     }
+    if !surf_core::edit::can_join_regions(&s.project, &ids) {
+        s.status =
+            "Cannot join regions: an unselected overlapping region shares control events at the same tick"
+                .to_string();
+        return;
+    }
     let first = ids
         .iter()
         .min_by_key(|r| s.project.find_region(**r).map(|(_, r)| r.start))
         .copied();
-    s.apply("Join Regions", Edit::JoinRegions { regions: ids });
+    let needed = surf_core::edit::join_control_count(&s.project, &ids);
+    let new_controls: Vec<Id> = (0..needed).map(|_| s.project.alloc()).collect();
+    s.apply(
+        "Join Regions",
+        Edit::JoinRegions {
+            regions: ids,
+            new_controls,
+        },
+    );
     e.regions = first.into_iter().collect();
     e.edit_region = first;
     e.notes.clear();
+    e.controls.clear();
 }
 
 pub fn new_track(s: &mut Session, e: &mut Editing) {
@@ -630,6 +707,7 @@ pub fn create_region(s: &mut Session, e: &mut Editing, track: Id, tick: u64) {
         start,
         len: bar,
         notes: Vec::new(),
+        controls: Vec::new(),
     };
     s.apply(
         "Create Region",
@@ -661,6 +739,7 @@ pub fn create_note(s: &mut Session, e: &mut Editing, start: u64, key: u8, len: u
         },
     );
     e.notes = [id].into();
+    e.controls.clear();
     Some(id)
 }
 

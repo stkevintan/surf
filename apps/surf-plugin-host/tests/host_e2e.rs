@@ -377,3 +377,78 @@ fn production_load_never_activates_test_backend() {
         "expected helper to reject .surf-test as an invalid real plugin, got: {err}"
     );
 }
+
+#[test]
+fn timed_sustain_controls_extend_offline_plugin_render() {
+    use surf_plugin::protocol::RenderControl;
+
+    let dir = TestDir::new("cc64-render");
+    let plugin = dir.write_plugin("piano", "{}");
+    let mut client = VstClient::load_test(&plugin, SAMPLE_RATE, None).expect("load helper");
+
+    let notes = vec![RenderNote {
+        key: 60,
+        velocity: 110,
+        channel: 0,
+        start: 0.0,
+        end: 0.1,
+    }];
+    let dry_wav = dir.path().join("dry.wav");
+    let ped_wav = dir.path().join("pedaled.wav");
+    client
+        .render_with_controls(
+            &dry_wav,
+            notes.clone(),
+            Vec::new(),
+            0.2,
+            SAMPLE_RATE,
+            1.8,
+            Vec::new(),
+        )
+        .expect("render dry");
+    client
+        .render_with_controls(
+            &ped_wav,
+            notes,
+            vec![
+                RenderControl {
+                    channel: 0,
+                    controller: 64,
+                    value: 127,
+                    time: 0.0,
+                },
+                RenderControl {
+                    channel: 0,
+                    controller: 64,
+                    value: 0,
+                    time: 1.8,
+                },
+            ],
+            1.8,
+            SAMPLE_RATE,
+            0.2,
+            Vec::new(),
+        )
+        .expect("render sustained");
+
+    let peak_around_1_4s = |path: &std::path::Path| {
+        let mut reader = hound::WavReader::open(path).expect("open wav");
+        let samples: Vec<i32> = reader.samples::<i32>().map(Result::unwrap).collect();
+        let lo = (1.3 * SAMPLE_RATE as f64) as usize * 2;
+        let hi = (1.5 * SAMPLE_RATE as f64) as usize * 2;
+        samples[lo..hi]
+            .iter()
+            .map(|s| (*s as f64 / 8_388_607.0).abs())
+            .fold(0.0f64, f64::max)
+    };
+    let dry_peak = peak_around_1_4s(&dry_wav);
+    let ped_peak = peak_around_1_4s(&ped_wav);
+    assert!(
+        dry_peak < 0.005,
+        "dry note should decay by 1.4s: {dry_peak}"
+    );
+    assert!(
+        ped_peak > 0.05,
+        "sustained note should still ring at 1.4s: {ped_peak}"
+    );
+}

@@ -31,6 +31,14 @@ pub struct RenderNote {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenderControl {
+    pub channel: u8,
+    pub controller: u8,
+    pub value: u8,
+    pub time: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd")]
 pub enum HelperRequest {
     OpenEditor,
@@ -51,6 +59,10 @@ pub enum HelperRequest {
         /// channel volumes of tracks that share the plugin.
         #[serde(default)]
         controls: Vec<(u8, u8, u8)>,
+        /// Timed MIDI control changes (e.g. CC 64 sustain pedal) scheduled
+        /// during the offline render.
+        #[serde(default)]
+        timed_controls: Vec<RenderControl>,
     },
     Ping,
     Shutdown,

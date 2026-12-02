@@ -629,7 +629,7 @@ fn shift_is_not_the_sustain_pedal(cx: &mut TestAppContext) {
     // A pedal held on a keyboard is not lifted by letting go of Shift.
     view.update(vcx, |a, _| {
         a.session.handle_live(
-            surf_midi::LiveEvent::Sustain(true),
+            surf_midi::LiveEvent::Sustain(127),
             std::time::Instant::now(),
             true,
         )
@@ -654,7 +654,7 @@ fn tab_is_the_musical_typing_pedal(cx: &mut TestAppContext) {
     // A hardware pedal already down: Tab neither takes it over nor lifts it.
     view.update(vcx, |a, _| {
         a.session.handle_live(
-            surf_midi::LiveEvent::Sustain(true),
+            surf_midi::LiveEvent::Sustain(127),
             std::time::Instant::now(),
             true,
         )
@@ -669,7 +669,7 @@ fn tab_is_the_musical_typing_pedal(cx: &mut TestAppContext) {
     let hw = |vcx: &mut gpui::VisualTestContext, down: bool| {
         view.update(vcx, |a, _| {
             a.session.handle_live(
-                surf_midi::LiveEvent::Sustain(down),
+                surf_midi::LiveEvent::Sustain(if down { 127 } else { 0 }),
                 std::time::Instant::now(),
                 true,
             )
@@ -830,4 +830,267 @@ fn dragging_a_note_auditions_only_when_stopped(cx: &mut TestAppContext) {
     let (down_key, move_key) = drag_once(&mut playing);
     assert_eq!((down_key, move_key), (None, None), "playing: no audition");
     assert_eq!(playing.session.history.undo_label(), Some("Move Notes"));
+}
+
+#[gpui::test]
+fn sustain_lane_draw_drag_delete_and_undo(cx: &mut TestAppContext) {
+    use crate::editing::RollLane;
+    use surf_core::song::CC_SUSTAIN;
+
+    let mut app = app(cx);
+    assert_eq!(app.ui.edit.roll_lane, RollLane::Velocity);
+
+    // Clicking the bottom-lane header flips between Velocity and Sustain.
+    let header_pt = point(
+        px(ROLL_ORIGIN.0 + sz::ROLL_KEYS_W * 0.5),
+        px(ROLL_ORIGIN.1 + 300.0 - sz::ROLL_VELOCITY_H * 0.5),
+    );
+    piano_roll::pointer_down(&mut app, &down(header_pt, Modifiers::default(), 1));
+    piano_roll::pointer_up(&mut app);
+    assert_eq!(app.ui.edit.roll_lane, RollLane::Sustain);
+
+    let tick_w = app.ui.roll_beat_w / app.session.project.ticks_per_beat() as f32;
+    let lane_top = ROLL_ORIGIN.1 + 300.0 - sz::ROLL_VELOCITY_H + 8.0;
+    let lane_bot = ROLL_ORIGIN.1 + 300.0 - 4.0;
+    let lane_mid = (lane_top + lane_bot) * 0.5;
+    let x_for = |tick: u64| ROLL_ORIGIN.0 + sz::ROLL_KEYS_W + tick as f32 * tick_w;
+
+    // Pencil click near the top adds a full sustain-down point at beat 1 (tick 480).
+    app.ui.edit.roll_tool = Tool::Pencil;
+    let p_down = point(px(x_for(480)), px(lane_top));
+    piano_roll::pointer_down(&mut app, &down(p_down, Modifiers::default(), 1));
+    piano_roll::pointer_up(&mut app);
+
+    let controls = &app.session.project.tracks[0].regions[0].controls;
+    assert_eq!(controls.len(), 1);
+    assert_eq!(controls[0].controller, CC_SUSTAIN);
+    assert_eq!(controls[0].tick, 480);
+    assert_eq!(controls[0].value, 127);
+    let first_id = controls[0].id;
+
+    // Double-click near the bottom adds a sustain-up (0) point at beat 2 (tick 960).
+    app.ui.edit.roll_tool = Tool::Pointer;
+    let p_up = point(px(x_for(960)), px(lane_bot));
+    piano_roll::pointer_down(&mut app, &down(p_up, Modifiers::default(), 2));
+    piano_roll::pointer_up(&mut app);
+    assert_eq!(app.session.project.tracks[0].regions[0].controls.len(), 2);
+
+    // Drag the first point right by one beat (480 -> 960) and down to half-pedal (~64).
+    piano_roll::pointer_down(&mut app, &down(p_down, Modifiers::default(), 1));
+    piano_roll::pointer_move(&mut app, &drag(point(px(x_for(960)), px(lane_mid))));
+    piano_roll::pointer_up(&mut app);
+    assert_eq!(app.session.history.undo_label(), Some("Edit Sustain"));
+    let moved = app.session.project.tracks[0].regions[0]
+        .control(first_id)
+        .expect("moved control still exists");
+    assert_eq!(moved.tick, 960);
+    assert!(
+        (55..=72).contains(&moved.value),
+        "expected half-pedal value, got {}",
+        moved.value
+    );
+
+    // One undo restores both tick and value atomically.
+    app.session.undo();
+    let restored = app.session.project.tracks[0].regions[0]
+        .control(first_id)
+        .expect("restored control");
+    assert_eq!((restored.tick, restored.value), (480, 127));
+
+    // Delete removes the selected sustain point, and undo brings it back.
+    app.ui.edit.focus = Focus::Roll;
+    app.ui.edit.notes.clear();
+    app.ui.edit.controls = [first_id].into();
+    editing::delete(&mut app.session, &mut app.ui.edit);
+    assert!(
+        app.session.project.tracks[0].regions[0]
+            .control(first_id)
+            .is_none()
+    );
+    app.session.undo();
+    assert!(
+        app.session.project.tracks[0].regions[0]
+            .control(first_id)
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn pencil_drag_sustain_is_single_undo_step_and_cancel_removes_it(cx: &mut TestAppContext) {
+    use crate::editing::RollLane;
+
+    let mut app = app(cx);
+    app.ui.edit.roll_lane = RollLane::Sustain;
+    app.ui.edit.roll_tool = Tool::Pencil;
+
+    let tick_w = app.ui.roll_beat_w / app.session.project.ticks_per_beat() as f32;
+    let lane_top = ROLL_ORIGIN.1 + 300.0 - sz::ROLL_VELOCITY_H + 8.0;
+    let lane_bot = ROLL_ORIGIN.1 + 300.0 - 4.0;
+    let lane_mid = (lane_top + lane_bot) * 0.5;
+    let x_for = |tick: u64| ROLL_ORIGIN.0 + sz::ROLL_KEYS_W + tick as f32 * tick_w;
+
+    // Pencil down at beat 1 (127), drag to beat 2 (half-pedal), release.
+    let p_start = point(px(x_for(480)), px(lane_top));
+    let p_end = point(px(x_for(960)), px(lane_mid));
+    piano_roll::pointer_down(&mut app, &down(p_start, Modifiers::default(), 1));
+    piano_roll::pointer_move(&mut app, &drag(p_end));
+    piano_roll::pointer_up(&mut app);
+
+    let controls = &app.session.project.tracks[0].regions[0].controls;
+    assert_eq!(controls.len(), 1);
+    assert_eq!(controls[0].tick, 960);
+    assert!((55..=72).contains(&controls[0].value));
+    assert_eq!(app.session.history.undo_label(), Some("Add Sustain"));
+
+    // A single undo removes the pencil-added-and-dragged point completely.
+    app.session.undo();
+    assert!(
+        app.session.project.tracks[0].regions[0].controls.is_empty(),
+        "one undo should remove a pencil-dragged sustain point"
+    );
+
+    // Cancelling a pencil add+drag restores the pre-drag state (no point left behind).
+    piano_roll::pointer_down(&mut app, &down(p_start, Modifiers::default(), 1));
+    piano_roll::pointer_move(&mut app, &drag(p_end));
+    assert_eq!(app.session.project.tracks[0].regions[0].controls.len(), 1);
+    app.ui.drag = None;
+    app.session.history.cancel(&mut app.session.project);
+    app.ui.edit.reconcile(&app.session.project);
+    assert!(
+        app.session.project.tracks[0].regions[0].controls.is_empty(),
+        "cancelling a pencil drag must discard the newly added sustain point"
+    );
+    assert!(app.ui.edit.controls.is_empty());
+}
+
+#[gpui::test]
+fn delete_never_removes_hidden_sustain_points(cx: &mut TestAppContext) {
+    use crate::editing::RollLane;
+    use surf_core::project::ControlEvent;
+    use surf_core::song::CC_SUSTAIN;
+
+    let mut app = app(cx);
+    let region = app.session.project.tracks[0].regions[0].id;
+    let cid = app.session.project.alloc();
+    app.session.apply(
+        "Add Sustain",
+        surf_core::edit::Edit::AddControls {
+            region,
+            controls: vec![ControlEvent {
+                id: cid,
+                controller: CC_SUSTAIN,
+                value: 127,
+                tick: 480,
+            }],
+        },
+    );
+
+    // Select the sustain point while on the Sustain lane, then switch back to
+    // Velocity via the lane header: control selection must be cleared and
+    // Delete must not touch the hidden sustain point.
+    app.ui.edit.focus = Focus::Roll;
+    app.ui.edit.roll_lane = RollLane::Sustain;
+    app.ui.edit.controls = [cid].into();
+    let header_pt = point(
+        px(ROLL_ORIGIN.0 + sz::ROLL_KEYS_W * 0.5),
+        px(ROLL_ORIGIN.1 + 300.0 - sz::ROLL_VELOCITY_H * 0.5),
+    );
+    piano_roll::pointer_down(&mut app, &down(header_pt, Modifiers::default(), 1));
+    piano_roll::pointer_up(&mut app);
+    assert_eq!(app.ui.edit.roll_lane, RollLane::Velocity);
+    assert!(app.ui.edit.controls.is_empty());
+
+    // Even if controls were populated while on Velocity, Delete refuses to
+    // delete hidden sustain points.
+    app.ui.edit.controls = [cid].into();
+    editing::delete(&mut app.session, &mut app.ui.edit);
+    assert!(
+        app.session.project.tracks[0].regions[0]
+            .control(cid)
+            .is_some(),
+        "hidden sustain point must not be deleted while on Velocity lane"
+    );
+
+    // Selecting notes in the grid or via select_all also clears sustain selection.
+    app.ui.edit.roll_lane = RollLane::Sustain;
+    app.ui.edit.controls = [cid].into();
+    editing::select_all(&app.session, &mut app.ui.edit);
+    assert!(app.ui.edit.controls.is_empty());
+
+    app.ui.edit.controls = [cid].into();
+    let n = first_note(&app);
+    let note_pt = roll_pos(&app, n.start, n.key, 6.0);
+    piano_roll::pointer_down(&mut app, &down(note_pt, Modifiers::default(), 1));
+    piano_roll::pointer_up(&mut app);
+    assert!(app.ui.edit.controls.is_empty());
+    // Pressing Delete removes the note, and pressing Delete a second time does
+    // not touch the sustain point.
+    editing::delete(&mut app.session, &mut app.ui.edit);
+    editing::delete(&mut app.session, &mut app.ui.edit);
+    assert!(
+        app.session.project.tracks[0].regions[0]
+            .control(cid)
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn sustain_drag_off_center_keeps_value_and_slop_reverts(cx: &mut TestAppContext) {
+    use crate::editing::RollLane;
+    use surf_core::project::ControlEvent;
+    use surf_core::song::CC_SUSTAIN;
+
+    let mut app = app(cx);
+    let region = app.session.project.tracks[0].regions[0].id;
+    let cid = app.session.project.alloc();
+    app.session.apply(
+        "Add Sustain",
+        surf_core::edit::Edit::AddControls {
+            region,
+            controls: vec![ControlEvent {
+                id: cid,
+                controller: CC_SUSTAIN,
+                value: 64,
+                tick: 480,
+            }],
+        },
+    );
+    app.ui.edit.roll_lane = RollLane::Sustain;
+    app.ui.edit.roll_tool = Tool::Pointer;
+
+    // Exact center of handle at (480, 64), then grab 8 px above it (still within
+    // the 12 px hit radius) and drag horizontally by 1 beat: value must stay 64.
+    let tick_w = app.ui.roll_beat_w / app.session.project.ticks_per_beat() as f32;
+    let lane_top = ROLL_ORIGIN.1 + 300.0 - sz::ROLL_VELOCITY_H + 8.0;
+    let lane_bot = ROLL_ORIGIN.1 + 300.0 - 4.0;
+    let y_64 = lane_bot - (64.0 / 127.0) * (lane_bot - lane_top);
+    let x_480 = ROLL_ORIGIN.0 + sz::ROLL_KEYS_W + 480.0 * tick_w;
+    let x_960 = ROLL_ORIGIN.0 + sz::ROLL_KEYS_W + 960.0 * tick_w;
+    let grab = point(px(x_480), px(y_64 - 8.0));
+    let moved = point(px(x_960), px(y_64 - 8.0));
+
+    piano_roll::pointer_down(&mut app, &down(grab, Modifiers::default(), 1));
+    piano_roll::pointer_move(&mut app, &drag(moved));
+    let c = app.session.project.tracks[0].regions[0]
+        .control(cid)
+        .unwrap();
+    assert_eq!(c.tick, 960);
+    assert_eq!(
+        c.value, 64,
+        "dragging horizontally from an off-center grab must not jump the sustain value"
+    );
+
+    // Drag back within DRAG_SLOP and release: position reverts and no extra undo
+    // step is committed.
+    piano_roll::pointer_move(&mut app, &drag(point(px(x_480 + 1.0), px(y_64 - 8.0))));
+    piano_roll::pointer_up(&mut app);
+    let c = app.session.project.tracks[0].regions[0]
+        .control(cid)
+        .unwrap();
+    assert_eq!((c.tick, c.value), (480, 64));
+    assert_eq!(
+        app.session.history.undo_label(),
+        Some("Add Sustain"),
+        "returning within slop must cancel the drag preview without adding an undo entry"
+    );
 }

@@ -918,6 +918,9 @@ fn copy_regions(p: &mut Project, regions: &[Id], ticks: i64, tracks: i32) -> Edi
         for n in &mut copy.notes {
             n.id = p.alloc();
         }
+        for c in &mut copy.controls {
+            c.id = p.alloc();
+        }
         let track = p.tracks[target].id;
         let index = p.tracks[target].regions.len();
         edits.push(Edit::InsertRegion {

@@ -6,7 +6,8 @@
 //! [`History::preview`], which replaces the previous preview step instead of
 //! stacking a new one, and [`History::commit`] seals it on pointer-up.
 
-use crate::project::{Id, Note, Project, Region, Track};
+use crate::project::{ControlEvent, Id, Note, Project, Region, Track};
+use crate::song::CC_SUSTAIN;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
@@ -54,6 +55,35 @@ pub enum Edit {
         notes: Vec<Note>,
     },
 
+    /// Insert control-change events (e.g. CC 64 sustain pedal) with ids already allocated.
+    AddControls {
+        region: Id,
+        controls: Vec<ControlEvent>,
+    },
+    DeleteControls {
+        region: Id,
+        controls: Vec<Id>,
+    },
+    /// Move control events horizontally by `ticks` and vertically by `value_delta`
+    /// (clamped to `0..=127` and tick `>= 0`).
+    MoveControls {
+        region: Id,
+        controls: Vec<Id>,
+        ticks: i64,
+        value_delta: i32,
+    },
+    /// Set explicit `(tick, value)` pairs for control events.
+    SetControls {
+        region: Id,
+        updates: Vec<(Id, u64, u8)>,
+    },
+    /// Restore a region's full control list in exact order (inverse of control
+    /// edits so equal-tick ordering survives undo and redo).
+    RestoreControls {
+        region: Id,
+        controls: Vec<ControlEvent>,
+    },
+
     /// Move regions by `ticks` and `tracks` positions down (negative = up).
     MoveRegions {
         regions: Vec<Id>,
@@ -66,16 +96,22 @@ pub enum Edit {
         len: u64,
     },
     /// Cut a region in two at an absolute tick. `new_region` is the id the
-    /// right half gets; `new_notes` the ids for notes that move into it.
+    /// right half gets; `new_notes` and `new_controls` are the ids for notes
+    /// and control events that move into it.
     SplitRegion {
         region: Id,
         at: u64,
         new_region: Id,
         new_notes: Vec<Id>,
+        new_controls: Vec<Id>,
     },
     /// Merge regions on one track into the first, which spans them all.
+    /// `new_controls` supplies fresh ids for any boundary sustain releases
+    /// materialized when an unclosed sustain ends before a gap or another
+    /// region (see [`join_control_count`]).
     JoinRegions {
         regions: Vec<Id>,
+        new_controls: Vec<Id>,
     },
     /// Put a removed region back on a track at an index.
     InsertRegion {
@@ -230,6 +266,73 @@ impl Edit {
                 }
             }
 
+            Edit::AddControls { region, controls } => {
+                let before = snapshot_all_controls(p, *region);
+                if let Some(r) = p.region_mut(*region) {
+                    r.controls.extend(controls.iter().cloned());
+                    r.sort_controls();
+                }
+                Edit::RestoreControls {
+                    region: *region,
+                    controls: before,
+                }
+            }
+            Edit::DeleteControls { region, controls } => {
+                let before = snapshot_all_controls(p, *region);
+                if let Some(r) = p.region_mut(*region) {
+                    r.controls.retain(|c| !controls.contains(&c.id));
+                }
+                Edit::RestoreControls {
+                    region: *region,
+                    controls: before,
+                }
+            }
+            Edit::MoveControls {
+                region,
+                controls,
+                ticks,
+                value_delta,
+            } => {
+                let before = snapshot_all_controls(p, *region);
+                if let Some(r) = p.region_mut(*region) {
+                    for c in r.controls.iter_mut().filter(|c| controls.contains(&c.id)) {
+                        c.tick = (c.tick as i64 + ticks).max(0) as u64;
+                        c.value = (c.value as i32 + value_delta).clamp(0, 127) as u8;
+                    }
+                    r.sort_controls();
+                }
+                Edit::RestoreControls {
+                    region: *region,
+                    controls: before,
+                }
+            }
+            Edit::SetControls { region, updates } => {
+                let before = snapshot_all_controls(p, *region);
+                if let Some(r) = p.region_mut(*region) {
+                    for (id, tick, value) in updates {
+                        if let Some(c) = r.controls.iter_mut().find(|c| c.id == *id) {
+                            c.tick = *tick;
+                            c.value = (*value).min(127);
+                        }
+                    }
+                    r.sort_controls();
+                }
+                Edit::RestoreControls {
+                    region: *region,
+                    controls: before,
+                }
+            }
+            Edit::RestoreControls { region, controls } => {
+                let before = snapshot_all_controls(p, *region);
+                if let Some(r) = p.region_mut(*region) {
+                    r.controls = controls.clone();
+                }
+                Edit::RestoreControls {
+                    region: *region,
+                    controls: before,
+                }
+            }
+
             Edit::MoveRegions {
                 regions,
                 ticks,
@@ -281,12 +384,16 @@ impl Edit {
                 at,
                 new_region,
                 new_notes,
+                new_controls,
             } => {
                 let Some((ti, ri)) = p.region_index(*region) else {
                     return Edit::Batch(vec![]);
                 };
                 let original = p.tracks[ti].regions[ri].clone();
-                if *at <= original.start || *at >= original.end() {
+                if *at <= original.start
+                    || *at >= original.end()
+                    || !split_preserves_controls(&p.tracks[ti], ri, *at)
+                {
                     return Edit::Batch(vec![]);
                 }
                 let cut = at - original.start;
@@ -301,16 +408,44 @@ impl Edit {
                         n
                     })
                     .collect();
+                let (left_controls, right_raw): (Vec<ControlEvent>, Vec<ControlEvent>) = original
+                    .controls
+                    .iter()
+                    .cloned()
+                    .partition(|c| c.tick < cut);
+                let carry_sustain = split_carry_sustain(&p.tracks[ti], &original, cut);
+                let mut control_ids = new_controls.iter().copied();
+                let mut right_controls =
+                    Vec::with_capacity(right_raw.len() + usize::from(carry_sustain.is_some()));
+                if let Some(value) = carry_sustain
+                    && new_controls.len() > right_raw.len()
+                    && let Some(id) = control_ids.next()
+                {
+                    right_controls.push(ControlEvent {
+                        id,
+                        controller: CC_SUSTAIN,
+                        value,
+                        tick: 0,
+                    });
+                }
+                for (mut c, id) in right_raw.into_iter().zip(control_ids) {
+                    c.id = id;
+                    c.tick -= cut;
+                    right_controls.push(c);
+                }
                 let r = &mut p.tracks[ti].regions[ri];
                 r.notes = left;
+                r.controls = left_controls;
                 r.len = cut;
-                let right = Region {
+                let mut right = Region {
                     id: *new_region,
                     name: original.name.clone(),
                     start: *at,
                     len: original.len - cut,
                     notes: right_notes,
+                    controls: right_controls,
                 };
+                right.sort_controls();
                 p.tracks[ti].regions.insert(ri + 1, right);
                 Edit::Batch(vec![
                     Edit::RemoveRegion { region: *region },
@@ -324,7 +459,10 @@ impl Edit {
                     },
                 ])
             }
-            Edit::JoinRegions { regions } => {
+            Edit::JoinRegions {
+                regions,
+                new_controls,
+            } => {
                 let mut found: Vec<(usize, usize)> = regions
                     .iter()
                     .filter_map(|id| p.region_index(*id))
@@ -340,6 +478,11 @@ impl Edit {
                     .collect();
                 let start = originals.iter().map(|(_, r)| r.start).min().unwrap_or(0);
                 let end = originals.iter().map(|(_, r)| r.end()).max().unwrap_or(0);
+                let ids: Vec<Id> = originals.iter().map(|(_, r)| r.id).collect();
+                let first_id = originals[0].1.id;
+                if join_inverts_unselected_controls(&p.tracks[ti], &ids, first_id, start, end) {
+                    return Edit::Batch(vec![]);
+                }
                 let mut notes = Vec::new();
                 for (_, r) in &originals {
                     for n in r.notes.iter().filter(|n| n.start < r.len) {
@@ -348,9 +491,25 @@ impl Edit {
                         notes.push(n);
                     }
                 }
+                let mut fresh_ids = new_controls.iter().copied();
+                let mut controls = Vec::new();
+                for item in plan_join_controls(&p.tracks[ti], &ids, start, end) {
+                    match item {
+                        JoinedControl::Existing(c) => controls.push(c),
+                        JoinedControl::SyntheticRelease { tick } => {
+                            if let Some(id) = fresh_ids.next() {
+                                controls.push(ControlEvent {
+                                    id,
+                                    controller: CC_SUSTAIN,
+                                    value: 0,
+                                    tick,
+                                });
+                            }
+                        }
+                    }
+                }
                 let first = originals[0].1.clone();
                 let track_id = p.tracks[ti].id;
-                let ids: Vec<Id> = originals.iter().map(|(_, r)| r.id).collect();
                 p.tracks[ti].regions.retain(|r| !ids.contains(&r.id));
                 let mut joined = Region {
                     id: first.id,
@@ -358,8 +517,10 @@ impl Edit {
                     start,
                     len: end - start,
                     notes,
+                    controls,
                 };
                 joined.sort_notes();
+                joined.sort_controls();
                 p.tracks[ti].regions.push(joined);
                 sort_regions(&mut p.tracks[ti]);
                 let mut undo = vec![Edit::RemoveRegion { region: first.id }];
@@ -457,6 +618,373 @@ fn snapshot(p: &Project, region: Id, notes: &[Id]) -> Vec<Note> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn snapshot_all_controls(p: &Project, region: Id) -> Vec<ControlEvent> {
+    p.find_region(region)
+        .map(|(_, r)| r.controls.clone())
+        .unwrap_or_default()
+}
+
+/// Effective controls within a region's visible bounds, matching playback and
+/// MIDI export (`Project::region_controls`): excludes controls past `r.len` and
+/// excludes non-zero CC 64 presses strictly at `r.len`.
+enum JoinedControl {
+    Existing(ControlEvent),
+    SyntheticRelease { tick: u64 },
+}
+
+/// Plan the joined region's controls by sweeping the full track in playback
+/// order `(start, end)`. Accounting for unselected regions keeps boundary
+/// releases identical before and after joining, while preserving playback
+/// order for same-start and overlapping regions.
+fn plan_join_controls(
+    track: &Track,
+    selected: &[Id],
+    joined_start: u64,
+    joined_end: u64,
+) -> Vec<JoinedControl> {
+    let mut regions: Vec<&Region> = track.regions.iter().collect();
+    regions.sort_by_key(|r| (r.start, r.end()));
+    let n = regions.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let is_selected: Vec<bool> = regions.iter().map(|r| selected.contains(&r.id)).collect();
+
+    let mut events: Vec<(u64, usize, &ControlEvent)> = Vec::new();
+    let mut ends: Vec<(u64, usize)> = Vec::with_capacity(n);
+    for (ri, r) in regions.iter().enumerate() {
+        ends.push((r.end(), ri));
+        for c in crate::project::clipped_region_controls(r) {
+            events.push((r.start + c.tick, ri, c));
+        }
+    }
+    events.sort_by_key(|&(tick, ri, _)| (tick, ri));
+    ends.sort_by_key(|&(tick, ri)| (tick, ri));
+
+    let mut out = Vec::new();
+    let mut region_sustain = vec![0u8; n];
+    let mut track_sustain = 0u8;
+    let mut joined_sustain = 0u8;
+    let mut ei = 0usize;
+    let mut di = 0usize;
+
+    while ei < events.len() || di < ends.len() {
+        let next_e = events.get(ei).map_or(u64::MAX, |e| e.0);
+        let next_d = ends.get(di).map_or(u64::MAX, |d| d.0);
+        let t_now = next_e.min(next_d);
+
+        let mut any_ending_held = false;
+        let mut any_selected_ending_held = false;
+        while di < ends.len() && ends[di].0 == t_now {
+            let ri = ends[di].1;
+            if region_sustain[ri] > 0 {
+                any_ending_held = true;
+                if is_selected[ri] {
+                    any_selected_ending_held = true;
+                }
+            }
+            region_sustain[ri] = 0;
+            di += 1;
+        }
+
+        let e_start = ei;
+        while ei < events.len() && events[ei].0 == t_now {
+            ei += 1;
+        }
+        let events_here = &events[e_start..ei];
+
+        if any_ending_held && track_sustain > 0 {
+            let other_active_holds = (0..n).any(|j| {
+                region_sustain[j] > 0 && regions[j].start <= t_now && t_now < regions[j].end()
+            });
+            let has_real_sustain_here = events_here
+                .iter()
+                .any(|e| e.2.controller.min(127) == CC_SUSTAIN);
+            if !other_active_holds && !has_real_sustain_here {
+                if t_now >= joined_start
+                    && t_now < joined_end
+                    && (any_selected_ending_held || joined_sustain > 0)
+                {
+                    out.push(JoinedControl::SyntheticRelease {
+                        tick: t_now - joined_start,
+                    });
+                    joined_sustain = 0;
+                }
+                track_sustain = 0;
+            }
+        }
+
+        let prior_sustain = track_sustain;
+        let prior_joined_sustain = joined_sustain;
+        let mut saw_sustain_here = false;
+        for &(tick, ri, c) in events_here {
+            let controller = c.controller.min(127);
+            let value = c.value.min(127);
+            let is_sustain = controller == CC_SUSTAIN;
+            let skip_seam_dup = is_selected[ri]
+                && any_selected_ending_held
+                && !saw_sustain_here
+                && is_sustain
+                && c.tick == 0
+                && prior_joined_sustain > 0
+                && value == prior_joined_sustain
+                && value == prior_sustain;
+            if is_selected[ri] && !skip_seam_dup {
+                let mut moved = c.clone();
+                moved.tick = tick - joined_start;
+                out.push(JoinedControl::Existing(moved));
+            }
+            if is_sustain {
+                saw_sustain_here = true;
+                track_sustain = value;
+                if is_selected[ri] {
+                    joined_sustain = value;
+                }
+                if tick < regions[ri].end() {
+                    region_sustain[ri] = value;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether replacing `selected` with a joined region `(first_id, joined_start..joined_end)`
+/// would flip simultaneous same-controller control ordering against an unselected
+/// region on the same track.
+fn join_inverts_unselected_controls(
+    track: &Track,
+    selected: &[Id],
+    first_id: Id,
+    joined_start: u64,
+    joined_end: u64,
+) -> bool {
+    let j_key = (joined_start, joined_end);
+    for (ui, u) in track.regions.iter().enumerate() {
+        if selected.contains(&u.id) {
+            continue;
+        }
+        let u_key = (u.start, u.end());
+        let after_u_first = (u_key, u.id) < (j_key, first_id);
+        let u_controls = crate::project::clipped_region_controls(u);
+        if u_controls.is_empty() {
+            continue;
+        }
+        for (si, s) in track.regions.iter().enumerate() {
+            if !selected.contains(&s.id) {
+                continue;
+            }
+            let s_key = (s.start, s.end());
+            let before_u_first = (u_key, ui) < (s_key, si);
+            if before_u_first == after_u_first {
+                continue;
+            }
+            for sc in crate::project::clipped_region_controls(s) {
+                let s_tick = s.start + sc.tick;
+                let s_ctrl = sc.controller.min(127);
+                let s_val = sc.value.min(127);
+                if u_controls.iter().any(|uc| {
+                    u.start + uc.tick == s_tick
+                        && uc.controller.min(127) == s_ctrl
+                        && uc.value.min(127) != s_val
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `regions` can be joined without inverting simultaneous control events
+/// relative to unselected regions on the same track.
+pub fn can_join_regions(p: &Project, regions: &[Id]) -> bool {
+    let mut found: Vec<(usize, usize)> = regions
+        .iter()
+        .filter_map(|id| p.region_index(*id))
+        .collect();
+    if found.len() < 2 || found.iter().any(|(ti, _)| *ti != found[0].0) {
+        return false;
+    }
+    let ti = found[0].0;
+    found.sort_by_key(|(_, ri)| p.tracks[ti].regions[*ri].start);
+    let start = found
+        .iter()
+        .map(|(_, ri)| p.tracks[ti].regions[*ri].start)
+        .min()
+        .unwrap_or(0);
+    let end = found
+        .iter()
+        .map(|(_, ri)| p.tracks[ti].regions[*ri].end())
+        .max()
+        .unwrap_or(0);
+    let first_id = p.tracks[ti].regions[found[0].1].id;
+    let ids: Vec<Id> = found
+        .iter()
+        .map(|(_, ri)| p.tracks[ti].regions[*ri].id)
+        .collect();
+    !join_inverts_unselected_controls(&p.tracks[ti], &ids, first_id, start, end)
+}
+
+/// How many fresh control IDs `Edit::JoinRegions` needs in `new_controls` to
+/// materialize synthetic boundary sustain releases when joining `regions`.
+pub fn join_control_count(p: &Project, regions: &[Id]) -> usize {
+    if !can_join_regions(p, regions) {
+        return 0;
+    }
+    let found: Vec<(usize, usize)> = regions
+        .iter()
+        .filter_map(|id| p.region_index(*id))
+        .collect();
+    let ti = found[0].0;
+    let start = found
+        .iter()
+        .map(|(_, ri)| p.tracks[ti].regions[*ri].start)
+        .min()
+        .unwrap_or(0);
+    let end = found
+        .iter()
+        .map(|(_, ri)| p.tracks[ti].regions[*ri].end())
+        .max()
+        .unwrap_or(0);
+    let ids: Vec<Id> = found
+        .iter()
+        .map(|(_, ri)| p.tracks[ti].regions[*ri].id)
+        .collect();
+    plan_join_controls(&p.tracks[ti], &ids, start, end)
+        .into_iter()
+        .filter(|c| matches!(c, JoinedControl::SyntheticRelease { .. }))
+        .count()
+}
+
+/// Sustain value to carry into the right half of a split, accounting for the
+/// effective track sustain (including overlapping regions) at the cut tick.
+fn split_carry_sustain(track: &Track, region: &Region, cut: u64) -> Option<u8> {
+    if active_sustain_before(&region.controls, cut) == 0 {
+        return None;
+    }
+    let has_at_cut = region
+        .controls
+        .iter()
+        .any(|c| c.tick == cut && c.controller == CC_SUSTAIN);
+    if has_at_cut {
+        return None;
+    }
+    let abs_cut = region.start + cut;
+    let effective = crate::project::track_controls(track)
+        .into_iter()
+        .take_while(|&(tick, _, _)| tick <= abs_cut)
+        .filter(|&(_, controller, _)| controller == CC_SUSTAIN)
+        .map(|(_, _, value)| value)
+        .last()
+        .unwrap_or(0);
+    (effective > 0).then_some(effective)
+}
+
+/// True when splitting `track.regions[ri]` at absolute tick `at` preserves
+/// effective track-level control playback across any overlapping regions.
+fn split_preserves_controls(track: &Track, ri: usize, at: u64) -> bool {
+    let region = &track.regions[ri];
+    if at <= region.start || at >= region.end() {
+        return false;
+    }
+    let overlaps_other = track
+        .regions
+        .iter()
+        .enumerate()
+        .any(|(j, other)| j != ri && other.start < region.end() && other.end() > region.start);
+    if !overlaps_other {
+        return true;
+    }
+
+    let cut = at - region.start;
+    let before = crate::project::track_controls(track);
+    let carry = split_carry_sustain(track, region, cut);
+
+    let (left_controls, right_raw): (Vec<ControlEvent>, Vec<ControlEvent>) =
+        region.controls.iter().cloned().partition(|c| c.tick < cut);
+    let mut right_controls = Vec::with_capacity(right_raw.len() + usize::from(carry.is_some()));
+    if let Some(value) = carry {
+        right_controls.push(ControlEvent {
+            id: Id(0),
+            controller: CC_SUSTAIN,
+            value,
+            tick: 0,
+        });
+    }
+    for mut c in right_raw {
+        c.tick -= cut;
+        right_controls.push(c);
+    }
+
+    let mut sim = track.clone();
+    sim.regions[ri].controls = left_controls;
+    sim.regions[ri].len = cut;
+    let mut right = Region {
+        id: Id(0),
+        name: region.name.clone(),
+        start: at,
+        len: region.len - cut,
+        notes: Vec::new(),
+        controls: right_controls,
+    };
+    right.sort_controls();
+    sim.regions.insert(ri + 1, right);
+
+    let after = crate::project::track_controls(&sim);
+    match carry {
+        None => before == after,
+        Some(v) => {
+            if after.len() != before.len() + 1 {
+                return false;
+            }
+            let mut prev_sustain = 0u8;
+            for (i, &(tick, ctrl, val)) in after.iter().enumerate() {
+                if tick == at && ctrl == CC_SUSTAIN && val == v && prev_sustain == v {
+                    let matches = after[..i].iter().chain(&after[i + 1..]).eq(before.iter());
+                    if matches {
+                        return true;
+                    }
+                }
+                if ctrl == CC_SUSTAIN {
+                    prev_sustain = val;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// True when `region` can be split at absolute tick `at` without changing
+/// track-level control playback across overlapping regions.
+pub fn can_split_region(p: &Project, region: Id, at: u64) -> bool {
+    let Some((ti, ri)) = p.region_index(region) else {
+        return false;
+    };
+    split_preserves_controls(&p.tracks[ti], ri, at)
+}
+
+/// How many control IDs `Edit::SplitRegion` needs in `new_controls` when
+/// splitting `region` on `track` at region-relative tick `cut` (moved controls
+/// plus one synthetic re-engage CC 64 when sustain is effectively held across
+/// the cut).
+pub fn split_control_count(track: &Track, region: &Region, cut: u64) -> usize {
+    let moving = region.controls.iter().filter(|c| c.tick >= cut).count();
+    moving + usize::from(split_carry_sustain(track, region, cut).is_some())
+}
+
+fn active_sustain_before(controls: &[ControlEvent], cut: u64) -> u8 {
+    let mut before: Vec<&ControlEvent> = controls.iter().filter(|c| c.tick < cut).collect();
+    before.sort_by_key(|c| c.tick);
+    let mut active = 0u8;
+    for c in before {
+        if c.controller == CC_SUSTAIN {
+            active = c.value.min(127);
+        }
+    }
+    active
 }
 
 fn sort_regions(t: &mut Track) {
@@ -786,6 +1314,7 @@ mod tests {
             at: 960,
             new_region: Id(20_000),
             new_notes: ids,
+            new_controls: Vec::new(),
         });
         round_trips(Edit::RemoveRegion { region: r1 });
         round_trips(Edit::RemoveTrack {
@@ -809,17 +1338,46 @@ mod tests {
     fn split_then_join_restores_the_notes() {
         let mut p = project();
         let r = region(&p, 0);
+        let c1 = p.alloc();
+        let c2 = p.alloc();
+        Edit::AddControls {
+            region: r,
+            controls: vec![
+                ControlEvent {
+                    id: c1,
+                    controller: song::CC_SUSTAIN,
+                    tick: 240,
+                    value: 127,
+                },
+                ControlEvent {
+                    id: c2,
+                    controller: song::CC_SUSTAIN,
+                    tick: 1200,
+                    value: 0,
+                },
+            ],
+        }
+        .apply(&mut p);
         let before: Vec<(u64, u8)> = p.tracks[0].regions[0]
             .notes
             .iter()
             .map(|n| (n.start, n.key))
             .collect();
+        let before_controls: Vec<(u64, u8, u8)> = p.tracks[0].regions[0]
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.controller, c.value))
+            .collect();
         let ids: Vec<Id> = (0..4).map(|i| Id(10_000 + i)).collect();
+        let ctrl_count = split_control_count(&p.tracks[0], &p.tracks[0].regions[0], 960);
+        assert_eq!(ctrl_count, 2, "moved pedal-up plus carried pedal-down");
+        let ctrl_ids: Vec<Id> = (0..ctrl_count as u64).map(|i| Id(15_000 + i)).collect();
         Edit::SplitRegion {
             region: r,
             at: 960,
             new_region: Id(20_000),
             new_notes: ids,
+            new_controls: ctrl_ids,
         }
         .apply(&mut p);
         assert_eq!(p.tracks[0].regions.len(), 2);
@@ -828,8 +1386,29 @@ mod tests {
             p.tracks[0].regions[1].notes[0].start, 7,
             "right half is relative to its own start"
         );
+        assert_eq!(p.tracks[0].regions[0].controls.len(), 1);
+        assert_eq!(p.tracks[0].regions[0].controls[0].tick, 240);
+        let right_cc: Vec<(u64, u8)> = p.tracks[0].regions[1]
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(
+            right_cc,
+            vec![(0, 127), (240, 0)],
+            "right half preserves active sustain at tick 0"
+        );
+        // Flattening the split pair must not insert a synthetic pedal-up dip at 960.
+        let split_song_cc: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(split_song_cc, vec![(240, 127), (960, 127), (1200, 0)]);
         Edit::JoinRegions {
             regions: vec![r, Id(20_000)],
+            new_controls: Vec::new(),
         }
         .apply(&mut p);
         assert_eq!(p.tracks[0].regions.len(), 1);
@@ -838,7 +1417,70 @@ mod tests {
             .iter()
             .map(|n| (n.start, n.key))
             .collect();
+        let after_controls: Vec<(u64, u8, u8)> = p.tracks[0].regions[0]
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.controller, c.value))
+            .collect();
         assert_eq!(after, before);
+        assert_eq!(after_controls, before_controls);
+    }
+
+    #[test]
+    fn control_edits_undo_exactly() {
+        let mut p = project();
+        let r = region(&p, 0);
+        let c1 = p.alloc();
+        let c2 = p.alloc();
+        Edit::AddControls {
+            region: r,
+            controls: vec![
+                ControlEvent {
+                    id: c1,
+                    controller: song::CC_SUSTAIN,
+                    tick: 120,
+                    value: 127,
+                },
+                ControlEvent {
+                    id: c2,
+                    controller: song::CC_SUSTAIN,
+                    tick: 600,
+                    value: 0,
+                },
+            ],
+        }
+        .apply(&mut p);
+        for edit in [
+            Edit::MoveControls {
+                region: r,
+                controls: vec![c1, c2],
+                ticks: -500,
+                value_delta: -200,
+            },
+            Edit::SetControls {
+                region: r,
+                updates: vec![(c1, 480, 64), (c2, 960, 0)],
+            },
+            Edit::DeleteControls {
+                region: r,
+                controls: vec![c1],
+            },
+            Edit::AddControls {
+                region: r,
+                controls: vec![ControlEvent {
+                    id: Id(9_998),
+                    controller: song::CC_SUSTAIN,
+                    tick: 960,
+                    value: 80,
+                }],
+            },
+        ] {
+            let before = p.clone();
+            let undo = edit.apply(&mut p);
+            assert_ne!(p, before, "edit changed nothing: {edit:?}");
+            undo.apply(&mut p);
+            assert_eq!(p, before, "undo of {edit:?}");
+        }
     }
 
     #[test]
@@ -1003,5 +1645,740 @@ mod tests {
         assert!(h.is_dirty(), "edit after snapshot is still unsaved");
         h.undo(&mut p);
         assert!(!h.is_dirty(), "undoing back to snapshot is clean");
+    }
+
+    #[test]
+    fn control_edit_undo_preserves_equal_tick_order() {
+        let mut p = project();
+        let r = region(&p, 0);
+        let c1 = p.alloc();
+        let c2 = p.alloc();
+        Edit::AddControls {
+            region: r,
+            controls: vec![
+                ControlEvent {
+                    id: c1,
+                    controller: song::CC_SUSTAIN,
+                    tick: 480,
+                    value: 127,
+                },
+                ControlEvent {
+                    id: c2,
+                    controller: song::CC_SUSTAIN,
+                    tick: 480,
+                    value: 0,
+                },
+            ],
+        }
+        .apply(&mut p);
+        let expected: Vec<(Id, u64, u8)> = vec![(c1, 480, 127), (c2, 480, 0)];
+        for edit in [
+            Edit::DeleteControls {
+                region: r,
+                controls: vec![c1],
+            },
+            Edit::MoveControls {
+                region: r,
+                controls: vec![c1],
+                ticks: 480,
+                value_delta: 0,
+            },
+            Edit::SetControls {
+                region: r,
+                updates: vec![(c1, 960, 64)],
+            },
+        ] {
+            let undo = edit.apply(&mut p);
+            undo.apply(&mut p);
+            let actual: Vec<(Id, u64, u8)> = p.tracks[0].regions[0]
+                .controls
+                .iter()
+                .map(|c| (c.id, c.tick, c.value))
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "undo reversed equal-tick order for {edit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_regions_preserves_repedal_seam_and_materializes_boundary_releases() {
+        // Case 1: contiguous seam with explicit [0, 127] repedal must keep both.
+        let mut p = Project::new("repedal");
+        let tid = p.alloc();
+        let r1 = p.alloc();
+        let r2 = p.alloc();
+        let c1 = p.alloc();
+        let c2 = p.alloc();
+        let c3 = p.alloc();
+        let c4 = p.alloc();
+        p.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: r1,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: c1,
+                        controller: song::CC_SUSTAIN,
+                        tick: 240,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: r2,
+                    name: "B".to_string(),
+                    start: 960,
+                    len: 480,
+                    notes: vec![],
+                    controls: vec![
+                        ControlEvent {
+                            id: c2,
+                            controller: song::CC_SUSTAIN,
+                            tick: 0,
+                            value: 0,
+                        },
+                        ControlEvent {
+                            id: c3,
+                            controller: song::CC_SUSTAIN,
+                            tick: 0,
+                            value: 127,
+                        },
+                        ControlEvent {
+                            id: c4,
+                            controller: song::CC_SUSTAIN,
+                            tick: 480,
+                            value: 0,
+                        },
+                    ],
+                },
+            ],
+        });
+        assert_eq!(join_control_count(&p, &[r1, r2]), 0);
+        Edit::JoinRegions {
+            regions: vec![r1, r2],
+            new_controls: vec![],
+        }
+        .apply(&mut p);
+        let joined_cc: Vec<(u64, u8)> = p.tracks[0].regions[0]
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(joined_cc, vec![(240, 127), (960, 0), (960, 127), (1440, 0)]);
+
+        // Case 2: unclosed sustain before a gap + excluded nonzero at source end.
+        let mut p2 = Project::new("gap");
+        let tid = p2.alloc();
+        let a = p2.alloc();
+        let b = p2.alloc();
+        let a1 = p2.alloc();
+        let a_end = p2.alloc();
+        let b1 = p2.alloc();
+        p2.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![
+                        ControlEvent {
+                            id: a1,
+                            controller: song::CC_SUSTAIN,
+                            tick: 240,
+                            value: 127,
+                        },
+                        ControlEvent {
+                            id: a_end,
+                            controller: song::CC_SUSTAIN,
+                            tick: 960, // excluded by region_controls
+                            value: 127,
+                        },
+                    ],
+                },
+                Region {
+                    id: b,
+                    name: "B".to_string(),
+                    start: 1440,
+                    len: 480,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: b1,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+            ],
+        });
+        let needed = join_control_count(&p2, &[a, b]);
+        assert_eq!(needed, 1);
+        let fresh = p2.alloc();
+        Edit::JoinRegions {
+            regions: vec![a, b],
+            new_controls: vec![fresh],
+        }
+        .apply(&mut p2);
+        let gap_cc: Vec<(u64, u8)> = p2.tracks[0].regions[0]
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(gap_cc, vec![(240, 127), (960, 0), (1440, 127)]);
+    }
+
+    #[test]
+    fn join_regions_preserves_same_start_playback_order_and_unselected_neighbors() {
+        // Case 1: same-start regions [0..1920] (127 @ 0) and [0..960] (0 @ 0).
+        // Playback order is (start, end) -> [0, 127], while surviving region ID
+        // stays the first by start (matching editing::join selection).
+        let mut p = Project::new("same-start");
+        let tid = p.alloc();
+        let long_r = p.alloc();
+        let short_r = p.alloc();
+        let c_long = p.alloc();
+        let c_short = p.alloc();
+        p.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: long_r,
+                    name: "Long".to_string(),
+                    start: 0,
+                    len: 1920,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: c_long,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: short_r,
+                    name: "Short".to_string(),
+                    start: 0,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: c_short,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 0,
+                    }],
+                },
+            ],
+        });
+        let before_playback: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(before_playback, vec![(0, 0), (0, 127), (1920, 0)]);
+        assert_eq!(join_control_count(&p, &[long_r, short_r]), 0);
+        Edit::JoinRegions {
+            regions: vec![long_r, short_r],
+            new_controls: vec![],
+        }
+        .apply(&mut p);
+        assert_eq!(p.tracks[0].regions[0].id, long_r);
+        let after_playback: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(after_playback, before_playback);
+
+        // Case 2: unselected neighbor B [960..1440] bridges sustain between
+        // selected A [0..960] and C [1440..1920]; joining A and C must NOT
+        // insert a synthetic release at 960.
+        let mut p2 = Project::new("unselected-bridge");
+        let tid = p2.alloc();
+        let a = p2.alloc();
+        let b = p2.alloc();
+        let c = p2.alloc();
+        let ca = p2.alloc();
+        let cb = p2.alloc();
+        let cc = p2.alloc();
+        p2.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: ca,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: b,
+                    name: "B".to_string(),
+                    start: 960,
+                    len: 480,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cb,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: c,
+                    name: "C".to_string(),
+                    start: 1440,
+                    len: 480,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cc,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+            ],
+        });
+        let before_bridge: Vec<(u64, u8)> = p2
+            .to_song()
+            .controls
+            .iter()
+            .map(|ev| (ev.tick, ev.value))
+            .collect();
+        assert_eq!(
+            before_bridge,
+            vec![(0, 127), (960, 127), (1440, 127), (1920, 0)]
+        );
+        assert_eq!(join_control_count(&p2, &[a, c]), 0);
+        Edit::JoinRegions {
+            regions: vec![a, c],
+            new_controls: vec![],
+        }
+        .apply(&mut p2);
+        let after_bridge: Vec<(u64, u8)> = p2
+            .to_song()
+            .controls
+            .iter()
+            .map(|ev| (ev.tick, ev.value))
+            .collect();
+        assert_eq!(after_bridge, before_bridge);
+    }
+
+    #[test]
+    fn split_region_respects_overlapping_track_sustain() {
+        // A [0..1920] holds CC 64 = 127 at 0, while overlapping B [480..1440]
+        // releases sustain at 480. Splitting A at 960 must NOT inject a carry
+        // 127 that re-engages sustain.
+        let mut p = Project::new("split-overlap");
+        let tid = p.alloc();
+        let a = p.alloc();
+        let b = p.alloc();
+        let ca = p.alloc();
+        let cb = p.alloc();
+        p.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 1920,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: ca,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: b,
+                    name: "B".to_string(),
+                    start: 480,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cb,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 0,
+                    }],
+                },
+            ],
+        });
+        let before: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(before, vec![(0, 127), (480, 0)]);
+        assert_eq!(
+            split_control_count(&p.tracks[0], &p.tracks[0].regions[0], 960),
+            0
+        );
+        let new_r = p.alloc();
+        Edit::SplitRegion {
+            region: a,
+            at: 960,
+            new_region: new_r,
+            new_notes: vec![],
+            new_controls: vec![],
+        }
+        .apply(&mut p);
+        let after: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn join_regions_keeps_selected_press_and_rejects_inverted_unselected_controls() {
+        // Case 1: selected A [0..960] (no controls), unselected B [480..1440]
+        // (127 @ 480), selected C [960..1920] (127 @ 960). Joining A + C must
+        // keep C's own press so sustain holds until 1920 (and survives if B is removed).
+        let mut p = Project::new("unselected-seam");
+        let tid = p.alloc();
+        let a = p.alloc();
+        let b = p.alloc();
+        let c = p.alloc();
+        let cb = p.alloc();
+        let cc = p.alloc();
+        p.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![],
+                },
+                Region {
+                    id: b,
+                    name: "B".to_string(),
+                    start: 480,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cb,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: c,
+                    name: "C".to_string(),
+                    start: 960,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cc,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+            ],
+        });
+        assert!(can_join_regions(&p, &[a, c]));
+        assert_eq!(join_control_count(&p, &[a, c]), 0);
+        Edit::JoinRegions {
+            regions: vec![a, c],
+            new_controls: vec![],
+        }
+        .apply(&mut p);
+        let joined = p.tracks[0].regions.iter().find(|r| r.id == a).unwrap();
+        assert_eq!(
+            joined
+                .controls
+                .iter()
+                .map(|ev| (ev.tick, ev.value))
+                .collect::<Vec<_>>(),
+            vec![(960, 127)],
+            "C's own sustain press must not be dropped because of unselected B"
+        );
+        let after_playback: Vec<(u64, u8)> = p
+            .to_song()
+            .controls
+            .iter()
+            .map(|ev| (ev.tick, ev.value))
+            .collect();
+        assert_eq!(after_playback, vec![(480, 127), (960, 127), (1920, 0)]);
+
+        // Case 2: selected A [0..480) + C [960..1440) (127 @ 960), unselected
+        // B [480..1920) (0 @ 960). Joining A + C would sort J before B and flip
+        // [0, 127] to [127, 0], so the join must be rejected.
+        let mut p2 = Project::new("invert-unselected");
+        let tid = p2.alloc();
+        let a2 = p2.alloc();
+        let b2 = p2.alloc();
+        let c2 = p2.alloc();
+        let cb2 = p2.alloc();
+        let cc2 = p2.alloc();
+        p2.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a2,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 480,
+                    notes: vec![],
+                    controls: vec![],
+                },
+                Region {
+                    id: b2,
+                    name: "B".to_string(),
+                    start: 480,
+                    len: 1440,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cb2,
+                        controller: song::CC_SUSTAIN,
+                        tick: 480,
+                        value: 0,
+                    }],
+                },
+                Region {
+                    id: c2,
+                    name: "C".to_string(),
+                    start: 960,
+                    len: 480,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cc2,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+            ],
+        });
+        let snapshot = p2.clone();
+        assert!(!can_join_regions(&p2, &[a2, c2]));
+        assert_eq!(join_control_count(&p2, &[a2, c2]), 0);
+        Edit::JoinRegions {
+            regions: vec![a2, c2],
+            new_controls: vec![],
+        }
+        .apply(&mut p2);
+        assert_eq!(
+            p2, snapshot,
+            "unpreservable interleaving join must be a no-op"
+        );
+    }
+
+    #[test]
+    fn split_region_refuses_overlapping_control_regressions() {
+        // Case 1: A [0..1920] presses 127 at 0, B [480..1440] releases 0 at 480,
+        // C [1200..1500] presses 127 at 1200. Splitting A at 960 without carry
+        // would drop A's hold and move the release from 1920 to 1500.
+        let mut p1 = Project::new("split-early-release");
+        let tid = p1.alloc();
+        let a = p1.alloc();
+        let b = p1.alloc();
+        let c = p1.alloc();
+        let ca = p1.alloc();
+        let cb = p1.alloc();
+        let cc = p1.alloc();
+        p1.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 1920,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: ca,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: b,
+                    name: "B".to_string(),
+                    start: 480,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cb,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 0,
+                    }],
+                },
+                Region {
+                    id: c,
+                    name: "C".to_string(),
+                    start: 1200,
+                    len: 300,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cc,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+            ],
+        });
+        let snap1 = p1.clone();
+        assert!(!can_split_region(&p1, a, 960));
+        let new_r = p1.alloc();
+        Edit::SplitRegion {
+            region: a,
+            at: 960,
+            new_region: new_r,
+            new_notes: vec![],
+            new_controls: vec![],
+        }
+        .apply(&mut p1);
+        assert_eq!(
+            p1.tracks[0].regions, snap1.tracks[0].regions,
+            "split that moves a later release earlier must be rejected"
+        );
+
+        // Case 2: A [0..1920] has CC 64=127 at 960, B [480..1440] has CC 64=0
+        // at absolute tick 960 (rel 480). Splitting A at 960 would sort B before
+        // A's right half and reverse [127, 0] into [0, 127].
+        let mut p2 = Project::new("split-reverse-simultaneous");
+        let tid2 = p2.alloc();
+        let a2 = p2.alloc();
+        let b2 = p2.alloc();
+        let ca2 = p2.alloc();
+        let cb2 = p2.alloc();
+        p2.tracks.push(Track {
+            id: tid2,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a2,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 1920,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: ca2,
+                        controller: song::CC_SUSTAIN,
+                        tick: 960,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: b2,
+                    name: "B".to_string(),
+                    start: 480,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cb2,
+                        controller: song::CC_SUSTAIN,
+                        tick: 480,
+                        value: 0,
+                    }],
+                },
+            ],
+        });
+        let snap2 = p2.clone();
+        assert!(!can_split_region(&p2, a2, 960));
+        let new_r2 = p2.alloc();
+        let new_c2 = p2.alloc();
+        Edit::SplitRegion {
+            region: a2,
+            at: 960,
+            new_region: new_r2,
+            new_notes: vec![],
+            new_controls: vec![new_c2],
+        }
+        .apply(&mut p2);
+        assert_eq!(
+            p2.tracks[0].regions, snap2.tracks[0].regions,
+            "split that reverses simultaneous overlapping controls must be rejected"
+        );
     }
 }

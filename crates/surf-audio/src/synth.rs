@@ -5,6 +5,7 @@
 //! is loaded.
 
 use super::Instrument;
+use surf_core::song::CC_SUSTAIN;
 
 const PARTIALS: usize = 6;
 const MAX_VOICES: usize = 64;
@@ -12,6 +13,7 @@ const PARTIAL_RATIOS: [f64; PARTIALS] = [1.0, 2.003, 3.009, 4.021, 5.041, 6.069]
 const PARTIAL_GAINS: [f32; PARTIALS] = [1.0, 0.42, 0.21, 0.11, 0.06, 0.035];
 
 struct Voice {
+    channel: u8,
     key: u8,
     phases: [f64; PARTIALS],
     phase_incs: [f64; PARTIALS],
@@ -25,7 +27,7 @@ struct Voice {
 }
 
 impl Voice {
-    fn new(key: u8, velocity: u8, sample_rate: f32) -> Self {
+    fn new(channel: u8, key: u8, velocity: u8, sample_rate: f32) -> Self {
         let freq = midi_to_hz(key);
         let mut phases = [0.0; PARTIALS];
         // Slightly randomize the starting phase so stacked notes do not phase
@@ -42,6 +44,7 @@ impl Voice {
         // Spread the keyboard gently across the stereo field.
         let pan = ((key as f32 - 64.0) / 44.0).clamp(-1.0, 1.0) * 0.35;
         Self {
+            channel: channel & 15,
             key,
             phases,
             phase_incs,
@@ -90,7 +93,7 @@ impl Voice {
 pub struct Synth {
     sample_rate: f32,
     voices: Vec<Voice>,
-    sustain: bool,
+    sustain: [bool; 16],
     master: f32,
 }
 
@@ -99,7 +102,7 @@ impl Synth {
         Self {
             sample_rate,
             voices: Vec::with_capacity(MAX_VOICES),
-            sustain: false,
+            sustain: [false; 16],
             master: 0.9,
         }
     }
@@ -112,11 +115,13 @@ impl Synth {
         self.voices.len()
     }
 
-    fn release_key(&mut self, key: u8) {
+    fn release_key(&mut self, channel: u8, key: u8) {
+        let ch = channel & 15;
+        let sustained = self.sustain[ch as usize];
         for voice in &mut self.voices {
-            if voice.key == key {
+            if voice.channel == ch && voice.key == key {
                 voice.held = false;
-                if !self.sustain && voice.release_age.is_none() {
+                if !sustained && voice.release_age.is_none() {
                     voice.release_age = Some(0.0);
                 }
             }
@@ -125,13 +130,14 @@ impl Synth {
 }
 
 impl Instrument for Synth {
-    fn note_on(&mut self, _channel: u8, key: u8, velocity: u8) {
+    fn note_on(&mut self, channel: u8, key: u8, velocity: u8) {
         if !(super::MIN_KEY..=super::MAX_KEY).contains(&key) {
             return;
         }
-        // Retrigger: release an existing voice for this key.
+        let ch = channel & 15;
+        // Retrigger: release an existing voice for this (channel, key).
         for voice in &mut self.voices {
-            if voice.key == key {
+            if voice.channel == ch && voice.key == key {
                 voice.held = false;
                 if voice.release_age.is_none() {
                     voice.release_age = Some(0.0);
@@ -150,22 +156,29 @@ impl Instrument for Synth {
             }
         }
         self.voices
-            .push(Voice::new(key, velocity, self.sample_rate));
+            .push(Voice::new(ch, key, velocity, self.sample_rate));
     }
 
-    fn note_off(&mut self, _channel: u8, key: u8) {
-        self.release_key(key);
+    fn note_off(&mut self, channel: u8, key: u8) {
+        self.release_key(channel, key);
     }
 
-    fn set_sustain(&mut self, _channel: u8, down: bool) {
-        self.sustain = down;
+    fn set_sustain(&mut self, channel: u8, down: bool) {
+        let ch = channel & 15;
+        self.sustain[ch as usize] = down;
         if !down {
-            // Pedal up only releases notes whose keys are already up.
+            // Pedal up only releases notes on this channel whose keys are already up.
             for voice in &mut self.voices {
-                if !voice.held && voice.release_age.is_none() {
+                if voice.channel == ch && !voice.held && voice.release_age.is_none() {
                     voice.release_age = Some(0.0);
                 }
             }
+        }
+    }
+
+    fn control_change(&mut self, channel: u8, controller: u8, value: u8) {
+        if controller == CC_SUSTAIN {
+            self.set_sustain(channel, value >= 64);
         }
     }
 
@@ -173,7 +186,7 @@ impl Instrument for Synth {
         for voice in &mut self.voices {
             voice.release_age = Some(0.0);
         }
-        self.sustain = false;
+        self.sustain = [false; 16];
     }
 
     fn process(&mut self, out: &mut [f32], frames: usize) {
@@ -253,5 +266,23 @@ mod tests {
         synth.process(&mut buffer, 9600);
         let late = &buffer[8000 * 2..];
         assert!(late.iter().any(|s| s.abs() > 1e-4));
+    }
+
+    #[test]
+    fn sustain_is_per_channel_and_responds_to_cc64() {
+        let mut synth = Synth::new(48_000.0);
+        synth.control_change(0, CC_SUSTAIN, 127);
+        synth.note_on(0, 60, 100);
+        synth.note_off(0, 60);
+        synth.note_on(1, 64, 100);
+        synth.note_off(1, 64);
+        // Channel 1 has no sustain, so its voice finishes within ~1 second while
+        // channel 0 keeps ringing.
+        let mut buf = vec![0.0f32; 48_000 * 2];
+        synth.process(&mut buf, 48_000);
+        assert_eq!(synth.active_voice_count(), 1);
+        synth.control_change(0, CC_SUSTAIN, 0);
+        synth.process(&mut buf, 48_000);
+        assert_eq!(synth.active_voice_count(), 0);
     }
 }

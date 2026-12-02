@@ -137,6 +137,14 @@ pub enum Drag {
         y0: f32,
         base: Vec<(Id, u8)>,
     },
+    Control {
+        x0: f32,
+        y0: f32,
+        base: Vec<(Id, u64, u8)>,
+        /// True when dragging a newly pencil-added sustain point so the add
+        /// and drag stay a single previewed undo step.
+        adding: bool,
+    },
     MoveRegions {
         x0: f32,
         y0: f32,
@@ -501,6 +509,7 @@ impl SurfApp {
                 self.ui.menu_open = None;
                 if self.ui.drag.take().is_some() {
                     self.session.history.cancel(&mut self.session.project);
+                    self.ui.edit.reconcile(&self.session.project);
                     self.session.project_changed();
                 }
                 self.ui.marquee = None;

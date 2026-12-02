@@ -153,7 +153,7 @@ mod tests {
                     velocity: 90
                 },
                 LiveEvent::NoteOff { key: 60 },
-                LiveEvent::Sustain(true),
+                LiveEvent::Sustain(127),
             ]
         );
     }

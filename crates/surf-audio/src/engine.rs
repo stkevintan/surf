@@ -15,7 +15,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 
 use super::Instrument;
-use surf_core::song::{TimedNote, Timeline};
+use surf_core::song::{CC_SUSTAIN, TimedNote, Timeline};
 
 const CHUNK: usize = 64;
 const MAX_BLOCK: usize = 8192;
@@ -49,8 +49,8 @@ pub enum Command {
     NoteOff {
         key: u8,
     },
-    /// The hardware sustain pedal.
-    Sustain(bool),
+    /// The hardware sustain pedal (raw CC 64 value, `0..=127`).
+    Sustain(u8),
     /// Musical Typing's pedal key. Held together with the hardware pedal, the
     /// pedal stays down until both are up.
     TypingSustain(bool),
@@ -71,6 +71,14 @@ pub enum Command {
     SetRoutesAndInput {
         routes: Vec<Route>,
         input: u16,
+    },
+    /// New routes, live-input track, and updated timeline together so track
+    /// deletions or reorders chase playback controls against the matching
+    /// timeline in one atomic step.
+    SetRoutesAndTimeline {
+        routes: Vec<Route>,
+        input: u16,
+        timeline: Timeline,
     },
     /// Linear output gain of a slot: the track's fader, or for a shared
     /// plugin the loudest of its tracks.
@@ -205,11 +213,21 @@ struct Core {
     /// Where each live key went, so its note-off follows it even if the
     /// input track changes while the key is down.
     held: [Option<Route>; 128],
-    /// Which pedals are down: `HW_PEDAL` and `TYPING_PEDAL`. The instrument's
-    /// pedal is down while any is.
-    pedals: u8,
+    /// Live hardware sustain pedal depth (`0..=127`) and Musical Typing's
+    /// binary pedal key. Effective live sustain is `127` when `typing_sustain`
+    /// is down, otherwise `hw_sustain`.
+    hw_sustain: u8,
+    typing_sustain: bool,
+    /// Last playback-driven CC 64 sustain value per (slot, channel). Kept
+    /// separate from `pedals` so pausing/seeking lifts playback sustain without
+    /// touching a pedal the live player holds down.
+    playback_sustain: [[u8; 16]; MAX_SLOTS],
+    /// Last effective CC 64 value actually sent to each (slot, channel), used
+    /// to avoid redundant MIDI CC traffic and keep half-pedal values accurate.
+    sent_sustain: [[u8; 16]; MAX_SLOTS],
     timeline: Option<Timeline>,
     next_note: usize,
+    next_control: usize,
     active: Vec<ActiveNote>,
     /// Scratch for notes released in the current chunk. Preallocated so the
     /// audio callback never allocates.
@@ -255,9 +273,13 @@ impl Core {
             routes: Vec::new(),
             input: 0,
             held: [None; 128],
-            pedals: 0,
+            hw_sustain: 0,
+            typing_sustain: false,
+            playback_sustain: [[0; 16]; MAX_SLOTS],
+            sent_sustain: [[0; 16]; MAX_SLOTS],
             timeline: None,
             next_note: 0,
+            next_control: 0,
             active: Vec::with_capacity(MAX_ACTIVE),
             ended: Vec::with_capacity(MAX_ACTIVE),
             pos_frames: 0,
@@ -293,24 +315,112 @@ impl Core {
         // release of one must not be held back on behalf of a silenced note.
         self.active.clear();
         self.held = [None; 128];
-        self.pedals = 0;
+        self.hw_sustain = 0;
+        self.typing_sustain = false;
+        self.playback_sustain = [[0; 16]; MAX_SLOTS];
+        self.sent_sustain = [[0; 16]; MAX_SLOTS];
+    }
+
+    fn live_sustain(&self) -> u8 {
+        if self.typing_sustain {
+            127
+        } else {
+            self.hw_sustain
+        }
     }
 
     fn sustain(&self) -> bool {
-        self.pedals != 0
+        self.live_sustain() > 0
+    }
+
+    fn effective_sustain(&self, route: Route) -> u8 {
+        let slot = route.slot as usize;
+        let ch = (route.channel & 15) as usize;
+        if slot >= MAX_SLOTS {
+            return 0;
+        }
+        let playback = self.playback_sustain[slot][ch];
+        if self.route(self.input) == route {
+            self.live_sustain().max(playback)
+        } else {
+            playback
+        }
+    }
+
+    /// Push the combined (live + playback) sustain value for `route` if it
+    /// changed since the last message sent to that slot/channel. Uses
+    /// `set_sustain` for full off/on (0/127) and `control_change` for half-pedal
+    /// values (1..=126) so plugins receive continuous damper depth.
+    fn sync_sustain(&mut self, route: Route) {
+        let slot = route.slot as usize;
+        let ch = (route.channel & 15) as usize;
+        if slot >= MAX_SLOTS {
+            return;
+        }
+        let target = self.effective_sustain(route);
+        if self.sent_sustain[slot][ch] == target {
+            return;
+        }
+        self.sent_sustain[slot][ch] = target;
+        let route = Route {
+            slot: route.slot,
+            channel: ch as u8,
+        };
+        if let Some(i) = self.slot(route) {
+            match target {
+                0 => i.set_sustain(route.channel, false),
+                127 => i.set_sustain(route.channel, true),
+                v => i.control_change(route.channel, CC_SUSTAIN, v),
+            }
+        }
+    }
+
+    /// Recompute `playback_sustain` from `timeline.controls` up to `pos_frames`
+    /// and sync any changed `(slot, channel)` routes. Zero-allocation: uses a
+    /// fixed stack array so it is safe on the audio thread.
+    fn chase_controls(&mut self) {
+        let mut desired = [[0u8; 16]; MAX_SLOTS];
+        let mut idx = 0usize;
+        if let Some(timeline) = &self.timeline {
+            let sr = self.sample_rate;
+            let pos = self.pos_frames;
+            idx = timeline
+                .controls
+                .partition_point(|c| ((c.time.max(0.0) * sr) as u64) < pos);
+            for c in &timeline.controls[..idx] {
+                if c.controller != CC_SUSTAIN {
+                    continue;
+                }
+                let route = self.route(c.track);
+                let slot = route.slot as usize;
+                let ch = (route.channel & 15) as usize;
+                if slot < MAX_SLOTS {
+                    desired[slot][ch] = c.value.min(127);
+                }
+            }
+        }
+        self.next_control = idx;
+        for slot in 0..MAX_SLOTS {
+            for ch in 0..16 {
+                if self.playback_sustain[slot][ch] != desired[slot][ch] {
+                    self.playback_sustain[slot][ch] = desired[slot][ch];
+                    self.sync_sustain(Route {
+                        slot: slot as u8,
+                        channel: ch as u8,
+                    });
+                }
+            }
+        }
     }
 
     /// The live input moved from `before` to the current input route (a new
-    /// input track, or new routes): a held pedal follows it.
+    /// input track, or new routes): a held pedal follows it without disturbing
+    /// playback sustain on either route.
     fn hand_pedal_over(&mut self, before: Route) {
         let now = self.route(self.input);
-        if self.sustain() && before != now {
-            if let Some(i) = self.slot(before) {
-                i.set_sustain(before.channel, false);
-            }
-            if let Some(i) = self.slot(now) {
-                i.set_sustain(now.channel, true);
-            }
+        if before != now {
+            self.sync_sustain(before);
+            self.sync_sustain(now);
         }
     }
 
@@ -332,6 +442,7 @@ impl Core {
             self.retire(Retired::Timeline(old));
         }
         self.playing = true;
+        self.chase_controls();
         self.shared
             .duration_frames
             .store(self.duration_frames, Ordering::Relaxed);
@@ -345,13 +456,15 @@ impl Core {
     }
 
     fn stop_keeping_pedals(&mut self) {
-        let pedals = self.pedals;
+        let hw = self.hw_sustain;
+        let typing = self.typing_sustain;
         self.stop();
         // all_notes_off lifted the instrument's pedal: put it back down.
-        for which in [HW_PEDAL, TYPING_PEDAL] {
-            if pedals & which != 0 {
-                self.set_pedal(which, true);
-            }
+        self.hw_sustain = hw;
+        self.typing_sustain = typing;
+        if self.sustain() {
+            let route = self.route(self.input);
+            self.sync_sustain(route);
         }
     }
 
@@ -359,27 +472,25 @@ impl Core {
         self.playing = false;
         self.pos_frames = 0;
         self.next_note = 0;
+        self.next_control = 0;
         self.active.clear();
         self.all_notes_off();
         self.shared.playing.store(false, Ordering::Release);
         self.shared.position_frames.store(0, Ordering::Release);
     }
 
-    /// Set one pedal; the instrument hears only the combined pedal changing.
-    fn set_pedal(&mut self, which: u8, down: bool) {
-        let was = self.sustain();
-        if down {
-            self.pedals |= which;
-        } else {
-            self.pedals &= !which;
-        }
-        let now = self.sustain();
-        if now != was {
-            let route = self.route(self.input);
-            if let Some(i) = self.slot(route) {
-                i.set_sustain(route.channel, now);
-            }
-        }
+    /// Update hardware sustain depth (`0..=127`) and sync the input route.
+    fn set_hw_sustain(&mut self, value: u8) {
+        self.hw_sustain = value.min(127);
+        let route = self.route(self.input);
+        self.sync_sustain(route);
+    }
+
+    /// Update Musical Typing's pedal key and sync the input route.
+    fn set_typing_sustain(&mut self, down: bool) {
+        self.typing_sustain = down;
+        let route = self.route(self.input);
+        self.sync_sustain(route);
     }
 
     /// Whether a playback note or the player is sounding `key` on `route`.
@@ -441,14 +552,26 @@ impl Core {
         }
     }
 
-    /// End every playback note, leaving what the player holds alone: keys still
-    /// down and the sustain pedal. Transport moves (loop, seek, play, pause) use
-    /// this; only Stop and AllNotesOff reset everything.
+    /// End every playback note and playback sustain, leaving what the player
+    /// holds alone: keys still down and the live sustain pedal. Transport moves
+    /// (loop, seek, play, pause) use this; only Stop and AllNotesOff reset
+    /// everything.
     fn release_playback(&mut self) {
         self.ended.clear();
         self.ended
             .extend(self.active.drain(..).map(|a| (a.route, a.key)));
         self.release_ended();
+        for slot in 0..MAX_SLOTS {
+            for ch in 0..16 {
+                if self.playback_sustain[slot][ch] != 0 {
+                    self.playback_sustain[slot][ch] = 0;
+                    self.sync_sustain(Route {
+                        slot: slot as u8,
+                        channel: ch as u8,
+                    });
+                }
+            }
+        }
     }
 
     fn apply(&mut self, command: Command) {
@@ -468,8 +591,8 @@ impl Core {
                     i.note_off(route.channel, key);
                 }
             }
-            Command::Sustain(down) => self.set_pedal(HW_PEDAL, down),
-            Command::TypingSustain(down) => self.set_pedal(TYPING_PEDAL, down),
+            Command::Sustain(val) => self.set_hw_sustain(val),
+            Command::TypingSustain(down) => self.set_typing_sustain(down),
             Command::AllNotesOff => self.all_notes_off(),
             Command::SetSlot {
                 slot,
@@ -486,13 +609,11 @@ impl Core {
                     });
                     // Notes on the old instrument are gone with it.
                     self.active.retain(|n| n.route.slot != slot);
-                    // A pedal still held reaches the instrument that replaced it.
-                    let input = self.route(self.input);
-                    if self.sustain()
-                        && input.slot == slot
-                        && let Some(i) = self.slot(input)
-                    {
-                        i.set_sustain(input.channel, true);
+                    // Fresh instrument starts with pedal up; push any active
+                    // live or playback sustain across all channels of this slot.
+                    self.sent_sustain[slot as usize] = [0; 16];
+                    for ch in 0..16u8 {
+                        self.sync_sustain(Route { slot, channel: ch });
                     }
                 }
                 if let Some(ack) = ack {
@@ -504,6 +625,9 @@ impl Core {
                 let old = std::mem::replace(&mut self.routes, routes);
                 self.retire(Retired::Routes(old));
                 self.hand_pedal_over(before);
+                if self.playing {
+                    self.chase_controls();
+                }
             }
             Command::SetSlotGain { slot, gain } => {
                 if let Some(g) = self.gains.get_mut(slot as usize) {
@@ -516,6 +640,21 @@ impl Core {
                 self.input = input;
                 self.retire(Retired::Routes(old));
                 self.hand_pedal_over(before);
+                if self.playing {
+                    self.chase_controls();
+                }
+            }
+            Command::SetRoutesAndTimeline {
+                routes,
+                input,
+                timeline,
+            } => {
+                let before = self.route(self.input);
+                let old = std::mem::replace(&mut self.routes, routes);
+                self.input = input;
+                self.retire(Retired::Routes(old));
+                self.hand_pedal_over(before);
+                self.update(timeline);
             }
             Command::SetInput(track) => {
                 let before = self.route(self.input);
@@ -547,6 +686,7 @@ impl Core {
                 } else {
                     // The current timeline is up to date: every edit sends Update.
                     self.playing = true;
+                    self.chase_controls();
                     self.shared.playing.store(true, Ordering::Release);
                     self.retire(Retired::Timeline(timeline));
                 }
@@ -565,6 +705,7 @@ impl Core {
             Command::Resume => {
                 if self.timeline.is_some() {
                     self.playing = true;
+                    self.chase_controls();
                     self.shared.playing.store(true, Ordering::Release);
                 }
             }
@@ -576,9 +717,15 @@ impl Core {
                 self.release_playback();
                 if let Some(timeline) = &self.timeline {
                     self.next_note = timeline.notes.partition_point(|n| n.start < sec);
+                    self.next_control = timeline.controls.partition_point(|c| {
+                        ((c.time.max(0.0) * self.sample_rate) as u64) < self.pos_frames
+                    });
                     self.shared
                         .position_frames
                         .store(self.pos_frames, Ordering::Release);
+                }
+                if self.playing {
+                    self.chase_controls();
                 }
             }
             Command::SetLoop(looping) => self.looping = looping,
@@ -662,6 +809,13 @@ impl Core {
         if let Some(old) = self.timeline.replace(timeline) {
             self.retire(Retired::Timeline(old));
         }
+        if self.playing {
+            self.chase_controls();
+        } else if let Some(timeline) = &self.timeline {
+            self.next_control = timeline
+                .controls
+                .partition_point(|c| ((c.time.max(0.0) * sr) as u64) < pos);
+        }
     }
 
     /// Send a replaced timeline or route list to the UI thread to be freed. If the
@@ -689,6 +843,7 @@ impl Core {
     fn reset_to_start(&mut self) {
         self.pos_frames = 0;
         self.next_note = 0;
+        self.next_control = 0;
         self.release_playback();
         self.shared.position_frames.store(0, Ordering::Release);
     }
@@ -699,24 +854,27 @@ impl Core {
     fn drain(&mut self, rx: &mut CommandRx) {
         // Hand held payloads back on every call, even with nothing queued, so the
         // reserve empties as soon as the UI makes room.
-        let room = self.has_retire_room();
+        let _ = self.has_retire_room(0);
+        let retire_slots = |cmd: &Command| match cmd {
+            Command::SetRoutesAndTimeline { .. } => 2,
+            Command::Play { .. }
+            | Command::TogglePlay { .. }
+            | Command::Update { .. }
+            | Command::SetRoutes(_)
+            | Command::SetRoutesAndInput { .. } => 1,
+            _ => 0,
+        };
         if let Some(command) = self.deferred.take() {
-            if !room {
+            let slots = retire_slots(&command);
+            if slots > 0 && !self.has_retire_room(slots) {
                 self.deferred = Some(command);
                 return;
             }
             self.apply(command);
         }
         while let Some(command) = rx.try_recv() {
-            let retires = matches!(
-                command,
-                Command::Play { .. }
-                    | Command::TogglePlay { .. }
-                    | Command::Update { .. }
-                    | Command::SetRoutes(_)
-                    | Command::SetRoutesAndInput { .. }
-            );
-            if retires && !self.has_retire_room() {
+            let slots = retire_slots(&command);
+            if slots > 0 && !self.has_retire_room(slots) {
                 self.deferred = Some(command);
                 return;
             }
@@ -724,15 +882,15 @@ impl Core {
         }
     }
 
-    /// Whether one more replaced payload can be retired without freeing it here.
-    fn has_retire_room(&mut self) -> bool {
+    /// Whether `slots` more replaced payloads can be retired without freeing them here.
+    fn has_retire_room(&mut self, slots: usize) -> bool {
         while let Some(t) = self.retired.pop() {
             if let Err(e) = self.trash.try_send(t) {
                 self.retired.push(e.into_inner());
                 break;
             }
         }
-        self.retired.len() < self.retired.capacity()
+        self.retired.len() + slots <= self.retired.capacity()
     }
 
     /// Fill a device buffer of `channels` interleaved channels. `render` stops at
@@ -797,11 +955,11 @@ impl Core {
         let mut slot_peaks = [0.0f32; MAX_SLOTS];
 
         while done < frames {
-            let chunk = CHUNK.min(frames - done);
+            let mut chunk = CHUNK.min(frames - done);
             if self.playing {
                 let start = self.pos_frames;
+                chunk = self.trigger(start, start + chunk as u64);
                 let end = start + chunk as u64;
-                self.trigger(start, end);
                 if end >= self.duration_frames && self.duration_frames > 0 {
                     if self.looping {
                         self.reset_to_start();
@@ -840,62 +998,151 @@ impl Core {
         (peak, slot_peaks)
     }
 
-    fn trigger(&mut self, start: u64, end: u64) {
+    /// Dispatch playback events within `[start, end)` and return the sub-block
+    /// length (`<= end - start`) to render. When a note struck inside the block
+    /// also ends before `end`, the block is shortened to that note's `end_frame`
+    /// so it renders audibly and its note-off runs before any later control or
+    /// note-on at or after `end_frame`.
+    fn trigger(&mut self, start: u64, end: u64) -> usize {
         if self.timeline.is_none() {
-            return;
+            return (end - start) as usize;
         }
 
-        // Note-offs first so back-to-back notes on the same key retrigger cleanly.
-        let ended = &mut self.ended;
-        ended.clear();
-        self.active.retain(|note| {
-            if note.end_frame <= end {
-                ended.push((note.route, note.key));
-                false
-            } else {
-                true
-            }
-        });
-        self.release_ended();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum NextKind {
+            NoteOff(usize),
+            Control,
+            NoteOn,
+        }
 
+        let mut limit = end;
+
+        // Dispatch NoteOff, Control, and NoteOn in chronological frame order
+        // within `[start, limit)` without allocating. For equal frames,
+        // NoteOff (0) < Control (1) < NoteOn (2) so back-to-back notes on the
+        // same key retrigger cleanly and a same-tick repedal releases the old
+        // chord before catching the new one.
         loop {
-            let Some(timeline) = &self.timeline else {
-                return;
-            };
-            let Some(note) = timeline.notes.get(self.next_note) else {
-                return;
-            };
-            let note = *note;
-            let note_start = (note.start * self.sample_rate) as u64;
-            if note_start >= end {
+            while let Some(ctrl) = self
+                .timeline
+                .as_ref()
+                .and_then(|t| t.controls.get(self.next_control))
+            {
+                let f = (ctrl.time.max(0.0) * self.sample_rate) as u64;
+                if f < start {
+                    self.next_control += 1;
+                } else {
+                    break;
+                }
+            }
+            while let Some(note) = self
+                .timeline
+                .as_ref()
+                .and_then(|t| t.notes.get(self.next_note))
+            {
+                let f = (note.start.max(0.0) * self.sample_rate) as u64;
+                if f < start {
+                    self.next_note += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let mut best: Option<(u64, u8, NextKind)> = None;
+            for (idx, note) in self.active.iter().enumerate() {
+                if note.end_frame <= limit && note.struck_at < start {
+                    let cand = (note.end_frame, 0u8, NextKind::NoteOff(idx));
+                    if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            if let Some(ctrl) = self
+                .timeline
+                .as_ref()
+                .and_then(|t| t.controls.get(self.next_control))
+            {
+                let f = (ctrl.time.max(0.0) * self.sample_rate) as u64;
+                if f < limit {
+                    let cand = (f, 1u8, NextKind::Control);
+                    if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            if let Some(note) = self
+                .timeline
+                .as_ref()
+                .and_then(|t| t.notes.get(self.next_note))
+            {
+                let f = (note.start.max(0.0) * self.sample_rate) as u64;
+                if f < limit {
+                    let cand = (f, 2u8, NextKind::NoteOn);
+                    if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+
+            let Some((_, _, kind)) = best else {
                 break;
+            };
+            match kind {
+                NextKind::NoteOff(idx) => {
+                    let note = self.active.remove(idx);
+                    self.release(note.route, note.key);
+                }
+                NextKind::Control => {
+                    let ctrl = self.timeline.as_ref().unwrap().controls[self.next_control];
+                    self.next_control += 1;
+                    let route = self.route(ctrl.track);
+                    if ctrl.controller == CC_SUSTAIN {
+                        let slot = route.slot as usize;
+                        let ch = (route.channel & 15) as usize;
+                        if slot < MAX_SLOTS {
+                            self.playback_sustain[slot][ch] = ctrl.value.min(127);
+                            self.sync_sustain(route);
+                        }
+                    } else if let Some(i) = self.slot(route) {
+                        i.control_change(
+                            route.channel,
+                            ctrl.controller.min(127),
+                            ctrl.value.min(127),
+                        );
+                    }
+                }
+                NextKind::NoteOn => {
+                    let note = self.timeline.as_ref().unwrap().notes[self.next_note];
+                    self.next_note += 1;
+                    let note_start = (note.start.max(0.0) * self.sample_rate) as u64;
+                    let route = self
+                        .routes
+                        .get(note.track as usize)
+                        .copied()
+                        .unwrap_or_default();
+                    // At the cap, drop the note rather than grow `active` here.
+                    if self.active.len() == self.active.capacity() {
+                        continue;
+                    }
+                    if self.slot(route).is_none() {
+                        continue;
+                    }
+                    self.strike_at(route, note.key, note.velocity, Some(start));
+                    let note_end = ((note.end * self.sample_rate) as u64).max(note_start + 1);
+                    if note_end < limit {
+                        limit = note_end;
+                    }
+                    self.active.push(ActiveNote {
+                        track_id: note.track_id,
+                        route,
+                        key: note.key,
+                        end_frame: note_end,
+                        struck_at: note_start,
+                    });
+                }
             }
-            self.next_note += 1;
-            if note_start < start {
-                continue;
-            }
-            let route = self
-                .routes
-                .get(note.track as usize)
-                .copied()
-                .unwrap_or_default();
-            // At the cap, drop the note rather than grow `active` here.
-            if self.active.len() == self.active.capacity() {
-                continue;
-            }
-            if self.slot(route).is_none() {
-                continue;
-            }
-            self.strike_at(route, note.key, note.velocity, Some(start));
-            let note_end = ((note.end * self.sample_rate) as u64).max(note_start + 1);
-            self.active.push(ActiveNote {
-                track_id: note.track_id,
-                route,
-                key: note.key,
-                end_frame: note_end,
-                struck_at: note_start,
-            });
         }
+        (limit - start) as usize
     }
 }
 
@@ -1452,8 +1699,8 @@ impl AudioEngine {
         self.send(Command::NoteOff { key });
     }
 
-    pub fn sustain(&self, down: bool) {
-        self.send(Command::Sustain(down));
+    pub fn sustain(&self, value: u8) {
+        self.send(Command::Sustain(value.min(127)));
     }
 
     pub fn typing_sustain(&self, down: bool) {
@@ -1550,9 +1797,6 @@ impl AudioEngine {
         }
     }
 }
-
-const HW_PEDAL: u8 = 1;
-const TYPING_PEDAL: u8 = 2;
 
 /// Commands the bounded queue holds. The callback drains it every block, so it
 /// only fills if the device stops calling back.
@@ -1978,6 +2222,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: vec![note(0, 60, 0.0), note(1, 40, 0.0), note(2, 72, 0.0)],
+                controls: Vec::new(),
                 duration: 1.0,
             },
             from: 0.0,
@@ -2118,6 +2363,9 @@ mod tests {
         fn set_sustain(&mut self, _: u8, down: bool) {
             self.0.lock().push(format!("pedal {down}"));
         }
+        fn control_change(&mut self, _: u8, controller: u8, value: u8) {
+            self.0.lock().push(format!("cc {controller}={value}"));
+        }
         fn process(&mut self, out: &mut [f32], frames: usize) {
             out[..frames * 2].fill(0.0);
         }
@@ -2154,6 +2402,7 @@ mod tests {
         let (mut c, _) = recorder_core();
         let tl = || Timeline {
             notes: vec![long(0, 60, 0.0, 5.0)],
+            controls: Vec::new(),
             duration: 10.0,
         };
         c.apply(Command::TogglePlay { timeline: tl() });
@@ -2193,6 +2442,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: vec![long(0, 60, 0.0, 1.0), long(0, 60, 0.5, 2.0)],
+                controls: Vec::new(),
                 duration: 3.0,
             },
             from: 0.0,
@@ -2217,6 +2467,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: vec![long(0, 60, 0.0, 0.5), long(0, 62, 0.0, 2.0)],
+                controls: Vec::new(),
                 duration: 3.0,
             },
             from: 0.0,
@@ -2255,6 +2506,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes,
+                controls: Vec::new(),
                 duration: 2.0,
             },
             from: 0.0,
@@ -2274,6 +2526,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: vec![long(0, 60, 0.0, 5.0)],
+                controls: Vec::new(),
                 duration: 6.0,
             },
             from: 0.0,
@@ -2295,7 +2548,7 @@ mod tests {
     fn transport_moves_keep_the_players_pedal_and_keys() {
         let (mut c, calls) = recorder_core();
         c.apply(Command::SetLoop(true));
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         c.apply(Command::NoteOn {
             key: 50,
             velocity: 90,
@@ -2303,6 +2556,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: vec![long(0, 72, 0.0, 0.2)],
+                controls: Vec::new(),
                 duration: 0.5,
             },
             from: 0.0,
@@ -2331,15 +2585,15 @@ mod tests {
     fn hardware_and_typing_pedals_combine() {
         let (mut c, calls) = recorder_core();
         c.apply(Command::TypingSustain(true));
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         c.apply(Command::TypingSustain(false));
         assert_eq!(*calls.lock(), ["pedal true"], "Tab up kept the pedal");
-        c.apply(Command::Sustain(false));
+        c.apply(Command::Sustain(0));
         assert_eq!(*calls.lock(), ["pedal true", "pedal false"]);
         calls.lock().clear();
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         c.apply(Command::TypingSustain(true));
-        c.apply(Command::Sustain(false));
+        c.apply(Command::Sustain(0));
         assert_eq!(*calls.lock(), ["pedal true"], "pedal up kept Tab's");
         c.apply(Command::TypingSustain(false));
         assert_eq!(*calls.lock(), ["pedal true", "pedal false"]);
@@ -2360,8 +2614,8 @@ mod tests {
         );
         calls.lock().clear();
         c.apply(Command::TypingSustain(false));
-        c.apply(Command::Sustain(true));
-        c.apply(Command::Sustain(false));
+        c.apply(Command::Sustain(127));
+        c.apply(Command::Sustain(0));
         c.apply(Command::StopKeepingPedals);
         assert!(!c.sustain(), "released before the stop: stays up");
         assert!(!calls.lock().iter().skip(3).any(|e| e == "pedal true"));
@@ -2372,7 +2626,7 @@ mod tests {
     #[test]
     fn a_held_pedal_reaches_a_replaced_instrument() {
         let (mut c, calls) = recorder_core();
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         let fresh: Calls = Default::default();
         c.apply(Command::SetSlot {
             slot: 1,
@@ -2410,7 +2664,7 @@ mod tests {
             },
         ]));
         c.apply(Command::SetInput(1));
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         calls.lock().clear();
         // Track 0 deleted: track 1 (slot 1) is now index 0.
         c.apply(Command::SetRoutesAndInput {
@@ -2427,7 +2681,7 @@ mod tests {
     #[test]
     fn stop_resets_the_pedal() {
         let (mut c, calls) = recorder_core();
-        c.apply(Command::Sustain(true));
+        c.apply(Command::Sustain(127));
         c.apply(Command::Stop);
         assert!(!c.sustain());
         assert!(calls.lock().contains(&"all off".to_string()));
@@ -2517,6 +2771,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: vec![long(0, 60, 0.0, 2.0)],
+                controls: Vec::new(),
                 duration: 2.0,
             },
             from: 0.0,
@@ -2525,6 +2780,7 @@ mod tests {
         c.apply(Command::Update {
             timeline: Timeline {
                 notes: vec![long(0, 60, 0.0, 0.2)],
+                controls: Vec::new(),
                 duration: 2.0,
             },
         });
@@ -2543,6 +2799,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: vec![long(0, 60, 0.5, 0.6)],
+                controls: Vec::new(),
                 duration: 1.0,
             },
             from: 0.0,
@@ -2552,6 +2809,7 @@ mod tests {
         c.apply(Command::Update {
             timeline: Timeline {
                 notes: vec![long(0, 72, 0.5, 0.6)],
+                controls: Vec::new(),
                 duration: 1.0,
             },
         });
@@ -2572,6 +2830,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: vec![a, b],
+                controls: Vec::new(),
                 duration: 1.0,
             },
             from: 0.0,
@@ -2590,6 +2849,7 @@ mod tests {
         c.apply(Command::Update {
             timeline: Timeline {
                 notes: vec![shift(a), shift(b)],
+                controls: Vec::new(),
                 duration: 1.0,
             },
         });
@@ -2605,6 +2865,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: vec![held],
+                controls: Vec::new(),
                 duration: 2.0,
             },
             from: 0.0,
@@ -2614,6 +2875,7 @@ mod tests {
         c.apply(Command::Update {
             timeline: Timeline {
                 notes: vec![long(0, 60, 0.5, 1.5)],
+                controls: Vec::new(),
                 duration: 2.0,
             },
         });
@@ -2623,6 +2885,7 @@ mod tests {
         c.apply(Command::Update {
             timeline: Timeline {
                 notes: vec![held],
+                controls: Vec::new(),
                 duration: 2.0,
             },
         });
@@ -2631,6 +2894,7 @@ mod tests {
         c.apply(Command::Update {
             timeline: Timeline {
                 notes: vec![held],
+                controls: Vec::new(),
                 duration: 2.0,
             },
         });
@@ -2655,6 +2919,7 @@ mod tests {
         let mut c = Core::new(48_000, shared, trash);
         let tl = || Timeline {
             notes: vec![long(0, 60, 0.0, 1.0)],
+            controls: Vec::new(),
             duration: 1.0,
         };
         c.apply(Command::Play {
@@ -2692,6 +2957,7 @@ mod tests {
         let (tx, mut rx) = command_channel(COMMAND_CAP);
         let tl = || Timeline {
             notes: vec![long(0, 60, 0.0, 1.0)],
+            controls: Vec::new(),
             duration: 1.0,
         };
         let total = 2 + RETIRED_CAP + 5;
@@ -2744,6 +3010,7 @@ mod tests {
         let (tx, mut rx) = command_channel(COMMAND_CAP);
         let tl = || Timeline {
             notes: vec![long(0, 60, 0.0, 1.0)],
+            controls: Vec::new(),
             duration: 1.0,
         };
         tx.send(Command::Play {
@@ -2780,6 +3047,7 @@ mod tests {
             c.apply(Command::Play {
                 timeline: Timeline {
                     notes: Vec::new(),
+                    controls: Vec::new(),
                     duration: 10.0,
                 },
                 from: 0.0,
@@ -2897,6 +3165,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: Vec::new(),
+                controls: Vec::new(),
                 duration: 1.0,
             },
             from: 0.0,
@@ -2905,12 +3174,14 @@ mod tests {
         c.apply(Command::Update {
             timeline: Timeline {
                 notes: crowd.clone(),
+                controls: Vec::new(),
                 duration: 1.0,
             },
         });
         c.apply(Command::Update {
             timeline: Timeline {
                 notes: crowd,
+                controls: Vec::new(),
                 duration: 1.0,
             },
         });
@@ -2937,6 +3208,7 @@ mod tests {
         c.apply(Command::Play {
             timeline: Timeline {
                 notes: Vec::new(),
+                controls: Vec::new(),
                 duration: 1.0,
             },
             from: 0.0,
@@ -2946,6 +3218,7 @@ mod tests {
         c.apply(Command::Update {
             timeline: Timeline {
                 notes,
+                controls: Vec::new(),
                 duration: 1.0,
             },
         });
@@ -3206,6 +3479,7 @@ mod tests {
         engine.play(
             Timeline {
                 notes: vec![long(0, 60, 0.0, 5.0)],
+                controls: Vec::new(),
                 duration: 10.0,
             },
             1.0,
@@ -3422,6 +3696,7 @@ mod tests {
         let mut engine = AudioEngine::with_backend(backend.clone(), Duration::from_secs(60));
         let timeline = Timeline {
             notes: vec![],
+            controls: Vec::new(),
             duration: 5.0,
         };
         // Seed an initial timeline and then burst more updates than trash (8) +
@@ -3468,5 +3743,243 @@ mod tests {
         });
         assert_eq!(err, Some(OutputEvent::Error("device busy".to_string())));
         assert_eq!(engine.status().output, NO_OUTPUT_LABEL);
+    }
+
+    fn ctrl(track: u16, value: u8, time: f64) -> surf_core::song::TimedControl {
+        surf_core::song::TimedControl {
+            controller: CC_SUSTAIN,
+            value,
+            channel: 0,
+            track,
+            track_id: 100 + track as u64,
+            time,
+        }
+    }
+
+    #[test]
+    fn playback_sustain_orders_repedal_and_chases_on_seek_pause_and_live_edit() {
+        let (mut c, calls) = recorder_core();
+        let timeline = Timeline {
+            notes: vec![long(0, 60, 0.0, 0.5), long(0, 64, 0.5, 1.5)],
+            controls: vec![
+                ctrl(0, 127, 0.0),
+                ctrl(0, 0, 0.5),
+                ctrl(0, 127, 0.5),
+                ctrl(0, 64, 1.0), // half-pedal
+                ctrl(0, 0, 1.5),
+            ],
+            duration: 2.0,
+        };
+
+        // Start at 0: pedal down precedes note-on 60; at 0.5s note-off 60,
+        // pedal up, pedal down, then note-on 64; at 1.0s half-pedal CC 64=64.
+        c.apply(Command::Play {
+            timeline: timeline.clone(),
+            from: 0.0,
+        });
+        secs(&mut c, 1.1);
+        assert_eq!(
+            *calls.lock(),
+            [
+                "pedal true",
+                "on 60",
+                "off 60",
+                "pedal false",
+                "pedal true",
+                "on 64",
+                "cc 64=64",
+            ]
+        );
+
+        // Pausing lifts playback sustain cleanly; resuming chases half-pedal
+        // state back on.
+        calls.lock().clear();
+        c.apply(Command::Pause);
+        assert_eq!(*calls.lock(), ["off 64", "pedal false"]);
+        calls.lock().clear();
+        c.apply(Command::Resume);
+        assert_eq!(*calls.lock(), ["cc 64=64"]);
+
+        // Seeking into the middle of a full-pedal span while playing chases
+        // pedal=true immediately.
+        calls.lock().clear();
+        c.apply(Command::Seek(0.25));
+        assert_eq!(*calls.lock(), ["pedal false", "pedal true"]);
+
+        // Live edit removing the pedal while playing lifts it immediately
+        // (note 60 also covers 0.25s so `Update` starts it under the playhead).
+        calls.lock().clear();
+        c.apply(Command::Update {
+            timeline: Timeline {
+                notes: timeline.notes.clone(),
+                controls: Vec::new(),
+                duration: 2.0,
+            },
+        });
+        assert_eq!(*calls.lock(), ["on 60", "pedal false"]);
+    }
+
+    #[test]
+    fn playback_sustain_does_not_clobber_live_pedal() {
+        let (mut c, calls) = recorder_core();
+        // Player holds the live pedal down.
+        c.apply(Command::Sustain(127));
+        assert_eq!(*calls.lock(), ["pedal true"]);
+        calls.lock().clear();
+
+        // Playback presses and releases sustain on the same route, then pauses.
+        c.apply(Command::Play {
+            timeline: Timeline {
+                notes: Vec::new(),
+                controls: vec![ctrl(0, 127, 0.0), ctrl(0, 0, 0.2)],
+                duration: 0.5,
+            },
+            from: 0.0,
+        });
+        secs(&mut c, 0.3);
+        c.apply(Command::Pause);
+        // Live pedal stayed held the entire time, so no spurious pedal-off!
+        assert!(calls.lock().is_empty(), "got {:?}", *calls.lock());
+
+        // Releasing live pedal finally lifts sustain.
+        c.apply(Command::Sustain(0));
+        assert_eq!(*calls.lock(), ["pedal false"]);
+    }
+
+    #[test]
+    fn block_events_fire_in_chronological_order() {
+        let (mut c, calls) = recorder_core();
+        // At 44100 Hz with 64-frame blocks, block [128, 192) contains both
+        // pedal-down at frame 140 and note-off at frame 160.
+        let sr = c.sample_rate;
+        let t_pedal = 140.0 / sr;
+        let t_off = 160.0 / sr;
+        c.apply(Command::Play {
+            timeline: Timeline {
+                notes: vec![long(0, 60, 0.0, t_off)],
+                controls: vec![ctrl(0, 127, t_pedal)],
+                duration: 0.1,
+            },
+            from: 0.0,
+        });
+        secs(&mut c, 0.01);
+        let seen = calls.lock().clone();
+        let pos_pedal = seen.iter().position(|e| e == "pedal true").unwrap();
+        let pos_off = seen.iter().position(|e| e == "off 60").unwrap();
+        assert!(
+            pos_pedal < pos_off,
+            "pedal-down at frame 140 must precede note-off at frame 160: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn hardware_half_pedal_passes_raw_value_and_combines_with_typing() {
+        let (mut c, calls) = recorder_core();
+        c.apply(Command::Sustain(48));
+        c.apply(Command::TypingSustain(true));
+        c.apply(Command::TypingSustain(false));
+        c.apply(Command::Sustain(0));
+        assert_eq!(
+            *calls.lock(),
+            ["cc 64=48", "pedal true", "cc 64=48", "pedal false"]
+        );
+    }
+
+    #[test]
+    fn set_routes_and_timeline_keeps_surviving_track_pedal_on_track_delete() {
+        let mut c = core();
+        let (slot1, slot2): (Calls, Calls) = Default::default();
+        c.apply(Command::SetSlot {
+            slot: 1,
+            instrument: Some(Box::new(Recorder(slot1.clone()))),
+            ack: None,
+        });
+        c.apply(Command::SetSlot {
+            slot: 2,
+            instrument: Some(Box::new(Recorder(slot2.clone()))),
+            ack: None,
+        });
+        c.apply(Command::SetRoutes(vec![
+            Route {
+                slot: 1,
+                channel: 0,
+            },
+            Route {
+                slot: 2,
+                channel: 0,
+            },
+        ]));
+        let note_on_track1 = TimedNote {
+            key: 60,
+            velocity: 90,
+            channel: 0,
+            track: 1,
+            track_id: 20,
+            start: 0.0,
+            end: 0.2,
+        };
+        let pedal_on_track1 = surf_core::song::TimedControl {
+            controller: CC_SUSTAIN,
+            value: 127,
+            channel: 0,
+            track: 1,
+            track_id: 20,
+            time: 0.0,
+        };
+        c.apply(Command::Play {
+            timeline: Timeline {
+                notes: vec![note_on_track1],
+                controls: vec![pedal_on_track1],
+                duration: 2.0,
+            },
+            from: 0.0,
+        });
+        secs(&mut c, 0.05);
+        slot2.lock().clear();
+
+        // Delete track 0: surviving track (slot 2) shifts from track index 1 -> 0.
+        let mut shifted_note = note_on_track1;
+        shifted_note.track = 0;
+        let mut shifted_pedal = pedal_on_track1;
+        shifted_pedal.track = 0;
+        c.apply(Command::SetRoutesAndTimeline {
+            routes: vec![Route {
+                slot: 2,
+                channel: 0,
+            }],
+            input: 0,
+            timeline: Timeline {
+                notes: vec![shifted_note],
+                controls: vec![shifted_pedal],
+                duration: 2.0,
+            },
+        });
+        assert!(
+            slot2.lock().is_empty(),
+            "surviving track must not blip pedal off on track delete: {:?}",
+            *slot2.lock()
+        );
+    }
+
+    #[test]
+    fn micro_note_releases_before_later_same_block_pedal_down() {
+        let (mut c, calls) = recorder_core();
+        let sr = c.sample_rate;
+        // Micro-note occupies frames [0, 16), pedal-down arrives at frame 32 in the same 64-frame block.
+        c.apply(Command::Play {
+            timeline: Timeline {
+                notes: vec![long(0, 60, 0.0, 16.0 / sr)],
+                controls: vec![ctrl(0, 127, 32.0 / sr)],
+                duration: 0.1,
+            },
+            from: 0.0,
+        });
+        run(&mut c, 64);
+        let seen = calls.lock().clone();
+        assert_eq!(
+            seen,
+            vec!["on 60", "off 60", "pedal true"],
+            "micro-note must end before later same-block pedal-down: {seen:?}"
+        );
     }
 }

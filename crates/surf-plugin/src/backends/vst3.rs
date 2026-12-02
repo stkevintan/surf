@@ -156,6 +156,18 @@ impl VstInstrument {
     }
 }
 
+fn prepare_buffers(buffers: &mut AudioBuffers, frames: usize) {
+    buffers.block_size = frames;
+    for channel in &mut buffers.inputs {
+        channel.resize(frames, 0.0);
+        channel.fill(0.0);
+    }
+    for channel in &mut buffers.outputs {
+        channel.resize(frames, 0.0);
+        channel.fill(0.0);
+    }
+}
+
 impl Instrument for VstInstrument {
     fn note_on(&mut self, channel: u8, key: u8, velocity: u8) {
         if let Ok(mut plugin) = self.plugin.lock()
@@ -192,36 +204,38 @@ impl Instrument for VstInstrument {
     }
 
     fn process(&mut self, out: &mut [f32], frames: usize) {
+        let frames = frames.min(out.len() / 2);
+        if frames == 0 {
+            return;
+        }
         if self.failed {
             self.silence(out, frames);
             return;
         }
-        let frames = frames.min(VST_BLOCK);
         let Ok(mut plugin) = self.plugin.lock() else {
             self.silence(out, frames);
             return;
         };
-        for channel in &mut self.buffers.outputs {
-            channel[..frames].fill(0.0);
-        }
-        let result = plugin.process_audio(&mut self.buffers);
-        drop(plugin);
-        match result {
-            Ok(()) => {
-                let left = self.buffers.outputs.first();
-                let right = self.buffers.outputs.get(1).or(left);
-                for frame in 0..frames {
-                    let l = left.map(|c| c[frame]).unwrap_or(0.0);
-                    let r = right.map(|c| c[frame]).unwrap_or(l);
-                    out[frame * 2] = l;
-                    out[frame * 2 + 1] = r;
-                }
-            }
-            Err(err) => {
+        let mut done = 0;
+        while done < frames {
+            let chunk = (frames - done).min(VST_BLOCK);
+            prepare_buffers(&mut self.buffers, chunk);
+            if let Err(err) = plugin.process_audio(&mut self.buffers) {
+                drop(plugin);
                 eprintln!("VST process failed: {err}");
                 self.failed = true;
-                self.silence(out, frames);
+                self.silence(&mut out[done * 2..], frames - done);
+                return;
             }
+            let left = self.buffers.outputs.first();
+            let right = self.buffers.outputs.get(1).or(left);
+            for frame in 0..chunk {
+                let l = left.map(|c| c[frame]).unwrap_or(0.0);
+                let r = right.map(|c| c[frame]).unwrap_or(l);
+                out[(done + frame) * 2] = l;
+                out[(done + frame) * 2 + 1] = r;
+            }
+            done += chunk;
         }
     }
 
@@ -268,4 +282,42 @@ pub fn render_vst_to_wav(
         instrument.control_change(channel, controller, value);
     }
     render_with_instrument(timeline, &mut instrument, output, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_buffers_matches_subblock_length_without_reallocating() {
+        let mut buffers = AudioBuffers::new(0, 2, VST_BLOCK, 48_000.0);
+        let orig_ptrs: Vec<*const f32> = buffers.outputs.iter().map(|c| c.as_ptr()).collect();
+        let orig_caps: Vec<usize> = buffers.outputs.iter().map(|c| c.capacity()).collect();
+
+        buffers.outputs[0][0] = 0.75;
+        prepare_buffers(&mut buffers, 16);
+        assert_eq!(buffers.block_size, 16);
+        assert!(buffers.outputs.iter().all(|c| c.len() == 16));
+        assert!(buffers.outputs[0].iter().all(|&s| s == 0.0));
+        assert_eq!(
+            buffers
+                .outputs
+                .iter()
+                .map(|c| c.as_ptr())
+                .collect::<Vec<_>>(),
+            orig_ptrs
+        );
+
+        prepare_buffers(&mut buffers, VST_BLOCK);
+        assert_eq!(buffers.block_size, VST_BLOCK);
+        assert!(buffers.outputs.iter().all(|c| c.len() == VST_BLOCK));
+        assert_eq!(
+            buffers
+                .outputs
+                .iter()
+                .map(|c| c.capacity())
+                .collect::<Vec<_>>(),
+            orig_caps
+        );
+    }
 }
