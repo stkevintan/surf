@@ -9,6 +9,7 @@ pub mod editing;
 pub mod fonts;
 pub mod icons;
 pub mod menu;
+mod plugin_host;
 pub mod rack;
 pub mod session;
 pub mod shell;

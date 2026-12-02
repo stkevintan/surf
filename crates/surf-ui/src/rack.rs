@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 
 use surf_audio::{MAX_SLOTS, Route};
 use surf_core::project::{Id, Project, Track};
-use surf_plugin::client::VstClient;
+
+use crate::plugin_host::HostHandle;
 
 /// What an engine slot holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +30,8 @@ pub enum Source {
 /// A running plugin host.
 pub struct Host {
     pub path: PathBuf,
-    pub client: VstClient,
+    pub name: String,
+    pub(crate) handle: HostHandle,
     pub slot: u8,
 }
 
@@ -63,9 +65,23 @@ impl Rack {
 
     /// The first slot nothing uses (never the spare).
     pub fn free_slot(&self) -> Option<u8> {
+        self.free_slot_reserving(0)
+    }
+
+    /// The first free slot while keeping at least `reserved` slots free for
+    /// plugins that are still loading asynchronously.
+    pub fn free_slot_reserving(&self, reserved: usize) -> Option<u8> {
+        let free: Vec<usize> = (1..self.slots.len())
+            .filter(|i| self.slots[*i].is_none())
+            .collect();
+        (free.len() > reserved).then(|| free[0] as u8)
+    }
+
+    /// Number of currently unoccupied non-spare slots.
+    pub fn free_slot_count(&self) -> usize {
         (1..self.slots.len())
-            .find(|i| self.slots[*i].is_none())
-            .map(|i| i as u8)
+            .filter(|i| self.slots[*i].is_none())
+            .count()
     }
 }
 
@@ -138,13 +154,15 @@ pub fn plan(p: &Project, slots: &[Option<Source>], failed: &HashSet<PathBuf>) ->
 }
 
 /// Where a plugin's state is parked while no track uses it, so undoing a
-/// change of instrument brings the plugin back as it was.
-pub fn parked_state_path(plugin: &Path) -> PathBuf {
+/// change of instrument brings the plugin back as it was. Scoped to
+/// `(session_id, project_gen)` so concurrent sessions or a late park from an
+/// earlier project never overwrite another project's state.
+pub fn parked_state_path(session_id: u64, project_gen: u64, plugin: &Path) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     plugin.hash(&mut hasher);
     std::env::temp_dir().join(format!(
-        "surf-{}-vst-{:016x}.state",
+        "surf-{}-{session_id}-{project_gen}-vst-{:016x}.state",
         std::process::id(),
         hasher.finish()
     ))

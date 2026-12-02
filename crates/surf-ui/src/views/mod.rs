@@ -32,7 +32,7 @@ pub fn instrument_name(s: &Session, track: &surf_core::project::Track) -> String
             let name = s
                 .rack
                 .host(path)
-                .map(|h| h.client.name.clone())
+                .map(|h| h.name.clone())
                 .unwrap_or_else(|| {
                     path.file_stem()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -40,6 +40,8 @@ pub fn instrument_name(s: &Session, track: &surf_core::project::Track) -> String
                 });
             if s.rack.failed.contains(path) {
                 format!("{name} (offline)")
+            } else if s.is_loading_plugin(path) {
+                format!("{name} (loading…)")
             } else {
                 name
             }
