@@ -175,10 +175,21 @@ impl SoundFontBank {
         &self.presets
     }
 
+    /// Whether `self` and `other` share the exact same parsed SoundFont buffer.
+    pub fn shares_font_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.font, &other.font)
+    }
+
     /// Create an instrument instance sharing this bank's sample memory.
     pub fn instantiate(&self, sample_rate: u32) -> Result<SoundFontInstrument> {
         SoundFontInstrument::new(self.clone(), sample_rate)
     }
+}
+
+/// Whether `sample_rate` is inside the range supported by the SoundFont
+/// synthesizer (`16_000..=192_000` Hz).
+pub fn is_supported_sample_rate(sample_rate: u32) -> bool {
+    (MIN_SAMPLE_RATE as u32..=MAX_SAMPLE_RATE as u32).contains(&sample_rate)
 }
 
 fn choose_default_preset(presets: &[PresetInfo]) -> PresetInfo {
@@ -196,6 +207,7 @@ pub struct SoundFontInstrument {
     bank: SoundFontBank,
     synth: Synthesizer,
     sample_rate: i32,
+    sample_rate_supported: bool,
     master_gain: f32,
     channel_bank: [u8; 16],
     channel_program: [u8; 16],
@@ -207,14 +219,19 @@ pub struct SoundFontInstrument {
 
 impl SoundFontInstrument {
     /// Construct a new SoundFont instrument sharing `bank`'s sample PCM.
+    ///
+    /// Returns an error when `sample_rate` is outside the SoundFont engine's
+    /// supported range (`16_000..=192_000` Hz) rather than clamping and playing
+    /// pitch-shifted audio.
     pub fn new(bank: SoundFontBank, sample_rate: u32) -> Result<Self> {
-        let clamped_sr = clamp_sample_rate(sample_rate as f32);
+        let sr = validate_sample_rate(sample_rate as f32)?;
         let default_bank = bank.default_preset.bank.clamp(0, 127) as u8;
         let default_program = bank.default_preset.program.clamp(0, 127) as u8;
         let mut inst = Self {
-            synth: build_synth(&bank.font, clamped_sr, 1.0)?,
+            synth: build_synth(&bank.font, sr, 1.0)?,
             bank,
-            sample_rate: clamped_sr,
+            sample_rate: sr,
+            sample_rate_supported: true,
             master_gain: 1.0,
             channel_bank: [default_bank; 16],
             channel_program: [default_program; 16],
@@ -335,6 +352,10 @@ impl Instrument for SoundFontInstrument {
 
     fn process(&mut self, out: &mut [f32], frames: usize) {
         let total = frames.min(out.len() / 2);
+        if !self.sample_rate_supported {
+            out[..total * 2].fill(0.0);
+            return;
+        }
         let mut done = 0;
         while done < total {
             let chunk = (total - done).min(SCRATCH_FRAMES);
@@ -357,14 +378,26 @@ impl Instrument for SoundFontInstrument {
     }
 
     fn set_sample_rate(&mut self, sample_rate: f32) {
-        let sr = clamp_sample_rate(sample_rate);
-        if sr == self.sample_rate {
-            return;
-        }
-        if let Ok(synth) = build_synth(&self.bank.font, sr, self.master_gain) {
-            self.synth = synth;
-            self.sample_rate = sr;
-            self.apply_channel_state();
+        match validate_sample_rate(sample_rate) {
+            Ok(sr) => {
+                if self.sample_rate_supported && sr == self.sample_rate {
+                    return;
+                }
+                if let Ok(synth) = build_synth(&self.bank.font, sr, self.master_gain) {
+                    self.synth = synth;
+                    self.sample_rate = sr;
+                    self.sample_rate_supported = true;
+                    self.apply_channel_state();
+                } else {
+                    self.sample_rate_supported = false;
+                }
+            }
+            Err(_) => {
+                // Never synthesize at a clamped rate (which plays out-of-tune
+                // and time-warped); silence output until a supported rate is set.
+                self.synth.note_off_all(true);
+                self.sample_rate_supported = false;
+            }
         }
     }
 
@@ -373,11 +406,17 @@ impl Instrument for SoundFontInstrument {
     }
 }
 
-fn clamp_sample_rate(sample_rate: f32) -> i32 {
+fn validate_sample_rate(sample_rate: f32) -> Result<i32> {
     if !sample_rate.is_finite() || sample_rate <= 0.0 {
-        return crate::SAMPLE_RATE as i32;
+        bail!("invalid SoundFont sample rate {sample_rate} Hz");
     }
-    (sample_rate.round() as i32).clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE)
+    let rounded = sample_rate.round();
+    if rounded < MIN_SAMPLE_RATE as f32 || rounded > MAX_SAMPLE_RATE as f32 {
+        bail!(
+            "unsupported SoundFont sample rate {rounded:.0} Hz (supported range: {MIN_SAMPLE_RATE}–{MAX_SAMPLE_RATE} Hz)"
+        );
+    }
+    Ok(rounded as i32)
 }
 
 fn build_synth(font: &Arc<SoundFont>, sample_rate: i32, master_gain: f32) -> Result<Synthesizer> {
@@ -421,6 +460,48 @@ pub fn search_dirs() -> Vec<PathBuf> {
         push(cwd.join("assets").join("soundfonts"));
     }
 
+    for dir in platform_soundfont_dirs() {
+        push(dir);
+    }
+
+    dirs
+}
+
+fn platform_soundfont_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Audio/Sounds/Banks"));
+        }
+        dirs.push(PathBuf::from("/Library/Audio/Sounds/Banks"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(xdg);
+            dirs.push(base.join("sounds/sf2"));
+            dirs.push(base.join("soundfonts"));
+        } else if let Some(home) = std::env::var_os("HOME") {
+            let base = PathBuf::from(home).join(".local/share");
+            dirs.push(base.join("sounds/sf2"));
+            dirs.push(base.join("soundfonts"));
+        }
+        dirs.push(PathBuf::from("/usr/local/share/sounds/sf2"));
+        dirs.push(PathBuf::from("/usr/local/share/soundfonts"));
+        dirs.push(PathBuf::from("/usr/share/sounds/sf2"));
+        dirs.push(PathBuf::from("/usr/share/soundfonts"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(common) = std::env::var_os("COMMONPROGRAMFILES").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(common).join("SoundFonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(local).join("Programs\\Common\\SoundFonts"));
+        }
+        dirs.push(PathBuf::from(r"C:\SoundFonts"));
+    }
     dirs
 }
 
@@ -894,5 +975,47 @@ mod tests {
         assert_eq!(loaded.path(), Some(piano_sf2.as_path()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_unsupported_sample_rates_and_silences_out_of_range_reroute() {
+        let bank = test_bank();
+        assert!(!is_supported_sample_rate(8_000));
+        assert!(is_supported_sample_rate(16_000));
+        assert!(is_supported_sample_rate(48_000));
+        assert!(is_supported_sample_rate(192_000));
+        assert!(!is_supported_sample_rate(384_000));
+
+        assert!(bank.instantiate(8_000).is_err());
+        assert!(bank.instantiate(384_000).is_err());
+
+        let mut inst = bank.instantiate(48_000).unwrap();
+        inst.set_sample_rate(384_000.0);
+        inst.note_on(0, 60, 100);
+        let mut buf = vec![1.0f32; 4800 * 2];
+        inst.process(&mut buf, 4800);
+        assert_eq!(
+            rms(&buf),
+            0.0,
+            "out-of-range sample rate must silence rather than play pitch-shifted audio"
+        );
+
+        // Restoring a supported sample rate resumes normal synthesis.
+        inst.set_sample_rate(48_000.0);
+        inst.note_on(0, 60, 100);
+        inst.process(&mut buf, 4800);
+        assert!(rms(&buf) > 1e-3);
+    }
+
+    #[test]
+    fn search_dirs_includes_platform_soundfont_roots() {
+        let dirs = search_dirs();
+        assert!(dirs.contains(&surf_platform::soundfonts_dir()));
+        #[cfg(target_os = "macos")]
+        assert!(dirs.contains(&PathBuf::from("/Library/Audio/Sounds/Banks")));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert!(dirs.contains(&PathBuf::from("/usr/share/sounds/sf2")));
+        #[cfg(windows)]
+        assert!(dirs.contains(&PathBuf::from(r"C:\SoundFonts")));
     }
 }

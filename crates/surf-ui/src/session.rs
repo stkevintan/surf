@@ -103,15 +103,13 @@ struct PluginLoadDone {
 }
 
 struct PendingSoundFontLoad {
-    project_gen: u64,
     assign_tracks: Vec<Id>,
     clear_history_if_clean: bool,
+    set_as_default: bool,
 }
 
 struct SoundFontLoadDone {
     path: PathBuf,
-    project_gen: u64,
-    is_default: bool,
     result: anyhow::Result<SoundFontBank>,
 }
 
@@ -180,8 +178,11 @@ pub struct Session {
     /// Optional default sampled piano SoundFont backing tracks with
     /// `instrument == None` (and slot 0).
     default_soundfont: Option<SoundFontBank>,
-    loading_default_soundfont: Option<PathBuf>,
-    /// In-flight background `.sf2` loads, keyed by absolute path.
+    /// Whether startup and `SCAN` automatically upgrade the default piano when
+    /// a SoundFont is discovered (disabled in isolated test sessions).
+    auto_discover_soundfonts: bool,
+    /// In-flight background `.sf2` loads (both per-track and default piano),
+    /// keyed by absolute path so the same file is never parsed twice.
     loading_soundfonts: BTreeMap<PathBuf, PendingSoundFontLoad>,
     sf_load_tx: Sender<SoundFontLoadDone>,
     sf_load_rx: Receiver<SoundFontLoadDone>,
@@ -328,7 +329,7 @@ impl Session {
             load_rx,
             soundfonts: HashMap::new(),
             default_soundfont: None,
-            loading_default_soundfont: None,
+            auto_discover_soundfonts,
             loading_soundfonts: BTreeMap::new(),
             sf_load_tx,
             sf_load_rx,
@@ -661,16 +662,23 @@ impl Session {
         })
     }
 
-    /// Whether any SoundFont file is currently loading for the active project.
+    /// Whether any SoundFont file is currently loading (per-track or default piano).
     pub fn is_loading_soundfonts(&self) -> bool {
         self.loading_soundfont_count() > 0
     }
 
+    /// Whether any track-assigned or track-referenced SoundFont is currently loading.
+    fn is_loading_track_soundfonts(&self) -> bool {
+        self.loading_soundfonts
+            .iter()
+            .any(|(path, pending)| self.is_track_sf_load_wanted(path, pending))
+    }
+
     /// Whether `path` is currently loading in the background as a SoundFont.
     pub fn is_loading_soundfont(&self, path: &Path) -> bool {
-        self.loading_soundfonts.get(path).is_some_and(|pending| {
-            pending.project_gen == self.project_gen && self.is_sf_load_wanted(path, pending)
-        })
+        self.loading_soundfonts
+            .get(path)
+            .is_some_and(|pending| self.is_sf_load_wanted(path, pending))
     }
 
     /// Whether `path` (plugin or SoundFont) is currently loading in the background.
@@ -683,9 +691,11 @@ impl Session {
         self.default_soundfont.as_ref().map(SoundFontBank::name)
     }
 
-    /// Whether a default sampled piano SoundFont is currently loading at startup.
+    /// Whether a default sampled piano SoundFont is currently loading.
     pub fn is_loading_default_soundfont(&self) -> bool {
-        self.loading_default_soundfont.is_some()
+        self.loading_soundfonts
+            .values()
+            .any(|pending| pending.set_as_default)
     }
 
     /// Display name of a loaded SoundFont bank by path, if cached.
@@ -735,9 +745,7 @@ impl Session {
     pub fn loading_soundfont_count(&self) -> usize {
         self.loading_soundfonts
             .iter()
-            .filter(|(path, pending)| {
-                pending.project_gen == self.project_gen && self.is_sf_load_wanted(path, pending)
-            })
+            .filter(|(path, pending)| self.is_sf_load_wanted(path, pending))
             .count()
     }
 
@@ -753,7 +761,7 @@ impl Session {
                 .any(|t| t.instrument.as_deref() == Some(path) && !self.rack.failed.contains(path))
     }
 
-    fn is_sf_load_wanted(&self, path: &Path, pending: &PendingSoundFontLoad) -> bool {
+    fn is_track_sf_load_wanted(&self, path: &Path, pending: &PendingSoundFontLoad) -> bool {
         pending
             .assign_tracks
             .iter()
@@ -763,6 +771,10 @@ impl Session {
                 .tracks
                 .iter()
                 .any(|t| t.instrument.as_deref() == Some(path) && !self.rack.failed.contains(path))
+    }
+
+    fn is_sf_load_wanted(&self, path: &Path, pending: &PendingSoundFontLoad) -> bool {
+        pending.set_as_default || self.is_track_sf_load_wanted(path, pending)
     }
 
     fn max_plugin_hosts(&self) -> usize {
@@ -893,7 +905,7 @@ impl Session {
                     {
                         continue;
                     }
-                    self.spawn_soundfont_load(path.clone(), None, false);
+                    self.spawn_soundfont_load(path.clone(), None, false, false);
                 }
                 Source::Piano(_) => {}
             }
@@ -1084,18 +1096,15 @@ impl Session {
 
     fn spawn_default_soundfont_load(&mut self, path: PathBuf) {
         let path = std::path::absolute(&path).unwrap_or(path);
-        self.loading_default_soundfont = Some(path.clone());
-        let project_gen = self.project_gen;
-        let tx = self.sf_load_tx.clone();
-        std::thread::spawn(move || {
-            let result = SoundFontBank::load(&path);
-            let _ = tx.send(SoundFontLoadDone {
-                path,
-                project_gen,
-                is_default: true,
-                result,
-            });
-        });
+        if let Some(bank) = self.soundfonts.get(&path).cloned() {
+            self.set_default_soundfont(Some(bank));
+            return;
+        }
+        if let Some(pending) = self.loading_soundfonts.get_mut(&path) {
+            pending.set_as_default = true;
+            return;
+        }
+        self.spawn_soundfont_load(path, None, false, true);
     }
 
     fn spawn_soundfont_load(
@@ -1103,8 +1112,8 @@ impl Session {
         path: PathBuf,
         assign_track: Option<Id>,
         clear_history_if_clean: bool,
+        set_as_default: bool,
     ) {
-        let project_gen = self.project_gen;
         let tx = self.sf_load_tx.clone();
         let mut assign_tracks = Vec::new();
         if let Some(track) = assign_track {
@@ -1113,19 +1122,14 @@ impl Session {
         self.loading_soundfonts.insert(
             path.clone(),
             PendingSoundFontLoad {
-                project_gen,
                 assign_tracks,
                 clear_history_if_clean,
+                set_as_default,
             },
         );
         std::thread::spawn(move || {
             let result = SoundFontBank::load(&path);
-            let _ = tx.send(SoundFontLoadDone {
-                path,
-                project_gen,
-                is_default: false,
-                result,
-            });
+            let _ = tx.send(SoundFontLoadDone { path, result });
         });
     }
 
@@ -1144,58 +1148,39 @@ impl Session {
 
     fn poll_soundfont_loads(&mut self) {
         while let Ok(done) = self.sf_load_rx.try_recv() {
-            if done.is_default {
-                if self.loading_default_soundfont.as_deref() == Some(done.path.as_path()) {
-                    self.loading_default_soundfont = None;
+            let Some(pending) = self.loading_soundfonts.remove(&done.path) else {
+                if let Ok(bank) = done.result {
+                    self.soundfonts.entry(done.path).or_insert(bank);
                 }
-                match done.result {
-                    Ok(bank) => {
-                        let name = bank.name().to_string();
-                        self.register_soundfont_scan_entry(&done.path, &name);
-                        self.soundfonts.insert(done.path, bank.clone());
-                        self.set_default_soundfont(Some(bank));
-                    }
-                    Err(err) => {
+                continue;
+            };
+            let wanted_by_track = self.is_track_sf_load_wanted(&done.path, &pending);
+            match done.result {
+                Err(err) => {
+                    if wanted_by_track {
+                        self.rack.failed.insert(done.path.clone());
+                        let handled_by_open = self
+                            .finish_pending_open_for(&done.path, Some(plugin_label(&done.path)));
+                        if !handled_by_open {
+                            self.status =
+                                format!("Could not load {}: {err:#}", plugin_label(&done.path));
+                        }
+                        self.sync_instruments();
+                    } else if pending.set_as_default {
                         self.status = format!(
                             "Could not load default piano SoundFont {}: {err:#} — using built-in piano",
                             plugin_label(&done.path)
                         );
                     }
                 }
-                continue;
-            }
-
-            if done.project_gen != self.project_gen {
-                if let Ok(bank) = done.result {
-                    self.soundfonts.entry(done.path).or_insert(bank);
-                }
-                continue;
-            }
-            if self
-                .loading_soundfonts
-                .get(&done.path)
-                .is_some_and(|p| p.project_gen != done.project_gen)
-            {
-                continue;
-            }
-            let Some(pending) = self.loading_soundfonts.remove(&done.path) else {
-                continue;
-            };
-            match done.result {
-                Err(err) => {
-                    self.rack.failed.insert(done.path.clone());
-                    let handled_by_open =
-                        self.finish_pending_open_for(&done.path, Some(plugin_label(&done.path)));
-                    if !handled_by_open {
-                        self.status =
-                            format!("Could not load {}: {err:#}", plugin_label(&done.path));
-                    }
-                    self.sync_instruments();
-                }
                 Ok(bank) => {
                     let name = bank.name().to_string();
                     self.register_soundfont_scan_entry(&done.path, &name);
-                    self.soundfonts.insert(done.path.clone(), bank);
+                    self.soundfonts.insert(done.path.clone(), bank.clone());
+
+                    if pending.set_as_default {
+                        self.set_default_soundfont(Some(bank));
+                    }
 
                     let assign_tracks: Vec<Id> = pending
                         .assign_tracks
@@ -1211,7 +1196,9 @@ impl Session {
                     }
                     // If tracks already referenced this SoundFont (e.g. from
                     // open_project or Undo), bind their slots now.
-                    self.sync_instruments();
+                    if wanted_by_track {
+                        self.sync_instruments();
+                    }
                     let handled_by_open = self.finish_pending_open_for(&done.path, None);
                     if !handled_by_open && !assign_tracks.is_empty() {
                         self.status = format!("Loaded SoundFont {name}");
@@ -1480,8 +1467,8 @@ impl Session {
             self.status = "Already saving · wait for it to finish".to_string();
             return Saved::Failed;
         }
-        if self.is_loading_plugins() {
-            self.status = "Wait for plugins to finish loading before saving".to_string();
+        if self.is_loading_plugins() || self.is_loading_track_soundfonts() {
+            self.status = "Wait for instruments to finish loading before saving".to_string();
             return Saved::Failed;
         }
         // Seal any open drag before snapshotting project & history serial.
@@ -1719,7 +1706,10 @@ impl Session {
         for (path, pending) in std::mem::take(&mut self.loading_plugins) {
             self.record_retiring(path, pending.done);
         }
-        self.loading_soundfonts.clear();
+        for pending in self.loading_soundfonts.values_mut() {
+            pending.assign_tracks.clear();
+            pending.clear_history_if_clean = false;
+        }
         self.pending_open = None;
         for host in std::mem::take(&mut self.rack.hosts) {
             self.audio.set_slot(host.slot, None);
@@ -1750,9 +1740,7 @@ impl Session {
         loading.extend(
             self.loading_soundfonts
                 .iter()
-                .filter(|(p, pending)| {
-                    pending.project_gen == self.project_gen && self.is_sf_load_wanted(p, pending)
-                })
+                .filter(|(p, pending)| self.is_track_sf_load_wanted(p, pending))
                 .map(|(p, _)| p.clone()),
         );
         if loading.is_empty() {
@@ -1986,7 +1974,11 @@ impl Session {
                         Some(Source::SoundFont(_, sf_path)) => {
                             self.soundfonts.get(sf_path).cloned()
                         }
-                        Some(Source::Piano(_)) | None => self.default_soundfont.clone(),
+                        Some(Source::Piano(_)) | None => self
+                            .default_soundfont
+                            .as_ref()
+                            .filter(|_| soundfont::is_supported_sample_rate(sample_rate))
+                            .cloned(),
                         Some(Source::Plugin(_)) => None,
                     };
                     pianos.push((stem, timeline, gain_of(slot), bank));
@@ -2145,11 +2137,13 @@ impl Session {
 
     /// Walk the standard VST and SoundFont folders and show what is installed.
     ///
-    /// Only the filesystem is touched here — no plugin or SoundFont is loaded —
-    /// so this can run on the UI thread without blocking or crashing.
+    /// Only the filesystem is touched on the UI thread; if no default sampled
+    /// piano is loaded yet and auto-discovery is enabled, a newly installed
+    /// default SoundFont is queued to load in the background.
     pub fn scan_plugins(&mut self) {
         self.plugin_scan = vst_scan::scan_plugin_paths();
         self.soundfont_scan = soundfont::scan_soundfonts();
+        let upgrading_default = self.maybe_load_default_soundfont_from_scan();
         self.status = match (self.plugin_scan.len(), self.soundfont_scan.len()) {
             (0, 0) => format!(
                 "No plugins or SoundFonts found — add folders with {} or {}",
@@ -2157,11 +2151,31 @@ impl Session {
                 soundfont::EXTRA_DIRS_ENV
             ),
             (p, 0) => format!("Found {p} plugin(s) — click one in the Library to load it"),
+            (0, s) if upgrading_default => {
+                format!("Found {s} SoundFont(s) · loading default piano…")
+            }
             (0, s) => format!("Found {s} SoundFont(s) — click one in the Library to load it"),
+            (p, s) if upgrading_default => {
+                format!("Found {p} plugin(s) and {s} SoundFont(s) · loading default piano…")
+            }
             (p, s) => format!(
                 "Found {p} plugin(s) and {s} SoundFont(s) — click one in the Library to load it"
             ),
         };
+    }
+
+    fn maybe_load_default_soundfont_from_scan(&mut self) -> bool {
+        if !self.auto_discover_soundfonts
+            || self.default_soundfont.is_some()
+            || self.is_loading_default_soundfont()
+        {
+            return false;
+        }
+        let Some(default_path) = soundfont::default_soundfont_path(&self.soundfont_scan) else {
+            return false;
+        };
+        self.spawn_default_soundfont_load(default_path);
+        self.is_loading_default_soundfont() || self.default_soundfont.is_some()
     }
 
     pub fn load_scanned_plugin(&mut self, index: usize) {
@@ -2225,7 +2239,7 @@ impl Session {
             return;
         }
 
-        self.spawn_soundfont_load(path.clone(), Some(track), clear_history_if_clean);
+        self.spawn_soundfont_load(path.clone(), Some(track), clear_history_if_clean, false);
         self.status = format!("Loading {}…", plugin_label(&path));
     }
 
@@ -5341,6 +5355,106 @@ mod tests {
             read_window_rms(&wav_default, 0.35, 0.75) > 0.01,
             "default sampled piano WAV should sustain while CC 64 is held"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_and_track_soundfont_loads_deduplicate_and_guard_export_and_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "surf-sf2-dedup-{}",
+            NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sf2_path = dir.join("UprightPiano.sf2");
+        let sf2_abs = std::path::absolute(&sf2_path).unwrap();
+        let proj_path = dir.join("pending.surf");
+        std::fs::write(&sf2_path, soundfont::synthetic_test_sf2()).unwrap();
+
+        let mut s = Session::with_plugin_backend(Arc::new(VstBackend::production()));
+        let t0 = s.project.tracks[0].id;
+        s.set_input_track(Some(t0));
+
+        // Start a default piano load: WAV export must wait until it finishes.
+        s.spawn_default_soundfont_load(sf2_path.clone());
+        assert!(s.is_loading_default_soundfont());
+        assert!(s.is_loading_soundfonts());
+        assert!(
+            !s.can_export_wav(),
+            "WAV export must wait while default SoundFont is loading"
+        );
+        assert!(
+            s.status.contains("Wait for instruments"),
+            "status: {}",
+            s.status
+        );
+
+        // Request the exact same .sf2 for track 0 before the default load lands:
+        // must reuse the single in-flight load rather than spawning a second parse,
+        // and must block saving until the track assignment resolves.
+        s.load_soundfont_path(sf2_path.clone());
+        assert_eq!(
+            s.loading_soundfonts.len(),
+            1,
+            "default and per-track load of the same .sf2 must coalesce"
+        );
+        assert_eq!(
+            s.save_project_to(proj_path.clone()),
+            Saved::Failed,
+            "save_project_to must wait while a track SoundFont load is pending"
+        );
+        assert!(
+            s.status.contains("Wait for instruments"),
+            "status: {}",
+            s.status
+        );
+        assert!(!proj_path.exists());
+
+        tick_until(&mut s, |s| !s.is_loading_soundfonts());
+        assert!(!s.is_loading_default_soundfont());
+        assert_eq!(
+            s.project.track(t0).unwrap().instrument,
+            Some(sf2_abs.clone())
+        );
+        let default_bank = s.default_soundfont.as_ref().expect("default bank loaded");
+        let track_bank = s.soundfonts.get(&sf2_abs).expect("cached bank loaded");
+        assert!(
+            default_bank.shares_font_with(track_bank),
+            "default piano and per-track bank must share one parsed Arc<SoundFont>"
+        );
+        assert_eq!(s.save_project_to(proj_path.clone()), Saved::Yes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_auto_discovers_newly_installed_default_piano() {
+        let dir = std::env::temp_dir().join(format!(
+            "surf-sf2-rescan-{}",
+            NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sf2_path = dir.join("UprightPianoKW.sf2");
+        let sf2_abs = std::path::absolute(&sf2_path).unwrap();
+        std::fs::write(&sf2_path, soundfont::synthetic_test_sf2()).unwrap();
+
+        let mut s = Session::with_plugin_backend(Arc::new(VstBackend::production()));
+        s.soundfont_scan = soundfont::scan_folder(&dir);
+
+        // Disabled auto-discovery leaves default piano untouched.
+        assert!(!s.maybe_load_default_soundfont_from_scan());
+        assert!(s.default_soundfont_name().is_none());
+
+        // Enabling auto-discovery (as in production Session::new) lets SCAN
+        // upgrade the default piano automatically.
+        s.auto_discover_soundfonts = true;
+        assert!(s.maybe_load_default_soundfont_from_scan());
+        tick_until(&mut s, |s| !s.is_loading_soundfonts());
+        assert_eq!(s.default_soundfont_name(), Some("UprightPianoKW"));
+        assert!(s.soundfonts.contains_key(&sf2_abs));
+
+        // Subsequent scans are a no-op once a default piano is already loaded.
+        assert!(!s.maybe_load_default_soundfont_from_scan());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
