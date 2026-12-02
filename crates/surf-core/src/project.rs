@@ -13,7 +13,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::song::{self, ControlChange, Song, Tempo, TimedControl, TimedNote, Timeline};
+use crate::song::{
+    self, CC_SUSTAIN, ControlChange, Song, Tempo, TimedControl, TimedNote, Timeline,
+};
 
 /// Stable identity of a track, region, note or control event within a project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -318,15 +320,12 @@ impl Project {
                         duration_ticks: n.len.min(r.len - n.start).max(1),
                     });
                 }
-                for c in &r.controls {
-                    if c.tick > r.len {
-                        continue;
-                    }
+                for (tick, controller, value) in region_controls(r) {
                     s.controls.push(ControlChange {
-                        controller: c.controller.min(127),
-                        value: c.value.min(127),
+                        controller,
+                        value,
                         channel: t.channel,
-                        tick: r.start + c.tick,
+                        tick,
                     });
                 }
             }
@@ -420,28 +419,30 @@ impl Project {
         })
     }
 
-    /// Control events inside their regions (inclusive of the region end), in
-    /// seconds, with their track index.
+    /// Control events inside their regions, in seconds, with their track index.
+    /// An active sustain pedal at a region's end receives a synthetic release
+    /// at `r.start + r.len` so trimmed or split regions never stick down.
     fn placed_controls(&self) -> impl Iterator<Item = (usize, TimedControl)> + '_ {
         let tempo = self.to_song_tempo();
         self.tracks.iter().enumerate().flat_map(move |(i, t)| {
             let tempo = tempo.clone();
             t.regions.iter().flat_map(move |r| {
                 let tempo = tempo.clone();
-                r.controls.iter().filter(|c| c.tick <= r.len).map(move |c| {
-                    let tick = r.start + c.tick;
-                    (
-                        i,
-                        TimedControl {
-                            controller: c.controller.min(127),
-                            value: c.value.min(127),
-                            channel: t.channel,
-                            track: i as u16,
-                            track_id: t.id.0,
-                            time: tempo.tick_to_sec(tick),
-                        },
-                    )
-                })
+                region_controls(r)
+                    .into_iter()
+                    .map(move |(tick, controller, value)| {
+                        (
+                            i,
+                            TimedControl {
+                                controller,
+                                value,
+                                channel: t.channel,
+                                track: i as u16,
+                                track_id: t.id.0,
+                                time: tempo.tick_to_sec(tick),
+                            },
+                        )
+                    })
             })
         })
     }
@@ -508,6 +509,36 @@ fn track_name(channel: u8, several: bool) -> String {
     } else {
         "Grand Piano".to_string()
     }
+}
+
+/// Control events inside one region at absolute ticks. Non-zero sustain events
+/// strictly at `r.len` are skipped (matching note clipping), and if the last
+/// in-range sustain value is non-zero a synthetic CC 64 = 0 is emitted at
+/// `r.start + r.len` so trimmed or split regions never leave sustain down.
+fn region_controls(r: &Region) -> Vec<(u64, u8, u8)> {
+    let mut in_range: Vec<&ControlEvent> = r
+        .controls
+        .iter()
+        .filter(|c| {
+            c.tick < r.len || (c.tick == r.len && (c.controller != CC_SUSTAIN || c.value == 0))
+        })
+        .collect();
+    in_range.sort_by_key(|c| (c.tick, c.controller, c.value));
+
+    let mut out = Vec::with_capacity(in_range.len() + 1);
+    let mut last_sustain = 0u8;
+    for c in in_range {
+        let controller = c.controller.min(127);
+        let value = c.value.min(127);
+        if controller == CC_SUSTAIN {
+            last_sustain = value;
+        }
+        out.push((r.start + c.tick, controller, value));
+    }
+    if last_sustain > 0 {
+        out.push((r.start + r.len, CC_SUSTAIN, 0));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -667,5 +698,104 @@ mod tests {
             .map(|n| n.key)
             .collect();
         assert_eq!(keys, vec![60]);
+    }
+
+    #[test]
+    fn trimmed_or_unclosed_sustain_closes_at_region_end() {
+        let mut p = Project::from_song(&two_channel_song());
+        let id1 = p.alloc();
+        let id2 = p.alloc();
+        let r = &mut p.tracks[0].regions[0];
+        r.len = 960;
+        r.controls = vec![
+            ControlEvent {
+                id: id1,
+                controller: CC_SUSTAIN,
+                value: 127,
+                tick: 240,
+            },
+            // Past the trimmed region end — filtered out.
+            ControlEvent {
+                id: id2,
+                controller: CC_SUSTAIN,
+                value: 0,
+                tick: 1440,
+            },
+        ];
+
+        let song = p.to_song();
+        let song_cc: Vec<(u64, u8, u8)> = song
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.controller, c.value))
+            .collect();
+        assert_eq!(song_cc, vec![(240, CC_SUSTAIN, 127), (960, CC_SUSTAIN, 0)]);
+
+        let tl = p.timeline();
+        let tl_cc: Vec<(u64, u8, u8)> = tl
+            .controls
+            .iter()
+            .map(|c| (p.sec_to_tick(c.time), c.controller, c.value))
+            .collect();
+        assert_eq!(tl_cc, vec![(240, CC_SUSTAIN, 127), (960, CC_SUSTAIN, 0)]);
+
+        // A second region starting right at 960 with pedal-down at tick 0 sorts
+        // after the first region's synthetic release, so sustain stays active.
+        let r2_id = p.alloc();
+        let c3 = p.alloc();
+        let c4 = p.alloc();
+        p.tracks[0].regions.push(Region {
+            id: r2_id,
+            name: "Part 2".to_string(),
+            start: 960,
+            len: 480,
+            notes: Vec::new(),
+            controls: vec![
+                ControlEvent {
+                    id: c3,
+                    controller: CC_SUSTAIN,
+                    value: 127,
+                    tick: 0,
+                },
+                ControlEvent {
+                    id: c4,
+                    controller: CC_SUSTAIN,
+                    value: 0,
+                    tick: 480,
+                },
+            ],
+        });
+        let song2 = p.to_song();
+        let song2_cc: Vec<(u64, u8, u8)> = song2
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.controller, c.value))
+            .collect();
+        assert_eq!(
+            song2_cc,
+            vec![
+                (240, CC_SUSTAIN, 127),
+                (960, CC_SUSTAIN, 0),
+                (960, CC_SUSTAIN, 127),
+                (1440, CC_SUSTAIN, 0),
+            ],
+            "synthetic release precedes adjacent pedal-down and does not duplicate explicit end release"
+        );
+    }
+
+    #[test]
+    fn nonzero_sustain_strictly_at_region_end_is_skipped() {
+        let mut p = Project::from_song(&two_channel_song());
+        let id = p.alloc();
+        let r = &mut p.tracks[0].regions[0];
+        r.len = 480;
+        r.controls = vec![ControlEvent {
+            id,
+            controller: CC_SUSTAIN,
+            value: 127,
+            tick: 480,
+        }];
+        assert!(p.to_song().controls.is_empty());
+        assert!(p.timeline().controls.is_empty());
     }
 }

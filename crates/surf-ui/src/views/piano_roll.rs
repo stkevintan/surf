@@ -85,7 +85,12 @@ pub fn bar(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
             on_click(
                 segment(l.label(), lane == l).id(SharedString::from(format!("rl-{}", l.label()))),
                 cx,
-                move |a| a.ui.edit.roll_lane = l,
+                move |a| {
+                    a.ui.edit.roll_lane = l;
+                    if l != RollLane::Sustain {
+                        a.ui.edit.controls.clear();
+                    }
+                },
             )
         })))
 }
@@ -1028,7 +1033,10 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
         Area::LaneHeader => {
             app.ui.edit.roll_lane = match app.ui.edit.roll_lane {
                 RollLane::Velocity => RollLane::Sustain,
-                RollLane::Sustain => RollLane::Velocity,
+                RollLane::Sustain => {
+                    app.ui.edit.controls.clear();
+                    RollLane::Velocity
+                }
             };
         }
         Area::Lane => {
@@ -1037,6 +1045,7 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
             };
             match app.ui.edit.roll_lane {
                 RollLane::Velocity => {
+                    app.ui.edit.controls.clear();
                     let p = &app.session.project;
                     let Some(id) = stem_at(p, region, &g, x, &app.ui.edit.notes) else {
                         return;
@@ -1132,13 +1141,18 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
                                 .filter(|c| app.ui.edit.controls.contains(&c.id))
                                 .map(|c| (c.id, c.tick, c.value))
                                 .collect();
-                            app.ui.drag = Some(Drag::Control { x0: x, y0: y, base });
+                            app.ui.drag = Some(Drag::Control {
+                                x0: x,
+                                y0: y,
+                                base,
+                                adding: false,
+                            });
                         }
                         (Tool::Pencil, None) => {
                             let tick = snap(g.tick_at(x), grid).max(0) as u64;
                             let value = lane_value_at(&g, y);
                             let id = app.session.project.alloc();
-                            app.session.apply(
+                            app.session.preview(
                                 "Add Sustain",
                                 Edit::AddControls {
                                     region,
@@ -1156,6 +1170,7 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
                                 x0: x,
                                 y0: y,
                                 base: vec![(id, tick, value)],
+                                adding: true,
                             });
                         }
                         (_, None) => {
@@ -1168,6 +1183,7 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
             }
         }
         Area::Grid => {
+            app.ui.edit.controls.clear();
             let Some(region) = app.ui.edit.edit_region else {
                 app.session.status = "Select a region in the Tracks area first".to_string();
                 return;
@@ -1391,7 +1407,12 @@ pub(crate) fn pointer_move(app: &mut SurfApp, e: &MouseMoveEvent) -> bool {
             app.session
                 .preview("Change Velocity", Edit::SetVelocity { region, velocities });
         }
-        Drag::Control { x0, y0, base } => {
+        Drag::Control {
+            x0,
+            y0,
+            base,
+            adding,
+        } => {
             if (x - x0).abs() < DRAG_SLOP && (y - y0).abs() < DRAG_SLOP {
                 return false;
             }
@@ -1420,13 +1441,32 @@ pub(crate) fn pointer_move(app: &mut SurfApp, e: &MouseMoveEvent) -> bool {
             } else {
                 app.session.status = format!("Sustain ({} pts)", controls.len());
             }
-            app.session.preview(
-                "Edit Sustain",
-                Edit::SetControls {
-                    region,
-                    updates: controls,
-                },
-            );
+            if adding {
+                let added = controls
+                    .into_iter()
+                    .map(|(id, tick, value)| ControlEvent {
+                        id,
+                        controller: CC_SUSTAIN,
+                        value,
+                        tick,
+                    })
+                    .collect();
+                app.session.preview(
+                    "Add Sustain",
+                    Edit::AddControls {
+                        region,
+                        controls: added,
+                    },
+                );
+            } else {
+                app.session.preview(
+                    "Edit Sustain",
+                    Edit::SetControls {
+                        region,
+                        updates: controls,
+                    },
+                );
+            }
         }
         _ => return false,
     }

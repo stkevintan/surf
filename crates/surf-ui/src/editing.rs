@@ -240,7 +240,7 @@ fn removal(e: &Editing) -> Option<(String, Edit)> {
                 let notes: Vec<Id> = e.notes.iter().copied().collect();
                 let label = plural("Delete Note", notes.len());
                 Some((label, Edit::DeleteNotes { region, notes }))
-            } else if !e.controls.is_empty() {
+            } else if e.roll_lane == RollLane::Sustain && !e.controls.is_empty() {
                 let controls: Vec<Id> = e.controls.iter().copied().collect();
                 let label = plural("Delete Sustain", controls.len());
                 Some((label, Edit::DeleteControls { region, controls }))
@@ -266,11 +266,8 @@ fn removal(e: &Editing) -> Option<(String, Edit)> {
 fn clear_selection(s: &Session, e: &mut Editing) {
     match e.focus {
         Focus::Roll => {
-            if !e.notes.is_empty() {
-                e.notes.clear();
-            } else {
-                e.controls.clear();
-            }
+            e.notes.clear();
+            e.controls.clear();
         }
         Focus::Tracks => e.regions.clear(),
     }
@@ -280,6 +277,7 @@ fn clear_selection(s: &Session, e: &mut Editing) {
 pub fn select_all(s: &Session, e: &mut Editing) {
     match e.focus {
         Focus::Roll => {
+            e.controls.clear();
             if let Some((_, r)) = e.edit_region(&s.project) {
                 e.notes = r.notes.iter().map(|n| n.id).collect();
             }
@@ -409,6 +407,7 @@ pub fn paste(s: &mut Session, e: &mut Editing) {
             s.apply("Paste", Edit::Batch(edits));
             e.focus = Focus::Roll;
             e.notes = ids;
+            e.controls.clear();
         }
         Some(Clipboard::Regions(regions)) => {
             let p = &mut s.project;
@@ -446,6 +445,7 @@ pub fn paste(s: &mut Session, e: &mut Editing) {
             if let Some(first) = ids.first() {
                 e.edit_region = Some(*first);
                 e.notes.clear();
+                e.controls.clear();
             }
         }
     }
@@ -598,6 +598,7 @@ pub fn join(s: &mut Session, e: &mut Editing) {
     e.regions = first.into_iter().collect();
     e.edit_region = first;
     e.notes.clear();
+    e.controls.clear();
 }
 
 pub fn new_track(s: &mut Session, e: &mut Editing) {
@@ -710,6 +711,7 @@ pub fn create_note(s: &mut Session, e: &mut Editing, start: u64, key: u8, len: u
         },
     );
     e.notes = [id].into();
+    e.controls.clear();
     Some(id)
 }
 

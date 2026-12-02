@@ -914,3 +914,122 @@ fn sustain_lane_draw_drag_delete_and_undo(cx: &mut TestAppContext) {
             .is_some()
     );
 }
+
+#[gpui::test]
+fn pencil_drag_sustain_is_single_undo_step_and_cancel_removes_it(cx: &mut TestAppContext) {
+    use crate::editing::RollLane;
+
+    let mut app = app(cx);
+    app.ui.edit.roll_lane = RollLane::Sustain;
+    app.ui.edit.roll_tool = Tool::Pencil;
+
+    let tick_w = app.ui.roll_beat_w / app.session.project.ticks_per_beat() as f32;
+    let lane_top = ROLL_ORIGIN.1 + 300.0 - sz::ROLL_VELOCITY_H + 8.0;
+    let lane_bot = ROLL_ORIGIN.1 + 300.0 - 4.0;
+    let lane_mid = (lane_top + lane_bot) * 0.5;
+    let x_for = |tick: u64| ROLL_ORIGIN.0 + sz::ROLL_KEYS_W + tick as f32 * tick_w;
+
+    // Pencil down at beat 1 (127), drag to beat 2 (half-pedal), release.
+    let p_start = point(px(x_for(480)), px(lane_top));
+    let p_end = point(px(x_for(960)), px(lane_mid));
+    piano_roll::pointer_down(&mut app, &down(p_start, Modifiers::default(), 1));
+    piano_roll::pointer_move(&mut app, &drag(p_end));
+    piano_roll::pointer_up(&mut app);
+
+    let controls = &app.session.project.tracks[0].regions[0].controls;
+    assert_eq!(controls.len(), 1);
+    assert_eq!(controls[0].tick, 960);
+    assert!((55..=72).contains(&controls[0].value));
+    assert_eq!(app.session.history.undo_label(), Some("Add Sustain"));
+
+    // A single undo removes the pencil-added-and-dragged point completely.
+    app.session.undo();
+    assert!(
+        app.session.project.tracks[0].regions[0].controls.is_empty(),
+        "one undo should remove a pencil-dragged sustain point"
+    );
+
+    // Cancelling a pencil add+drag restores the pre-drag state (no point left behind).
+    piano_roll::pointer_down(&mut app, &down(p_start, Modifiers::default(), 1));
+    piano_roll::pointer_move(&mut app, &drag(p_end));
+    assert_eq!(app.session.project.tracks[0].regions[0].controls.len(), 1);
+    app.ui.drag = None;
+    app.session.history.cancel(&mut app.session.project);
+    app.ui.edit.reconcile(&app.session.project);
+    assert!(
+        app.session.project.tracks[0].regions[0].controls.is_empty(),
+        "cancelling a pencil drag must discard the newly added sustain point"
+    );
+    assert!(app.ui.edit.controls.is_empty());
+}
+
+#[gpui::test]
+fn delete_never_removes_hidden_sustain_points(cx: &mut TestAppContext) {
+    use crate::editing::RollLane;
+    use surf_core::project::ControlEvent;
+    use surf_core::song::CC_SUSTAIN;
+
+    let mut app = app(cx);
+    let region = app.session.project.tracks[0].regions[0].id;
+    let cid = app.session.project.alloc();
+    app.session.apply(
+        "Add Sustain",
+        surf_core::edit::Edit::AddControls {
+            region,
+            controls: vec![ControlEvent {
+                id: cid,
+                controller: CC_SUSTAIN,
+                value: 127,
+                tick: 480,
+            }],
+        },
+    );
+
+    // Select the sustain point while on the Sustain lane, then switch back to
+    // Velocity via the lane header: control selection must be cleared and
+    // Delete must not touch the hidden sustain point.
+    app.ui.edit.focus = Focus::Roll;
+    app.ui.edit.roll_lane = RollLane::Sustain;
+    app.ui.edit.controls = [cid].into();
+    let header_pt = point(
+        px(ROLL_ORIGIN.0 + sz::ROLL_KEYS_W * 0.5),
+        px(ROLL_ORIGIN.1 + 300.0 - sz::ROLL_VELOCITY_H * 0.5),
+    );
+    piano_roll::pointer_down(&mut app, &down(header_pt, Modifiers::default(), 1));
+    piano_roll::pointer_up(&mut app);
+    assert_eq!(app.ui.edit.roll_lane, RollLane::Velocity);
+    assert!(app.ui.edit.controls.is_empty());
+
+    // Even if controls were populated while on Velocity, Delete refuses to
+    // delete hidden sustain points.
+    app.ui.edit.controls = [cid].into();
+    editing::delete(&mut app.session, &mut app.ui.edit);
+    assert!(
+        app.session.project.tracks[0].regions[0]
+            .control(cid)
+            .is_some(),
+        "hidden sustain point must not be deleted while on Velocity lane"
+    );
+
+    // Selecting notes in the grid or via select_all also clears sustain selection.
+    app.ui.edit.roll_lane = RollLane::Sustain;
+    app.ui.edit.controls = [cid].into();
+    editing::select_all(&app.session, &mut app.ui.edit);
+    assert!(app.ui.edit.controls.is_empty());
+
+    app.ui.edit.controls = [cid].into();
+    let n = first_note(&app);
+    let note_pt = roll_pos(&app, n.start, n.key, 6.0);
+    piano_roll::pointer_down(&mut app, &down(note_pt, Modifiers::default(), 1));
+    piano_roll::pointer_up(&mut app);
+    assert!(app.ui.edit.controls.is_empty());
+    // Pressing Delete removes the note, and pressing Delete a second time does
+    // not touch the sustain point.
+    editing::delete(&mut app.session, &mut app.ui.edit);
+    editing::delete(&mut app.session, &mut app.ui.edit);
+    assert!(
+        app.session.project.tracks[0].regions[0]
+            .control(cid)
+            .is_some()
+    );
+}
