@@ -40,7 +40,33 @@ impl Drop for TempDir {
     }
 }
 
+fn sibling_helper_name() -> &'static str {
+    if cfg!(windows) {
+        "surf-vst-host.exe"
+    } else {
+        "surf-vst-host"
+    }
+}
+
+fn verify_sibling_helper_in_dir(dir: &Path) -> Result<()> {
+    let helper_name = sibling_helper_name();
+    let helper = dir.join(helper_name);
+    if !helper.is_file() {
+        bail!(
+            "sibling VST helper missing at {} (package `surf` and `{helper_name}` together)",
+            helper.display()
+        );
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
+    let exe = std::env::current_exe().context("could not resolve current executable path")?;
+    let exe_dir = exe
+        .parent()
+        .context("current executable path has no parent directory")?;
+    verify_sibling_helper_in_dir(exe_dir)?;
+
     let dir = TempDir::create()?;
     let plugin = dir.path().join(format!("smoke.{TEST_PLUGIN_EXTENSION}"));
     let state_file = dir.path().join("state.bin");
@@ -121,4 +147,30 @@ pub fn run() -> Result<()> {
         "surf self-check passed (live_peak={live_peak:.3}, render_peak={render_peak:.3}, wav={duration:.2}s, state={saved_bytes}B)"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TempDir, sibling_helper_name, verify_sibling_helper_in_dir};
+
+    #[test]
+    fn self_check_requires_helper_next_to_exe_not_in_parent() {
+        let root = TempDir::create().unwrap();
+        let nested = root.path().join("pkg");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        // A stray helper only in the parent directory must NOT satisfy the
+        // packaged sibling check.
+        std::fs::write(root.path().join(sibling_helper_name()), b"stub").unwrap();
+        let err = verify_sibling_helper_in_dir(&nested).unwrap_err();
+        assert!(
+            err.to_string().contains("sibling VST helper missing"),
+            "unexpected error: {err:#}"
+        );
+
+        // Once the sibling helper is placed in the package directory itself,
+        // the check passes.
+        std::fs::write(nested.join(sibling_helper_name()), b"stub").unwrap();
+        verify_sibling_helper_in_dir(&nested).unwrap();
+    }
 }

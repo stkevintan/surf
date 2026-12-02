@@ -225,3 +225,39 @@ fn session_falls_back_to_builtin_piano_when_helper_crashes() {
         "crashed helper should be removed from rack"
     );
 }
+
+#[test]
+fn session_clears_rendering_and_drops_host_when_helper_crashes_during_export() {
+    let dir = TestDir::new("render-crash");
+    let plugin = dir.write_plugin(
+        "render-crash",
+        r#"{"name":"RenderCrash Synth","crash_on_render":true}"#,
+    );
+
+    let mut session = Session::new_with_test_plugin_host();
+    let track_id = session.project.tracks[0].id;
+    session.set_instrument(track_id, Some(plugin.clone()));
+    tick_until(&mut session, Duration::from_secs(10), |s| {
+        !s.is_loading_plugins() && s.rack.host(&plugin).is_some()
+    });
+
+    // Exporting WAV triggers `Render` on the real helper, which exits with code 42.
+    // Session must report failure promptly, clear `rendering`, create no output WAV,
+    // and remove the dead host so the track falls back to the built-in piano.
+    let wav_file = dir.path().join("aborted.wav");
+    assert!(session.can_export_wav());
+    session.export_wav_to(wav_file.clone());
+    assert!(session.rendering, "expected async WAV export to start");
+    tick_until(&mut session, Duration::from_secs(10), |s| {
+        !s.rendering && s.rack.host(&plugin).is_none() && s.rack.failed.contains(&plugin)
+    });
+    assert!(
+        !wav_file.exists(),
+        "aborted render must not leave an output WAV behind at {}",
+        wav_file.display()
+    );
+    assert!(
+        session.rack.hosts.is_empty(),
+        "crashed render helper should be removed from rack"
+    );
+}
