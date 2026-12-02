@@ -154,9 +154,13 @@ fn session_async_load_save_reopen_and_wav_export_roundtrip() {
         "exported WAV stem from real plugin host was silent (peak={peak})"
     );
 
-    // 5. Reopen the `.surf` project in a brand-new `Session` and verify the real
-    //    helper relaunches automatically from the saved document.
+    // 5. Reopen the `.surf` project in a brand-new `Session` after changing the
+    //    fixture's default gain, and verify the real helper relaunches and restores
+    //    the embedded project state rather than falling back to the new default.
     drop(session);
+    std::fs::write(&plugin, r#"{"name":"Studio Synth","gain":0.1}"#)
+        .expect("update fixture default gain");
+
     let mut reopened = Session::new_with_test_plugin_host();
     reopened.open_project(&surf_file);
     tick_until(&mut reopened, Duration::from_secs(10), |s| {
@@ -166,6 +170,32 @@ fn session_async_load_save_reopen_and_wav_export_roundtrip() {
     assert_eq!(
         reopened.project.tracks[0].instrument.as_deref(),
         Some(plugin.as_path())
+    );
+
+    let reopened_file = dir.path().join("reopened.surf");
+    assert_eq!(
+        reopened.save_project_to(reopened_file.clone()),
+        Saved::Pending
+    );
+    let mut reopened_save = None;
+    tick_until(&mut reopened, Duration::from_secs(10), |s| {
+        if let Some(outcome) = s.take_save_outcome() {
+            reopened_save = Some(outcome);
+            true
+        } else {
+            false
+        }
+    });
+    assert_eq!(reopened_save, Some(SaveOutcome::Saved));
+
+    let reopened_doc = Document::load(&reopened_file).expect("load re-saved .surf project");
+    let restored_state = reopened_doc
+        .plugin_states
+        .get(&plugin)
+        .expect("re-saved .surf must embed restored plugin state blob");
+    assert_eq!(
+        restored_state, persisted_state,
+        "reopened helper should restore persisted gain=0.8000 instead of fixture default gain=0.1000"
     );
 }
 

@@ -78,9 +78,7 @@ impl VstClient {
         map.set_sample_rate(sample_rate);
 
         let mut command = Command::new(&helper);
-        if allow_test_plugin {
-            command.env(ALLOW_TEST_PLUGIN_ENV, "1");
-        }
+        configure_test_plugin_env(&mut command, allow_test_plugin);
         command
             .arg("--shm")
             .arg(&shm_name)
@@ -725,6 +723,14 @@ fn helper_path() -> Result<PathBuf> {
     )
 }
 
+fn configure_test_plugin_env(command: &mut Command, allow_test_plugin: bool) {
+    if allow_test_plugin {
+        command.env(ALLOW_TEST_PLUGIN_ENV, "1");
+    } else {
+        command.env_remove(ALLOW_TEST_PLUGIN_ENV);
+    }
+}
+
 fn spawn_reader(stdout: ChildStdout) -> Receiver<(Option<u64>, HelperEvent)> {
     let (tx, rx) = channel();
     std::thread::Builder::new()
@@ -889,5 +895,27 @@ mod tests {
         );
         assert!(!gone.exists(), "a dead helper's directory is cleared");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn production_helper_clears_test_plugin_env() {
+        use super::{ALLOW_TEST_PLUGIN_ENV, configure_test_plugin_env};
+        use std::ffi::OsStr;
+
+        let mut prod = std::process::Command::new("surf-vst-host");
+        configure_test_plugin_env(&mut prod, false);
+        assert!(
+            prod.get_envs()
+                .any(|(k, v)| k == OsStr::new(ALLOW_TEST_PLUGIN_ENV) && v.is_none()),
+            "production spawn must explicitly remove {ALLOW_TEST_PLUGIN_ENV} so it cannot inherit it from the parent"
+        );
+
+        let mut test = std::process::Command::new("surf-vst-host");
+        configure_test_plugin_env(&mut test, true);
+        assert!(
+            test.get_envs()
+                .any(|(k, v)| k == OsStr::new(ALLOW_TEST_PLUGIN_ENV) && v == Some(OsStr::new("1"))),
+            "test spawn must set {ALLOW_TEST_PLUGIN_ENV}=1"
+        );
     }
 }
