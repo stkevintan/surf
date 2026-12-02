@@ -1,8 +1,9 @@
 //! Standard MIDI File import and export.
 //!
-//! Import pairs note-on/off per `(channel, key)`, keeps the tempo map and time
-//! signature, extends notes held by the sustain pedal, and drops the drum
-//! channel. Export writes a type-1 file: a conductor track, then one note track.
+//! Import pairs note-on/off per `(channel, key)`, keeps the tempo map, time
+//! signature, and CC 64 sustain pedal events as first-class controls, and drops
+//! the drum channel. Export writes a type-1 file: a conductor track, then one
+//! note/control track.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use midly::num::{u4, u7, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
-use surf_core::song::{DRUM_CHANNEL, Note, Song, Tempo};
+use surf_core::song::{CC_SUSTAIN, ControlChange, DRUM_CHANNEL, Note, Song, Tempo};
 
 pub fn load(path: impl AsRef<Path>) -> Result<Song> {
     let path = path.as_ref();
@@ -44,7 +45,7 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
     let mut tempos = Vec::new();
     let mut time_signature = (4u8, 4u8);
     let mut notes: Vec<Note> = Vec::new();
-    let mut pedals: HashMap<u8, Vec<(u64, bool)>> = HashMap::new();
+    let mut controls: Vec<ControlChange> = Vec::new();
 
     for track in smf.tracks.iter() {
         let mut tick = 0u64;
@@ -87,12 +88,14 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
                             close_note(&mut open, &mut notes, ch, key.as_int(), tick);
                         }
                         MidiMessage::Controller { controller, value }
-                            if controller.as_int() == 64 =>
+                            if controller.as_int() == CC_SUSTAIN =>
                         {
-                            pedals
-                                .entry(ch)
-                                .or_default()
-                                .push((tick, value.as_int() >= 64));
+                            controls.push(ControlChange {
+                                controller: CC_SUSTAIN,
+                                value: value.as_int(),
+                                channel: ch,
+                                tick,
+                            });
                         }
                         _ => {}
                     }
@@ -145,11 +148,6 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
     }
     tempos = deduped;
 
-    for list in pedals.values_mut() {
-        list.sort_by_key(|(tick, _)| *tick);
-    }
-    apply_sustain(&mut notes, &pedals);
-
     // Drum tracks are not useful in a piano roll.
     notes.retain(|n| n.channel != DRUM_CHANNEL && n.key <= 127);
     notes.sort_by(|a, b| {
@@ -157,6 +155,8 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
             .cmp(&b.start_tick)
             .then_with(|| a.key.cmp(&b.key))
     });
+    controls.retain(|c| c.channel != DRUM_CHANNEL);
+    controls.sort_by_key(|c| (c.tick, c.controller, c.value));
 
     Ok(Song {
         name: name.to_string(),
@@ -164,6 +164,7 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
         tempos,
         time_signature,
         notes,
+        controls,
         source_path: None,
     })
 }
@@ -214,15 +215,29 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
 
     #[derive(Clone, Copy)]
     enum Ev {
-        On { key: u8, vel: u8, channel: u8 },
-        Off { key: u8, channel: u8 },
+        On {
+            key: u8,
+            vel: u8,
+            channel: u8,
+        },
+        Off {
+            key: u8,
+            channel: u8,
+        },
+        Control {
+            controller: u8,
+            value: u8,
+            channel: u8,
+        },
     }
 
-    let mut events: Vec<(u64, u8, Ev)> = Vec::with_capacity(song.notes.len() * 2);
+    let mut events: Vec<(u64, u8, u8, Ev)> =
+        Vec::with_capacity(song.notes.len() * 2 + song.controls.len());
     for note in &song.notes {
         events.push((
             note.start_tick,
-            1,
+            2,
+            note.key,
             Ev::On {
                 key: note.key,
                 vel: note.velocity.clamp(1, 127),
@@ -232,13 +247,27 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
         events.push((
             note.end_tick(),
             0,
+            note.key,
             Ev::Off {
                 key: note.key,
                 channel: note.channel.min(15),
             },
         ));
     }
-    events.sort_by_key(|(tick, order, _)| (*tick, *order));
+    for control in &song.controls {
+        let value = control.value.min(127);
+        events.push((
+            control.tick,
+            1,
+            value,
+            Ev::Control {
+                controller: control.controller.min(127),
+                value,
+                channel: control.channel.min(15),
+            },
+        ));
+    }
+    events.sort_by_key(|(tick, order, tie, _)| (*tick, *order, *tie));
 
     let mut track = midly::Track::new();
     let mut track_name = song.name.as_bytes();
@@ -250,7 +279,7 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
         kind: TrackEventKind::Meta(MetaMessage::TrackName(track_name)),
     });
     let mut now = 0u64;
-    for (tick, _, ev) in events {
+    for (tick, _, _, ev) in events {
         let delta = tick.saturating_sub(now).min(0x0FFF_FFFF);
         now += delta;
         let kind = match ev {
@@ -266,6 +295,17 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
                 message: MidiMessage::NoteOff {
                     key: u7::new(key.min(127)),
                     vel: u7::new(0),
+                },
+            },
+            Ev::Control {
+                controller,
+                value,
+                channel,
+            } => TrackEventKind::Midi {
+                channel: u4::new(channel),
+                message: MidiMessage::Controller {
+                    controller: u7::new(controller),
+                    value: u7::new(value),
                 },
             },
         };
@@ -306,51 +346,6 @@ fn close_note(
         start_tick: start,
         duration_ticks: tick.saturating_sub(start).max(1),
     });
-}
-
-/// Extend note-offs that happen while the sustain pedal is held, but never past
-/// the next note-on of the same key on the same channel: re-striking a held key
-/// ends the old note, so extending past it would overlap the two.
-fn apply_sustain(notes: &mut [Note], pedals: &HashMap<u8, Vec<(u64, bool)>>) {
-    let mut starts: HashMap<(u8, u8), Vec<u64>> = HashMap::new();
-    for n in notes.iter() {
-        starts
-            .entry((n.channel, n.key))
-            .or_default()
-            .push(n.start_tick);
-    }
-    for list in starts.values_mut() {
-        list.sort_unstable();
-    }
-    let next_strike = |note: &Note| {
-        starts.get(&(note.channel, note.key)).and_then(|list| {
-            let i = list.partition_point(|t| *t <= note.start_tick);
-            list.get(i).copied()
-        })
-    };
-    for note in notes {
-        let Some(events) = pedals.get(&note.channel) else {
-            continue;
-        };
-        let end = note.end_tick();
-        // Find the last pedal event at or before the note-off.
-        let idx = match events.partition_point(|(tick, _)| *tick <= end) {
-            0 => continue,
-            n => n - 1,
-        };
-        if !events[idx].1 {
-            continue;
-        }
-        // Sustain is down: hold until the next pedal-up, or the key is struck again.
-        let mut held_to = match events[idx + 1..].iter().find(|(_, down)| !*down) {
-            Some((up_tick, _)) => *up_tick,
-            None => end.saturating_add(1),
-        };
-        if let Some(strike) = next_strike(note) {
-            held_to = held_to.min(strike.max(end));
-        }
-        note.duration_ticks = held_to.saturating_sub(note.start_tick).max(1);
-    }
 }
 
 #[cfg(test)]
@@ -448,17 +443,27 @@ mod tests {
         assert!((tl.notes[0].end - 1.5).abs() < 1e-9, "{}", tl.notes[0].end);
     }
 
-    /// Review M17: a key re-struck under the pedal ends the earlier note there
-    /// instead of both sounding until the pedal comes up.
+    /// CC 64 sustain events are preserved as first-class controls while notes
+    /// retain their raw key-down to key-up duration.
     #[test]
-    fn sustain_stops_at_the_next_strike_of_the_key() {
+    fn import_preserves_cc64_without_stretching_notes() {
         let bytes = encode(
             Timing::Metrical(480.into()),
             vec![
                 pedal(0, true),
                 on(0, 60),
                 off(100, 60),
-                on(380, 60),
+                TrackEvent {
+                    delta: u28::new(380),
+                    kind: TrackEventKind::Midi {
+                        channel: u4::new(0),
+                        message: MidiMessage::Controller {
+                            controller: u7::new(64),
+                            value: u7::new(48),
+                        },
+                    },
+                },
+                on(0, 60),
                 off(100, 60),
                 pedal(1440, false),
             ],
@@ -466,29 +471,67 @@ mod tests {
         let song = from_bytes(&bytes, "sustain").unwrap();
         assert_eq!(song.notes.len(), 2);
         let (a, b) = (&song.notes[0], &song.notes[1]);
+        assert_eq!((a.start_tick, a.end_tick()), (0, 100));
+        assert_eq!((b.start_tick, b.end_tick()), (480, 580));
         assert_eq!(
-            (a.start_tick, a.end_tick()),
-            (0, 480),
-            "first held to the re-strike"
-        );
-        assert_eq!(
-            (b.start_tick, b.end_tick()),
-            (480, 2020),
-            "second held to pedal-up"
+            song.controls,
+            vec![
+                ControlChange {
+                    controller: CC_SUSTAIN,
+                    value: 127,
+                    channel: 0,
+                    tick: 0,
+                },
+                ControlChange {
+                    controller: CC_SUSTAIN,
+                    value: 48,
+                    channel: 0,
+                    tick: 480,
+                },
+                ControlChange {
+                    controller: CC_SUSTAIN,
+                    value: 0,
+                    channel: 0,
+                    tick: 2020,
+                },
+            ]
         );
     }
 
     #[test]
-    fn midi_roundtrip_preserves_notes() {
-        let song = demo();
+    fn midi_roundtrip_preserves_notes_and_sustain() {
+        let mut song = demo();
+        song.controls = vec![
+            ControlChange {
+                controller: CC_SUSTAIN,
+                value: 127,
+                channel: 0,
+                tick: 0,
+            },
+            ControlChange {
+                controller: CC_SUSTAIN,
+                value: 64,
+                channel: 0,
+                tick: 480,
+            },
+            ControlChange {
+                controller: CC_SUSTAIN,
+                value: 0,
+                channel: 0,
+                tick: 960,
+            },
+        ];
         let bytes = to_bytes(&song).unwrap();
         let parsed = from_bytes(&bytes, "roundtrip").unwrap();
         assert_eq!(parsed.notes.len(), 2);
         assert_eq!(parsed.notes[0].key, 60);
         assert_eq!(parsed.notes[1].key, 64);
+        assert_eq!(parsed.controls, song.controls);
         assert_eq!(parsed.ppq, 480);
         let tl = parsed.timeline();
         assert!((tl.notes[0].start - 0.0).abs() < 1e-9);
         assert!((tl.notes[1].start - 0.5).abs() < 1e-9);
+        assert_eq!(tl.controls.len(), 3);
+        assert!((tl.controls[2].time - 1.0).abs() < 1e-9);
     }
 }

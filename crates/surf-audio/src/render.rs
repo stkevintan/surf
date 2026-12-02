@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 
 use super::Instrument;
 use super::synth::Synth;
-use surf_core::song::{Song, Timeline};
+use surf_core::song::{CC_SUSTAIN, Song, Timeline};
 
 #[derive(Clone, Debug)]
 pub struct RenderOptions {
@@ -82,6 +82,7 @@ pub fn render_with_instrument(
     let content_frames = ((timeline.duration + tail) * sample_rate).ceil() as u64;
     let total_frames = content_frames + latency;
     let mut next_note = 0usize;
+    let mut next_control = 0usize;
     let mut active: Vec<(u8, u8, u64)> = Vec::new();
     let mut pos = 0u64;
     // 64 frames matches the VST3 host block size used by the live engine, so
@@ -105,6 +106,27 @@ pub fn render_with_instrument(
         });
         for (channel, key) in ended {
             instrument.note_off(channel, key);
+        }
+        while next_control < timeline.controls.len() {
+            let control = &timeline.controls[next_control];
+            let at = (control.time.max(0.0) * sample_rate) as u64;
+            if at >= end {
+                break;
+            }
+            next_control += 1;
+            if control.controller == CC_SUSTAIN {
+                match control.value.min(127) {
+                    0 => instrument.set_sustain(control.channel, false),
+                    127 => instrument.set_sustain(control.channel, true),
+                    v => instrument.control_change(control.channel, CC_SUSTAIN, v),
+                }
+            } else {
+                instrument.control_change(
+                    control.channel,
+                    control.controller.min(127),
+                    control.value.min(127),
+                );
+            }
         }
         while next_note < timeline.notes.len() {
             let note = &timeline.notes[next_note];
@@ -268,5 +290,65 @@ mod tests {
         );
         std::fs::remove_file(mixed).ok();
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn offline_render_honors_timed_cc64_sustain() {
+        use surf_core::song::ControlChange;
+
+        let mut dry = Song::empty();
+        dry.notes = vec![Note {
+            key: 60,
+            velocity: 100,
+            channel: 0,
+            start_tick: 0,
+            duration_ticks: 96, // 0.1 s at 120 BPM
+        }];
+        let mut pedaled = dry.clone();
+        pedaled.controls = vec![
+            ControlChange {
+                controller: CC_SUSTAIN,
+                value: 127,
+                channel: 0,
+                tick: 0,
+            },
+            ControlChange {
+                controller: CC_SUSTAIN,
+                value: 0,
+                channel: 0,
+                tick: 1920, // 2.0 s
+            },
+        ];
+
+        let dir = std::env::temp_dir();
+        let dry_path = dir.join(format!("surf-dry-{}.wav", std::process::id()));
+        let ped_path = dir.join(format!("surf-ped-{}.wav", std::process::id()));
+        let opts = RenderOptions {
+            sample_rate: 48_000,
+            tail_secs: 2.2,
+            gain: 0.9,
+        };
+        render_song_to_wav(&dry, &dry_path, &opts).unwrap();
+        render_song_to_wav(&pedaled, &ped_path, &opts).unwrap();
+
+        let energy_around_1_5s = |p: &Path| {
+            let mut r = hound::WavReader::open(p).unwrap();
+            let samples: Vec<i32> = r.samples::<i32>().map(Result::unwrap).collect();
+            let start = (1.4 * 48_000.0) as usize * 2;
+            let end = (1.6 * 48_000.0) as usize * 2;
+            samples[start..end]
+                .iter()
+                .map(|s| (*s as f64 / 8_388_607.0).abs())
+                .fold(0.0f64, f64::max)
+        };
+        let dry_e = energy_around_1_5s(&dry_path);
+        let ped_e = energy_around_1_5s(&ped_path);
+        assert!(dry_e < 0.005, "dry note should be silent at 1.5s: {dry_e}");
+        assert!(
+            ped_e > 0.05,
+            "sustained note should still ring at 1.5s: {ped_e}"
+        );
+        std::fs::remove_file(dry_path).ok();
+        std::fs::remove_file(ped_path).ok();
     }
 }

@@ -74,6 +74,25 @@ impl Snap {
     }
 }
 
+/// Which bottom automation lane the Piano Roll shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RollLane {
+    #[default]
+    Velocity,
+    Sustain,
+}
+
+impl RollLane {
+    pub const ALL: [RollLane; 2] = [RollLane::Velocity, RollLane::Sustain];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RollLane::Velocity => "Velocity",
+            RollLane::Sustain => "Sustain",
+        }
+    }
+}
+
 /// What the user has selected and where they are working.
 pub struct Editing {
     pub focus: Focus,
@@ -82,6 +101,9 @@ pub struct Editing {
     /// The region the Piano Roll and Event List show.
     pub edit_region: Option<Id>,
     pub notes: BTreeSet<Id>,
+    /// Selected control events in the Piano Roll automation lane.
+    pub controls: BTreeSet<Id>,
+    pub roll_lane: RollLane,
     pub tracks_tool: Tool,
     pub roll_tool: Tool,
     pub tracks_snap: Snap,
@@ -113,6 +135,8 @@ impl Default for Editing {
             regions: BTreeSet::new(),
             edit_region: None,
             notes: BTreeSet::new(),
+            controls: BTreeSet::new(),
+            roll_lane: RollLane::Velocity,
             tracks_tool: Tool::Pointer,
             roll_tool: Tool::Pointer,
             tracks_snap: Snap::Beat,
@@ -141,11 +165,14 @@ impl Editing {
                 .or_else(|| p.tracks.iter().find_map(|t| t.regions.first()))
                 .map(|r| r.id);
             self.notes.clear();
+            self.controls.clear();
         }
         if let Some((_, r)) = self.edit_region.and_then(|id| p.find_region(id)) {
             self.notes.retain(|n| r.note(*n).is_some());
+            self.controls.retain(|c| r.control(*c).is_some());
         } else {
             self.notes.clear();
+            self.controls.clear();
         }
     }
 
@@ -169,6 +196,7 @@ impl Editing {
         if self.edit_region != Some(region) {
             self.edit_region = Some(region);
             self.notes.clear();
+            self.controls.clear();
         }
     }
 
@@ -208,12 +236,17 @@ fn removal(e: &Editing) -> Option<(String, Edit)> {
     match e.focus {
         Focus::Roll => {
             let region = e.edit_region?;
-            if e.notes.is_empty() {
-                return None;
+            if !e.notes.is_empty() {
+                let notes: Vec<Id> = e.notes.iter().copied().collect();
+                let label = plural("Delete Note", notes.len());
+                Some((label, Edit::DeleteNotes { region, notes }))
+            } else if !e.controls.is_empty() {
+                let controls: Vec<Id> = e.controls.iter().copied().collect();
+                let label = plural("Delete Sustain", controls.len());
+                Some((label, Edit::DeleteControls { region, controls }))
+            } else {
+                None
             }
-            let notes: Vec<Id> = e.notes.iter().copied().collect();
-            let label = plural("Delete Note", notes.len());
-            Some((label, Edit::DeleteNotes { region, notes }))
         }
         Focus::Tracks => {
             if e.regions.is_empty() {
@@ -232,7 +265,13 @@ fn removal(e: &Editing) -> Option<(String, Edit)> {
 
 fn clear_selection(s: &Session, e: &mut Editing) {
     match e.focus {
-        Focus::Roll => e.notes.clear(),
+        Focus::Roll => {
+            if !e.notes.is_empty() {
+                e.notes.clear();
+            } else {
+                e.controls.clear();
+            }
+        }
         Focus::Tracks => e.regions.clear(),
     }
     e.reconcile(&s.project);
@@ -391,6 +430,9 @@ pub fn paste(s: &mut Session, e: &mut Editing) {
                 for n in &mut r.notes {
                     n.id = p.alloc();
                 }
+                for c in &mut r.controls {
+                    c.id = p.alloc();
+                }
                 ids.push(r.id);
                 edits.push(Edit::InsertRegion {
                     track: p.tracks[target].id,
@@ -492,13 +534,16 @@ pub fn split_at_playhead(s: &mut Session, e: &mut Editing) {
         }
         let cut = at - r.start;
         let moving = r.notes.iter().filter(|n| n.start >= cut).count();
+        let moving_controls = r.controls.iter().filter(|c| c.tick >= cut).count();
         let new_region = s.project.alloc();
         let new_notes = (0..moving).map(|_| s.project.alloc()).collect();
+        let new_controls = (0..moving_controls).map(|_| s.project.alloc()).collect();
         edits.push(Edit::SplitRegion {
             region: id,
             at,
             new_region,
             new_notes,
+            new_controls,
         });
     }
     if edits.is_empty() {
@@ -517,8 +562,10 @@ pub fn split_region_at(s: &mut Session, e: &mut Editing, region: Id, at: u64) {
     }
     let cut = at - r.start;
     let moving = r.notes.iter().filter(|n| n.start >= cut).count();
+    let moving_controls = r.controls.iter().filter(|c| c.tick >= cut).count();
     let new_region = s.project.alloc();
     let new_notes = (0..moving).map(|_| s.project.alloc()).collect();
+    let new_controls = (0..moving_controls).map(|_| s.project.alloc()).collect();
     s.apply(
         "Split Region",
         Edit::SplitRegion {
@@ -526,6 +573,7 @@ pub fn split_region_at(s: &mut Session, e: &mut Editing, region: Id, at: u64) {
             at,
             new_region,
             new_notes,
+            new_controls,
         },
     );
     e.regions = [region, new_region].into();
@@ -630,6 +678,7 @@ pub fn create_region(s: &mut Session, e: &mut Editing, track: Id, tick: u64) {
         start,
         len: bar,
         notes: Vec::new(),
+        controls: Vec::new(),
     };
     s.apply(
         "Create Region",

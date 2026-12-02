@@ -16,11 +16,12 @@ use surf_audio::render::{RenderOptions, RenderStats, mix_stems, render_timeline_
 use surf_audio::{AudioEngine, Command, EngineStatus, Instrument, OutputEvent, Synth};
 use surf_core::document::{self, Document};
 use surf_core::edit::{Edit, History, TrackField};
-use surf_core::project::{Id, Project};
+use surf_core::project::{ControlEvent, Id, Project};
 use surf_core::recorder::Recorder;
-use surf_core::song::{RecordedNote, Song, Timeline};
+use surf_core::song::{RecordedNote, RecordedTake, Song, Timeline};
 use surf_midi::{LiveEvent, MidiHub, NoteSink, PortChange};
 use surf_plugin::client::{RenderNote, helper_log_path};
+use surf_plugin::protocol::RenderControl;
 use surf_plugin::scan::{self as vst_scan, PluginEntry};
 
 use crate::plugin_host::{DoneSignal, HostHandle, PluginBackend, VstBackend};
@@ -394,13 +395,13 @@ impl Session {
 
     pub fn toggle_record(&mut self) {
         if self.recorder.is_recording() {
-            let notes = self.recorder.finish(Instant::now());
+            let take = self.recorder.finish(Instant::now());
             self.stop_audio_keeping_pedals();
-            if notes.is_empty() {
+            if take.notes.is_empty() {
                 self.status = "Recording stopped: no notes captured".to_string();
                 return;
             }
-            self.add_take(&notes);
+            self.add_take(&take);
         } else {
             let now = Instant::now();
             self.recorder.start(now);
@@ -428,12 +429,13 @@ impl Session {
     ///
     /// The take is in seconds; it becomes ticks through the project's own
     /// tempo map, so it plays back as long as it was played.
-    fn add_take(&mut self, take: &[RecordedNote]) {
+    fn add_take(&mut self, take: &RecordedTake) {
         let Some(track) = self.record_track() else {
             return;
         };
         let bar = self.project.ticks_per_bar().max(1);
-        let mut recorded: Vec<&RecordedNote> = take.iter().filter(|r| r.end > r.start).collect();
+        let mut recorded: Vec<&RecordedNote> =
+            take.notes.iter().filter(|r| r.end > r.start).collect();
         recorded.sort_by(|a, b| a.start.total_cmp(&b.start));
         let mut notes = Vec::new();
         for r in recorded {
@@ -451,7 +453,20 @@ impl Session {
             self.status = "Recording stopped: no notes captured".to_string();
             return;
         }
-        let end = notes.iter().map(|n| n.end()).max().unwrap_or(bar);
+        let mut controls: Vec<ControlEvent> = take
+            .controls
+            .iter()
+            .map(|c| ControlEvent {
+                id: self.project.alloc(),
+                controller: c.controller,
+                value: c.value,
+                tick: self.project.sec_to_tick(c.time),
+            })
+            .collect();
+        controls.sort_by_key(|c| (c.tick, c.controller, c.value, c.id));
+        let note_end = notes.iter().map(|n| n.end()).max().unwrap_or(bar);
+        let ctrl_end = controls.iter().map(|c| c.tick + 1).max().unwrap_or(0);
+        let end = note_end.max(ctrl_end);
         let index = self.project.track(track).map_or(0, |t| t.regions.len());
         let takes = self
             .project
@@ -466,6 +481,7 @@ impl Session {
             start: 0,
             len: end.div_ceil(bar) * bar,
             notes,
+            controls,
         };
         let count = region.notes.len();
         let id = region.id;
@@ -1508,7 +1524,7 @@ impl Session {
                 .map_or(1.0, |(_, g)| *g)
         };
 
-        // One stem per slot, from the notes routed to it.
+        // One stem per slot, from the notes and timed controls routed to it.
         let mut by_slot: BTreeMap<u8, Timeline> = Default::default();
         for n in &self.timeline.notes {
             let slot = plan.routes.get(n.track as usize).map_or(0, |r| r.slot);
@@ -1520,10 +1536,22 @@ impl Session {
                 .entry(slot)
                 .or_insert_with(|| Timeline {
                     notes: Vec::new(),
+                    controls: Vec::new(),
                     duration: self.timeline.duration,
                 })
                 .notes
                 .push(n);
+        }
+        for c in &self.timeline.controls {
+            let slot = plan.routes.get(c.track as usize).map_or(0, |r| r.slot);
+            let Some(slot_tl) = by_slot.get_mut(&slot) else {
+                continue;
+            };
+            let mut c = *c;
+            if let Some(r) = plan.routes.get(c.track as usize) {
+                c.channel = r.channel;
+            }
+            slot_tl.controls.push(c);
         }
         // A directory per bounce, so one finishing never deletes another's stems.
         static NEXT_BOUNCE: AtomicU64 = AtomicU64::new(0);
@@ -1562,6 +1590,16 @@ impl Session {
                             end: n.end,
                         })
                         .collect();
+                    let timed_controls = timeline
+                        .controls
+                        .iter()
+                        .map(|c| RenderControl {
+                            controller: c.controller,
+                            value: c.value,
+                            channel: c.channel,
+                            time: c.time,
+                        })
+                        .collect();
                     let controls = plan
                         .cc7
                         .iter()
@@ -1571,6 +1609,7 @@ impl Session {
                     let rx = host.handle.sender().queue_render(
                         stem.clone(),
                         notes,
+                        timed_controls,
                         timeline.duration,
                         sample_rate,
                         options.tail_secs,
@@ -2496,17 +2535,34 @@ mod tests {
         let mut s = Session::new();
         let track = s.project.tracks[0].id;
         let regions = s.project.tracks[0].regions.len();
-        s.add_take(&[RecordedNote {
-            key: 64,
-            velocity: 100,
-            start: 0.0,
-            end: 0.25,
-        }]);
+        s.add_take(&RecordedTake {
+            notes: vec![RecordedNote {
+                key: 64,
+                velocity: 100,
+                start: 0.0,
+                end: 0.25,
+            }],
+            controls: vec![
+                surf_core::song::RecordedControl {
+                    controller: surf_core::song::CC_SUSTAIN,
+                    value: 127,
+                    time: 0.0,
+                },
+                surf_core::song::RecordedControl {
+                    controller: surf_core::song::CC_SUSTAIN,
+                    value: 0,
+                    time: 0.75,
+                },
+            ],
+        });
         let t = s.project.track(track).unwrap();
         assert_eq!(t.regions.len(), regions + 1);
         let new = t.regions.last().unwrap();
         assert_eq!(new.name, "Take 1");
         assert_eq!(new.notes.len(), 1);
+        assert_eq!(new.controls.len(), 2);
+        assert_eq!(new.controls[0].value, 127);
+        assert_eq!(new.controls[1].value, 0);
         assert_eq!(s.record_region, Some(new.id));
         s.undo();
         assert_eq!(s.project.track(track).unwrap().regions.len(), regions);
@@ -2518,12 +2574,15 @@ mod tests {
     fn a_take_follows_the_project_tempo() {
         let mut s = Session::new();
         s.project.tempos[0].bpm = 90.0;
-        s.add_take(&[RecordedNote {
-            key: 60,
-            velocity: 100,
-            start: 0.0,
-            end: 2.0 / 3.0,
-        }]);
+        s.add_take(&RecordedTake {
+            notes: vec![RecordedNote {
+                key: 60,
+                velocity: 100,
+                start: 0.0,
+                end: 2.0 / 3.0,
+            }],
+            controls: Vec::new(),
+        });
         let note = &s.project.tracks[0].regions.last().unwrap().notes[0];
         let beat = s.project.ticks_per_beat();
         assert_eq!(note.start, 0);
@@ -2549,12 +2608,15 @@ mod tests {
             },
         );
         assert_eq!(s.record_track(), Some(other));
-        s.add_take(&[RecordedNote {
-            key: 62,
-            velocity: 90,
-            start: 0.0,
-            end: 0.5,
-        }]);
+        s.add_take(&RecordedTake {
+            notes: vec![RecordedNote {
+                key: 62,
+                velocity: 90,
+                start: 0.0,
+                end: 0.5,
+            }],
+            controls: Vec::new(),
+        });
         assert!(
             s.project
                 .track(other)
@@ -2790,7 +2852,8 @@ mod tests {
     }
 
     /// Review: a pedal held when the take starts (Tab), then the hardware pedal,
-    /// still holds the recorded notes until both pedals are up.
+    /// keeps CC 64 down until both pedals are up while preserving the raw note
+    /// duration.
     #[test]
     fn a_pedal_held_into_a_take_still_sustains() {
         let mut s = two_tracks();
@@ -2817,12 +2880,31 @@ mod tests {
             t0 + std::time::Duration::from_millis(900),
             false,
         );
-        let notes = s.recorder.finish(t0 + std::time::Duration::from_secs(1));
-        assert_eq!(notes.len(), 1);
+        let take = s.recorder.finish(t0 + std::time::Duration::from_secs(1));
+        assert_eq!(take.notes.len(), 1);
         assert!(
-            notes[0].end - notes[0].start > 0.5,
-            "held to the pedal: {:?}",
-            notes[0]
+            take.notes[0].end - take.notes[0].start < 0.25,
+            "raw note length preserved: {:?}",
+            take.notes[0]
+        );
+        assert!(
+            take.controls
+                .iter()
+                .any(|c| c.controller == surf_core::song::CC_SUSTAIN
+                    && c.value >= 64
+                    && c.time < 0.1),
+            "initial held pedal recorded: {:?}",
+            take.controls
+        );
+        let release = take
+            .controls
+            .iter()
+            .find(|c| c.controller == surf_core::song::CC_SUSTAIN && c.value < 64)
+            .expect("release recorded after both pedals lift");
+        assert!(
+            release.time >= 0.85,
+            "pedal stayed down until both Tab and hardware pedal lifted: {:?}",
+            take.controls
         );
     }
 
@@ -2942,13 +3024,21 @@ mod tests {
         s.handle_live(LiveEvent::NoteOff { key: 62 }, t0, false);
         std::thread::sleep(std::time::Duration::from_millis(150));
         s.typing_sustain(false);
-        let notes = s.recorder.finish(Instant::now());
-        assert_eq!(notes.len(), 1);
+        let take = s.recorder.finish(Instant::now());
+        assert_eq!(take.notes.len(), 1);
         assert!(
-            notes[0].end - notes[0].start > 0.1,
-            "held to Tab-up: {:?}",
-            notes[0]
+            take.controls
+                .iter()
+                .any(|c| c.controller == surf_core::song::CC_SUSTAIN && c.value >= 64),
+            "initial Tab sustain recorded: {:?}",
+            take.controls
         );
+        let release = take
+            .controls
+            .iter()
+            .find(|c| c.controller == surf_core::song::CC_SUSTAIN && c.value < 64)
+            .expect("Tab-up release recorded");
+        assert!(release.time > 0.1, "held to Tab-up: {:?}", take.controls);
     }
 
     #[test]
@@ -3129,6 +3219,7 @@ mod tests {
             &mut self,
             output: &Path,
             notes: Vec<RenderNote>,
+            timed_controls: Vec<RenderControl>,
             duration: f64,
             sample_rate: u32,
             tail_secs: f64,
@@ -3154,6 +3245,17 @@ mod tests {
                         track_id: 0,
                         start: n.start,
                         end: n.end,
+                    })
+                    .collect(),
+                controls: timed_controls
+                    .into_iter()
+                    .map(|c| surf_core::song::TimedControl {
+                        controller: c.controller,
+                        value: c.value,
+                        channel: c.channel,
+                        track: 0,
+                        track_id: 0,
+                        time: c.time,
                     })
                     .collect(),
                 duration,
@@ -4112,5 +4214,158 @@ mod tests {
         load_gate.signal();
         tick_until(&mut s, |s| s.loading_plugins.is_empty());
         assert!(s.rack.hosts.is_empty());
+    }
+
+    #[test]
+    fn export_wav_passes_timed_sustain_to_plugin_and_builtin() {
+        let rms_window = |wav: &Path, start_sec: f64, end_sec: f64| -> f32 {
+            let bytes = std::fs::read(wav).expect("valid wav");
+            assert!(bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE");
+            let mut sr = 48_000usize;
+            let mut ch = 2usize;
+            let mut bits = 24usize;
+            let mut data: &[u8] = &[];
+            let mut off = 12usize;
+            while off + 8 <= bytes.len() {
+                let id = &bytes[off..off + 4];
+                let len = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+                let end = (off + 8 + len).min(bytes.len());
+                let body = &bytes[off + 8..end];
+                if id == b"fmt " && body.len() >= 16 {
+                    ch = u16::from_le_bytes(body[2..4].try_into().unwrap()) as usize;
+                    sr = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+                    bits = u16::from_le_bytes(body[14..16].try_into().unwrap()) as usize;
+                } else if id == b"data" {
+                    data = body;
+                }
+                off = off + 8 + len + (len & 1);
+            }
+            assert_eq!(bits, 24, "expected 24-bit PCM WAV");
+            let samples: Vec<f32> = data
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&b| {
+                    let sign = if b[2] & 0x80 != 0 { 0xff } else { 0x00 };
+                    i32::from_le_bytes([b[0], b[1], b[2], sign]) as f32 / 8_388_607.0
+                })
+                .collect();
+            let a = (start_sec * sr as f64) as usize * ch;
+            let b = ((end_sec * sr as f64) as usize * ch).min(samples.len());
+            let slice = &samples[a..b];
+            (slice.iter().map(|s| s * s).sum::<f32>() / slice.len().max(1) as f32).sqrt()
+        };
+
+        let make_project = |with_pedal: bool| {
+            let mut p = Project::empty();
+            p.tempos[0].bpm = 120.0; // 1 beat = 480 ticks = 0.5 s
+            let r_id = p.alloc();
+            let n_id = p.alloc();
+            let controls = if with_pedal {
+                let c_dn = p.alloc();
+                let c_up = p.alloc();
+                vec![
+                    ControlEvent {
+                        id: c_dn,
+                        controller: surf_core::song::CC_SUSTAIN,
+                        value: 127,
+                        tick: 0,
+                    },
+                    ControlEvent {
+                        id: c_up,
+                        controller: surf_core::song::CC_SUSTAIN,
+                        value: 0,
+                        tick: 960, // 1.0 s
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            p.tracks[0].regions.push(surf_core::project::Region {
+                id: r_id,
+                name: "Part".to_string(),
+                start: 0,
+                len: 1920,
+                notes: vec![surf_core::project::Note {
+                    id: n_id,
+                    key: 60,
+                    velocity: 100,
+                    start: 0,
+                    len: 96, // 0.1 s
+                }],
+                controls,
+            });
+            p
+        };
+
+        // 1. Built-in piano path
+        let noop_ctrl = FakePluginControls::new(b"");
+        let mut bi_dry = Session::with_plugin_backend(Arc::new(FakePluginBackend {
+            ctrl: Arc::clone(&noop_ctrl),
+        }));
+        bi_dry.set_project(make_project(false));
+        let bi_dry_wav = std::env::temp_dir().join(format!(
+            "surf-export-builtin-sustain-dry-{}.wav",
+            std::process::id()
+        ));
+        bi_dry.export_wav_to(bi_dry_wav.clone());
+        tick_until(&mut bi_dry, |s| !s.rendering);
+
+        let mut bi_wet =
+            Session::with_plugin_backend(Arc::new(FakePluginBackend { ctrl: noop_ctrl }));
+        bi_wet.set_project(make_project(true));
+        let bi_wet_wav = std::env::temp_dir().join(format!(
+            "surf-export-builtin-sustain-wet-{}.wav",
+            std::process::id()
+        ));
+        bi_wet.export_wav_to(bi_wet_wav.clone());
+        tick_until(&mut bi_wet, |s| !s.rendering);
+
+        let bi_dry_rms = rms_window(&bi_dry_wav, 0.45, 0.85);
+        let bi_wet_rms = rms_window(&bi_wet_wav, 0.45, 0.85);
+        assert!(
+            bi_wet_rms > bi_dry_rms * 5.0 && bi_wet_rms > 0.005,
+            "built-in WAV export must honor CC 64 sustain (dry={bi_dry_rms:.5}, wet={bi_wet_rms:.5})"
+        );
+        std::fs::remove_file(&bi_dry_wav).ok();
+        std::fs::remove_file(&bi_wet_wav).ok();
+
+        // 2. Plugin host stem path
+        let ctrl = FakePluginControls::new(b"sustain");
+        let plugin = fake_plugin_path("SustainExportPlugin");
+        let mut dry_s = Session::with_plugin_backend(Arc::new(FakePluginBackend {
+            ctrl: Arc::clone(&ctrl),
+        }));
+        dry_s.set_project(make_project(false));
+        dry_s.load_vst_path(plugin.clone());
+        tick_until(&mut dry_s, |s| !s.is_loading_plugins());
+        let dry_wav = std::env::temp_dir().join(format!(
+            "surf-export-sustain-dry-{}.wav",
+            std::process::id()
+        ));
+        dry_s.export_wav_to(dry_wav.clone());
+        tick_until(&mut dry_s, |s| !s.rendering);
+
+        let mut wet_s = Session::with_plugin_backend(Arc::new(FakePluginBackend {
+            ctrl: Arc::clone(&ctrl),
+        }));
+        wet_s.set_project(make_project(true));
+        wet_s.load_vst_path(plugin);
+        tick_until(&mut wet_s, |s| !s.is_loading_plugins());
+        let wet_wav = std::env::temp_dir().join(format!(
+            "surf-export-sustain-wet-{}.wav",
+            std::process::id()
+        ));
+        wet_s.export_wav_to(wet_wav.clone());
+        tick_until(&mut wet_s, |s| !s.rendering);
+
+        let dry_rms = rms_window(&dry_wav, 0.45, 0.85);
+        let wet_rms = rms_window(&wet_wav, 0.45, 0.85);
+        assert!(
+            wet_rms > dry_rms * 5.0 && wet_rms > 0.005,
+            "plugin WAV export must honor CC 64 sustain (dry={dry_rms:.5}, wet={wet_rms:.5})"
+        );
+        std::fs::remove_file(&dry_wav).ok();
+        std::fs::remove_file(&wet_wav).ok();
     }
 }

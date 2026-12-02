@@ -6,7 +6,7 @@
 //! [`History::preview`], which replaces the previous preview step instead of
 //! stacking a new one, and [`History::commit`] seals it on pointer-up.
 
-use crate::project::{Id, Note, Project, Region, Track};
+use crate::project::{ControlEvent, Id, Note, Project, Region, Track};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
@@ -54,6 +54,34 @@ pub enum Edit {
         notes: Vec<Note>,
     },
 
+    /// Insert control-change events (e.g. CC 64 sustain pedal) with ids already allocated.
+    AddControls {
+        region: Id,
+        controls: Vec<ControlEvent>,
+    },
+    DeleteControls {
+        region: Id,
+        controls: Vec<Id>,
+    },
+    /// Move control events horizontally by `ticks` and vertically by `value_delta`
+    /// (clamped to `0..=127` and tick `>= 0`).
+    MoveControls {
+        region: Id,
+        controls: Vec<Id>,
+        ticks: i64,
+        value_delta: i32,
+    },
+    /// Set explicit `(tick, value)` pairs for control events.
+    SetControls {
+        region: Id,
+        updates: Vec<(Id, u64, u8)>,
+    },
+    /// Restore control events exactly (inverse of `MoveControls` / `SetControls`).
+    RestoreControls {
+        region: Id,
+        controls: Vec<ControlEvent>,
+    },
+
     /// Move regions by `ticks` and `tracks` positions down (negative = up).
     MoveRegions {
         regions: Vec<Id>,
@@ -66,12 +94,14 @@ pub enum Edit {
         len: u64,
     },
     /// Cut a region in two at an absolute tick. `new_region` is the id the
-    /// right half gets; `new_notes` the ids for notes that move into it.
+    /// right half gets; `new_notes` and `new_controls` are the ids for notes
+    /// and control events that move into it.
     SplitRegion {
         region: Id,
         at: u64,
         new_region: Id,
         new_notes: Vec<Id>,
+        new_controls: Vec<Id>,
     },
     /// Merge regions on one track into the first, which spans them all.
     JoinRegions {
@@ -230,6 +260,79 @@ impl Edit {
                 }
             }
 
+            Edit::AddControls { region, controls } => {
+                if let Some(r) = p.region_mut(*region) {
+                    r.controls.extend(controls.iter().cloned());
+                    r.sort_controls();
+                }
+                Edit::DeleteControls {
+                    region: *region,
+                    controls: controls.iter().map(|c| c.id).collect(),
+                }
+            }
+            Edit::DeleteControls { region, controls } => {
+                let removed = snapshot_controls(p, *region, controls);
+                if let Some(r) = p.region_mut(*region) {
+                    r.controls.retain(|c| !controls.contains(&c.id));
+                }
+                Edit::AddControls {
+                    region: *region,
+                    controls: removed,
+                }
+            }
+            Edit::MoveControls {
+                region,
+                controls,
+                ticks,
+                value_delta,
+            } => {
+                let before = snapshot_controls(p, *region, controls);
+                if let Some(r) = p.region_mut(*region) {
+                    for c in r.controls.iter_mut().filter(|c| controls.contains(&c.id)) {
+                        c.tick = (c.tick as i64 + ticks).max(0) as u64;
+                        c.value = (c.value as i32 + value_delta).clamp(0, 127) as u8;
+                    }
+                    r.sort_controls();
+                }
+                Edit::RestoreControls {
+                    region: *region,
+                    controls: before,
+                }
+            }
+            Edit::SetControls { region, updates } => {
+                let ids: Vec<Id> = updates.iter().map(|(id, _, _)| *id).collect();
+                let before = snapshot_controls(p, *region, &ids);
+                if let Some(r) = p.region_mut(*region) {
+                    for (id, tick, value) in updates {
+                        if let Some(c) = r.controls.iter_mut().find(|c| c.id == *id) {
+                            c.tick = *tick;
+                            c.value = (*value).min(127);
+                        }
+                    }
+                    r.sort_controls();
+                }
+                Edit::RestoreControls {
+                    region: *region,
+                    controls: before,
+                }
+            }
+            Edit::RestoreControls { region, controls } => {
+                let ids: Vec<Id> = controls.iter().map(|c| c.id).collect();
+                let before = snapshot_controls(p, *region, &ids);
+                if let Some(r) = p.region_mut(*region) {
+                    for saved in controls {
+                        if let Some(c) = r.controls.iter_mut().find(|c| c.id == saved.id) {
+                            *c = saved.clone();
+                        }
+                    }
+                    r.sort_controls();
+                }
+                Edit::RestoreControls {
+                    region: *region,
+                    controls: before,
+                }
+            }
+
             Edit::MoveRegions {
                 regions,
                 ticks,
@@ -281,6 +384,7 @@ impl Edit {
                 at,
                 new_region,
                 new_notes,
+                new_controls,
             } => {
                 let Some((ti, ri)) = p.region_index(*region) else {
                     return Edit::Batch(vec![]);
@@ -301,8 +405,24 @@ impl Edit {
                         n
                     })
                     .collect();
+                let (left_controls, right_controls): (Vec<ControlEvent>, Vec<ControlEvent>) =
+                    original
+                        .controls
+                        .iter()
+                        .cloned()
+                        .partition(|c| c.tick < cut);
+                let right_controls = right_controls
+                    .into_iter()
+                    .zip(new_controls.iter())
+                    .map(|(mut c, id)| {
+                        c.id = *id;
+                        c.tick -= cut;
+                        c
+                    })
+                    .collect();
                 let r = &mut p.tracks[ti].regions[ri];
                 r.notes = left;
+                r.controls = left_controls;
                 r.len = cut;
                 let right = Region {
                     id: *new_region,
@@ -310,6 +430,7 @@ impl Edit {
                     start: *at,
                     len: original.len - cut,
                     notes: right_notes,
+                    controls: right_controls,
                 };
                 p.tracks[ti].regions.insert(ri + 1, right);
                 Edit::Batch(vec![
@@ -341,11 +462,17 @@ impl Edit {
                 let start = originals.iter().map(|(_, r)| r.start).min().unwrap_or(0);
                 let end = originals.iter().map(|(_, r)| r.end()).max().unwrap_or(0);
                 let mut notes = Vec::new();
+                let mut controls = Vec::new();
                 for (_, r) in &originals {
                     for n in r.notes.iter().filter(|n| n.start < r.len) {
                         let mut n = n.clone();
                         n.start += r.start - start;
                         notes.push(n);
+                    }
+                    for c in r.controls.iter().filter(|c| c.tick <= r.len) {
+                        let mut c = c.clone();
+                        c.tick += r.start - start;
+                        controls.push(c);
                     }
                 }
                 let first = originals[0].1.clone();
@@ -358,8 +485,10 @@ impl Edit {
                     start,
                     len: end - start,
                     notes,
+                    controls,
                 };
                 joined.sort_notes();
+                joined.sort_controls();
                 p.tracks[ti].regions.push(joined);
                 sort_regions(&mut p.tracks[ti]);
                 let mut undo = vec![Edit::RemoveRegion { region: first.id }];
@@ -453,6 +582,18 @@ fn snapshot(p: &Project, region: Id, notes: &[Id]) -> Vec<Note> {
             r.notes
                 .iter()
                 .filter(|n| notes.contains(&n.id))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn snapshot_controls(p: &Project, region: Id, controls: &[Id]) -> Vec<ControlEvent> {
+    p.find_region(region)
+        .map(|(_, r)| {
+            r.controls
+                .iter()
+                .filter(|c| controls.contains(&c.id))
                 .cloned()
                 .collect()
         })
@@ -786,6 +927,7 @@ mod tests {
             at: 960,
             new_region: Id(20_000),
             new_notes: ids,
+            new_controls: Vec::new(),
         });
         round_trips(Edit::RemoveRegion { region: r1 });
         round_trips(Edit::RemoveTrack {
@@ -809,10 +951,35 @@ mod tests {
     fn split_then_join_restores_the_notes() {
         let mut p = project();
         let r = region(&p, 0);
+        let c1 = p.alloc();
+        let c2 = p.alloc();
+        Edit::AddControls {
+            region: r,
+            controls: vec![
+                ControlEvent {
+                    id: c1,
+                    controller: song::CC_SUSTAIN,
+                    tick: 240,
+                    value: 127,
+                },
+                ControlEvent {
+                    id: c2,
+                    controller: song::CC_SUSTAIN,
+                    tick: 1200,
+                    value: 0,
+                },
+            ],
+        }
+        .apply(&mut p);
         let before: Vec<(u64, u8)> = p.tracks[0].regions[0]
             .notes
             .iter()
             .map(|n| (n.start, n.key))
+            .collect();
+        let before_controls: Vec<(u64, u8, u8)> = p.tracks[0].regions[0]
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.controller, c.value))
             .collect();
         let ids: Vec<Id> = (0..4).map(|i| Id(10_000 + i)).collect();
         Edit::SplitRegion {
@@ -820,6 +987,7 @@ mod tests {
             at: 960,
             new_region: Id(20_000),
             new_notes: ids,
+            new_controls: vec![Id(15_000)],
         }
         .apply(&mut p);
         assert_eq!(p.tracks[0].regions.len(), 2);
@@ -828,6 +996,10 @@ mod tests {
             p.tracks[0].regions[1].notes[0].start, 7,
             "right half is relative to its own start"
         );
+        assert_eq!(p.tracks[0].regions[0].controls.len(), 1);
+        assert_eq!(p.tracks[0].regions[0].controls[0].tick, 240);
+        assert_eq!(p.tracks[0].regions[1].controls.len(), 1);
+        assert_eq!(p.tracks[0].regions[1].controls[0].tick, 240);
         Edit::JoinRegions {
             regions: vec![r, Id(20_000)],
         }
@@ -838,7 +1010,70 @@ mod tests {
             .iter()
             .map(|n| (n.start, n.key))
             .collect();
+        let after_controls: Vec<(u64, u8, u8)> = p.tracks[0].regions[0]
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.controller, c.value))
+            .collect();
         assert_eq!(after, before);
+        assert_eq!(after_controls, before_controls);
+    }
+
+    #[test]
+    fn control_edits_undo_exactly() {
+        let mut p = project();
+        let r = region(&p, 0);
+        let c1 = p.alloc();
+        let c2 = p.alloc();
+        Edit::AddControls {
+            region: r,
+            controls: vec![
+                ControlEvent {
+                    id: c1,
+                    controller: song::CC_SUSTAIN,
+                    tick: 120,
+                    value: 127,
+                },
+                ControlEvent {
+                    id: c2,
+                    controller: song::CC_SUSTAIN,
+                    tick: 600,
+                    value: 0,
+                },
+            ],
+        }
+        .apply(&mut p);
+        for edit in [
+            Edit::MoveControls {
+                region: r,
+                controls: vec![c1, c2],
+                ticks: -500,
+                value_delta: -200,
+            },
+            Edit::SetControls {
+                region: r,
+                updates: vec![(c1, 480, 64), (c2, 960, 0)],
+            },
+            Edit::DeleteControls {
+                region: r,
+                controls: vec![c1],
+            },
+            Edit::AddControls {
+                region: r,
+                controls: vec![ControlEvent {
+                    id: Id(9_998),
+                    controller: song::CC_SUSTAIN,
+                    tick: 960,
+                    value: 80,
+                }],
+            },
+        ] {
+            let before = p.clone();
+            let undo = edit.apply(&mut p);
+            assert_ne!(p, before, "edit changed nothing: {edit:?}");
+            undo.apply(&mut p);
+            assert_eq!(p, before, "undo of {edit:?}");
+        }
     }
 
     #[test]

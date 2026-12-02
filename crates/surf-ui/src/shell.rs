@@ -137,6 +137,11 @@ pub enum Drag {
         y0: f32,
         base: Vec<(Id, u8)>,
     },
+    Control {
+        x0: f32,
+        y0: f32,
+        base: Vec<(Id, u64, u8)>,
+    },
     MoveRegions {
         x0: f32,
         y0: f32,

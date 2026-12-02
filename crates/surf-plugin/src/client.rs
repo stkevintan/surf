@@ -349,6 +349,28 @@ impl VstClient {
         tail_secs: f64,
         controls: Vec<(u8, u8, u8)>,
     ) -> Result<(String, f64, f32)> {
+        self.render_with_controls(
+            output,
+            notes,
+            Vec::new(),
+            duration,
+            sample_rate,
+            tail_secs,
+            controls,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_controls(
+        &mut self,
+        output: &Path,
+        notes: Vec<RenderNote>,
+        timed_controls: Vec<crate::protocol::RenderControl>,
+        duration: f64,
+        sample_rate: u32,
+        tail_secs: f64,
+        controls: Vec<(u8, u8, u8)>,
+    ) -> Result<(String, f64, f32)> {
         let output = std::path::absolute(output).unwrap_or_else(|_| output.to_path_buf());
         let id = self.request(&HelperRequest::Render {
             output: output.display().to_string(),
@@ -357,6 +379,7 @@ impl VstClient {
             duration,
             tail_secs,
             controls,
+            timed_controls,
         })?;
         match self.wait_event(Duration::from_secs(600), Some(id), |ev| {
             matches!(ev, HelperEvent::RenderDone { .. })

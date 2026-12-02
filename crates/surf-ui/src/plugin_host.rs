@@ -15,6 +15,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use surf_audio::Instrument;
 use surf_plugin::client::{RenderNote, VstClient};
+use surf_plugin::protocol::RenderControl;
 
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -31,10 +32,12 @@ pub(crate) trait PluginClient: Send + 'static {
     fn open_editor(&mut self) -> anyhow::Result<()>;
     fn editor_open(&mut self) -> bool;
     fn save_state(&mut self, path: &Path) -> anyhow::Result<usize>;
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
         output: &Path,
         notes: Vec<RenderNote>,
+        timed_controls: Vec<RenderControl>,
         duration: f64,
         sample_rate: u32,
         tail_secs: f64,
@@ -117,15 +120,17 @@ impl PluginClient for VstClient {
         &mut self,
         output: &Path,
         notes: Vec<RenderNote>,
+        timed_controls: Vec<RenderControl>,
         duration: f64,
         sample_rate: u32,
         tail_secs: f64,
         controls: Vec<(u8, u8, u8)>,
     ) -> anyhow::Result<(String, f64, f32)> {
-        VstClient::render(
+        VstClient::render_with_controls(
             self,
             output,
             notes,
+            timed_controls,
             duration,
             sample_rate,
             tail_secs,
@@ -186,6 +191,7 @@ enum HostJob {
     Render {
         output: PathBuf,
         notes: Vec<RenderNote>,
+        timed_controls: Vec<RenderControl>,
         duration: f64,
         sample_rate: u32,
         tail_secs: f64,
@@ -249,10 +255,12 @@ impl HostSender {
     ///
     /// Enqueuing on the UI thread guarantees the render is ordered ahead of any
     /// subsequent host retirement if the user unloads the plugin mid-export.
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_render(
         &self,
         output: PathBuf,
         notes: Vec<RenderNote>,
+        timed_controls: Vec<RenderControl>,
         duration: f64,
         sample_rate: u32,
         tail_secs: f64,
@@ -262,6 +270,7 @@ impl HostSender {
         if let Err(mpsc::SendError(HostJob::Render { reply, .. })) = self.tx.send(HostJob::Render {
             output,
             notes,
+            timed_controls,
             duration,
             sample_rate,
             tail_secs,
@@ -430,14 +439,22 @@ fn worker_loop(
                 HostJob::Render {
                     output,
                     notes,
+                    timed_controls,
                     duration,
                     sample_rate,
                     tail_secs,
                     controls,
                     reply,
                 } => {
-                    let res =
-                        client.render(&output, notes, duration, sample_rate, tail_secs, controls);
+                    let res = client.render(
+                        &output,
+                        notes,
+                        timed_controls,
+                        duration,
+                        sample_rate,
+                        tail_secs,
+                        controls,
+                    );
                     let failed = res.is_err();
                     if failed && !client.is_alive() {
                         alive.store(false, Ordering::Release);

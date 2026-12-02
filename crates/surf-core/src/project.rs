@@ -13,9 +13,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::song::{self, Song, Tempo, TimedNote, Timeline};
+use crate::song::{self, ControlChange, Song, Tempo, TimedControl, TimedNote, Timeline};
 
-/// Stable identity of a track, region or note within a project.
+/// Stable identity of a track, region, note or control event within a project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Id(pub u64);
@@ -36,6 +36,17 @@ impl Note {
     }
 }
 
+/// A MIDI control-change event (such as CC 64 sustain pedal) inside a region.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlEvent {
+    pub id: Id,
+    pub controller: u8,
+    /// Ticks from the region start.
+    pub tick: u64,
+    /// MIDI controller value (`0..=127`).
+    pub value: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Region {
     pub id: Id,
@@ -45,6 +56,9 @@ pub struct Region {
     pub len: u64,
     /// Sorted by start, then key.
     pub notes: Vec<Note>,
+    /// Control-change events (e.g. CC 64 sustain pedal), sorted by tick.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<ControlEvent>,
 }
 
 impl Region {
@@ -56,11 +70,25 @@ impl Region {
         self.notes.iter().find(|n| n.id == id)
     }
 
+    pub fn control(&self, id: Id) -> Option<&ControlEvent> {
+        self.controls.iter().find(|c| c.id == id)
+    }
+
     pub(crate) fn sort_notes(&mut self) {
         self.notes.sort_by(|a, b| {
             a.start
                 .cmp(&b.start)
                 .then(a.key.cmp(&b.key))
+                .then(a.id.cmp(&b.id))
+        });
+    }
+
+    pub(crate) fn sort_controls(&mut self) {
+        self.controls.sort_by(|a, b| {
+            a.tick
+                .cmp(&b.tick)
+                .then(a.controller.cmp(&b.controller))
+                .then(a.value.cmp(&b.value))
                 .then(a.id.cmp(&b.id))
         });
     }
@@ -154,6 +182,12 @@ impl Project {
                     n.len = n.len.max(1);
                 }
                 r.sort_notes();
+                for c in &mut r.controls {
+                    max = max.max(c.id.0);
+                    c.controller = c.controller.min(127);
+                    c.value = c.value.min(127);
+                }
+                r.sort_controls();
             }
             t.regions.sort_by_key(|r| r.start);
         }
@@ -196,15 +230,20 @@ impl Project {
         let bar = p.ticks_per_bar().max(1);
         let len = song.duration_ticks().div_ceil(bar).max(1) * bar;
 
-        let mut by_channel: BTreeMap<u8, Vec<&song::Note>> = BTreeMap::new();
+        let mut by_channel: BTreeMap<u8, (Vec<&song::Note>, Vec<&ControlChange>)> = BTreeMap::new();
         for n in &song.notes {
-            by_channel.entry(n.channel).or_default().push(n);
+            by_channel.entry(n.channel).or_default().0.push(n);
+        }
+        for c in &song.controls {
+            if by_channel.contains_key(&c.channel) || song.notes.is_empty() {
+                by_channel.entry(c.channel).or_default().1.push(c);
+            }
         }
         if by_channel.is_empty() {
-            by_channel.insert(0, Vec::new());
+            by_channel.insert(0, (Vec::new(), Vec::new()));
         }
         let several = by_channel.len() > 1;
-        for (index, (channel, notes)) in by_channel.into_iter().enumerate() {
+        for (index, (channel, (notes, controls))) in by_channel.into_iter().enumerate() {
             let notes = notes
                 .into_iter()
                 .map(|n| Note {
@@ -213,6 +252,15 @@ impl Project {
                     velocity: n.velocity,
                     start: n.start_tick,
                     len: n.duration_ticks.max(1),
+                })
+                .collect();
+            let controls = controls
+                .into_iter()
+                .map(|c| ControlEvent {
+                    id: p.alloc(),
+                    controller: c.controller.min(127),
+                    tick: c.tick,
+                    value: c.value.min(127),
                 })
                 .collect();
             let name = if several {
@@ -226,8 +274,10 @@ impl Project {
                 start: 0,
                 len,
                 notes,
+                controls,
             };
             region.sort_notes();
+            region.sort_controls();
             let id = p.alloc();
             p.tracks.push(Track {
                 id,
@@ -244,8 +294,10 @@ impl Project {
         p
     }
 
-    /// Flatten to a MIDI song: every note, at its absolute tick, on its
-    /// track's channel. Notes past their region's end are not part of it.
+    /// Flatten to a MIDI song: every note and control event, at its absolute
+    /// tick, on its track's channel. Notes past their region's end are not
+    /// part of it; control events up to and including the region end are kept
+    /// so a pedal-up on the boundary fires cleanly.
     pub fn to_song(&self) -> Song {
         let mut s = Song::empty();
         s.name = self.name.clone();
@@ -266,9 +318,21 @@ impl Project {
                         duration_ticks: n.len.min(r.len - n.start).max(1),
                     });
                 }
+                for c in &r.controls {
+                    if c.tick > r.len {
+                        continue;
+                    }
+                    s.controls.push(ControlChange {
+                        controller: c.controller.min(127),
+                        value: c.value.min(127),
+                        channel: t.channel,
+                        tick: r.start + c.tick,
+                    });
+                }
             }
         }
         s.notes.sort_by_key(|n| (n.start_tick, n.key));
+        s.controls.sort_by_key(|c| (c.tick, c.controller, c.value));
         s
     }
 
@@ -281,23 +345,41 @@ impl Project {
         }
     }
 
-    /// What the engine plays: audible tracks only, in seconds. Each note
-    /// carries its track's index and channel, which route it to the track's
-    /// instrument; track volume is the engine's gain stage, not part of this.
+    /// What the engine plays: audible tracks only, in seconds. Each note and
+    /// control event carries its track's index and channel, which route it to
+    /// the track's instrument; track volume is the engine's gain stage, not
+    /// part of this.
     pub fn timeline(&self) -> Timeline {
         let notes = self
             .placed_notes()
             .filter(|(i, _)| self.audible(&self.tracks[*i]))
             .map(|(_, n)| n)
             .collect();
+        let controls = self
+            .placed_controls()
+            .filter(|(i, _)| self.audible(&self.tracks[*i]))
+            .map(|(_, c)| c)
+            .collect();
         // The song ends where its last region ends, even if that bar is silent.
         let mut tl = Timeline {
             notes,
+            controls,
             duration: self.tick_to_sec(self.end()),
         };
         tl.notes
             .sort_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.key.cmp(&b.key)));
-        tl.duration = tl.notes.iter().map(|n| n.end).fold(tl.duration, f64::max);
+        tl.controls.sort_by(|a, b| {
+            a.time
+                .total_cmp(&b.time)
+                .then_with(|| a.controller.cmp(&b.controller))
+                .then_with(|| a.value.cmp(&b.value))
+        });
+        tl.duration = tl
+            .notes
+            .iter()
+            .map(|n| n.end)
+            .chain(tl.controls.iter().map(|c| c.time))
+            .fold(tl.duration, f64::max);
         tl
     }
 
@@ -331,6 +413,32 @@ impl Project {
                             track_id: t.id.0,
                             start: tempo.tick_to_sec(start),
                             end: tempo.tick_to_sec(end),
+                        },
+                    )
+                })
+            })
+        })
+    }
+
+    /// Control events inside their regions (inclusive of the region end), in
+    /// seconds, with their track index.
+    fn placed_controls(&self) -> impl Iterator<Item = (usize, TimedControl)> + '_ {
+        let tempo = self.to_song_tempo();
+        self.tracks.iter().enumerate().flat_map(move |(i, t)| {
+            let tempo = tempo.clone();
+            t.regions.iter().flat_map(move |r| {
+                let tempo = tempo.clone();
+                r.controls.iter().filter(|c| c.tick <= r.len).map(move |c| {
+                    let tick = r.start + c.tick;
+                    (
+                        i,
+                        TimedControl {
+                            controller: c.controller.min(127),
+                            value: c.value.min(127),
+                            channel: t.channel,
+                            track: i as u16,
+                            track_id: t.id.0,
+                            time: tempo.tick_to_sec(tick),
                         },
                     )
                 })

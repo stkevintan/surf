@@ -18,11 +18,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use surf_audio::Instrument;
 use surf_audio::render::{RenderOptions, render_with_instrument};
-use surf_core::song::{TimedNote, Timeline};
+use surf_core::song::{TimedControl, TimedNote, Timeline};
 use surf_plugin::backends::vst2::{Vst2EditorWindow, Vst2Plugin};
 use surf_plugin::backends::vst3::{VstPlugin, render_vst_to_wav};
 use surf_plugin::format::{self, Format};
-use surf_plugin::protocol::{HelperEvent, HelperRequest, RenderNote, Reply, Request};
+use surf_plugin::protocol::{
+    HelperEvent, HelperRequest, RenderControl, RenderNote, Reply, Request,
+};
 use surf_plugin::shm::{MidiKind, SharedMap};
 use vst3_host::window::PluginWindow;
 #[cfg(windows)]
@@ -425,6 +427,7 @@ fn main() -> Result<()> {
                     duration,
                     tail_secs,
                     controls,
+                    timed_controls,
                 } => {
                     let result = match &backend {
                         Backend::Vst3(_) => {
@@ -433,6 +436,7 @@ fn main() -> Result<()> {
                                 &args.plugin,
                                 state.as_deref(),
                                 &notes,
+                                &timed_controls,
                                 duration,
                                 &output,
                                 sample_rate,
@@ -446,6 +450,7 @@ fn main() -> Result<()> {
                                 &args.plugin,
                                 state.as_deref(),
                                 &notes,
+                                &timed_controls,
                                 duration,
                                 &output,
                                 sample_rate,
@@ -454,7 +459,7 @@ fn main() -> Result<()> {
                             )
                         }
                         Backend::Test(plugin) => {
-                            let timeline = timeline_from_notes(&notes, duration);
+                            let timeline = timeline_from_notes(&notes, &timed_controls, duration);
                             plugin.render_to_wav(
                                 &timeline,
                                 &output,
@@ -728,7 +733,23 @@ fn audio_loop(mut instrument: Box<dyn Instrument>, map: Arc<SharedMap>, stop: Ar
     instrument.all_notes_off();
 }
 
-fn timeline_from_notes(notes: &[RenderNote], duration: f64) -> Timeline {
+fn timeline_from_notes(
+    notes: &[RenderNote],
+    timed_controls: &[RenderControl],
+    duration: f64,
+) -> Timeline {
+    let mut controls: Vec<TimedControl> = timed_controls
+        .iter()
+        .map(|c| TimedControl {
+            controller: c.controller,
+            value: c.value,
+            channel: c.channel,
+            track: 0,
+            track_id: 0,
+            time: c.time,
+        })
+        .collect();
+    controls.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.value.cmp(&b.value)));
     Timeline {
         notes: notes
             .iter()
@@ -742,6 +763,7 @@ fn timeline_from_notes(notes: &[RenderNote], duration: f64) -> Timeline {
                 end: n.end,
             })
             .collect(),
+        controls,
         duration,
     }
 }
@@ -752,13 +774,14 @@ fn render_to_wav(
     plugin: &std::path::Path,
     state: Option<&[u8]>,
     notes: &[RenderNote],
+    timed_controls: &[RenderControl],
     duration: f64,
     output: &str,
     sample_rate: u32,
     tail_secs: f64,
     controls: &[(u8, u8, u8)],
 ) -> Result<(String, f64, f32)> {
-    let timeline = timeline_from_notes(notes, duration);
+    let timeline = timeline_from_notes(notes, timed_controls, duration);
     let stats = render_vst_to_wav(
         plugin,
         state,
@@ -781,13 +804,14 @@ fn render_vst2_to_wav(
     plugin: &std::path::Path,
     state: Option<&[u8]>,
     notes: &[RenderNote],
+    timed_controls: &[RenderControl],
     duration: f64,
     output: &str,
     sample_rate: u32,
     tail_secs: f64,
     controls: &[(u8, u8, u8)],
 ) -> Result<(String, f64, f32)> {
-    let timeline = timeline_from_notes(notes, duration);
+    let timeline = timeline_from_notes(notes, timed_controls, duration);
     let vst = Vst2Plugin::load_with_state(plugin, sample_rate, state)?;
     let mut instrument = vst.instrument();
     for &(channel, controller, value) in controls {

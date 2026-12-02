@@ -831,3 +831,86 @@ fn dragging_a_note_auditions_only_when_stopped(cx: &mut TestAppContext) {
     assert_eq!((down_key, move_key), (None, None), "playing: no audition");
     assert_eq!(playing.session.history.undo_label(), Some("Move Notes"));
 }
+
+#[gpui::test]
+fn sustain_lane_draw_drag_delete_and_undo(cx: &mut TestAppContext) {
+    use crate::editing::RollLane;
+    use surf_core::song::CC_SUSTAIN;
+
+    let mut app = app(cx);
+    assert_eq!(app.ui.edit.roll_lane, RollLane::Velocity);
+
+    // Clicking the bottom-lane header flips between Velocity and Sustain.
+    let header_pt = point(
+        px(ROLL_ORIGIN.0 + sz::ROLL_KEYS_W * 0.5),
+        px(ROLL_ORIGIN.1 + 300.0 - sz::ROLL_VELOCITY_H * 0.5),
+    );
+    piano_roll::pointer_down(&mut app, &down(header_pt, Modifiers::default(), 1));
+    piano_roll::pointer_up(&mut app);
+    assert_eq!(app.ui.edit.roll_lane, RollLane::Sustain);
+
+    let tick_w = app.ui.roll_beat_w / app.session.project.ticks_per_beat() as f32;
+    let lane_top = ROLL_ORIGIN.1 + 300.0 - sz::ROLL_VELOCITY_H + 8.0;
+    let lane_bot = ROLL_ORIGIN.1 + 300.0 - 4.0;
+    let lane_mid = (lane_top + lane_bot) * 0.5;
+    let x_for = |tick: u64| ROLL_ORIGIN.0 + sz::ROLL_KEYS_W + tick as f32 * tick_w;
+
+    // Pencil click near the top adds a full sustain-down point at beat 1 (tick 480).
+    app.ui.edit.roll_tool = Tool::Pencil;
+    let p_down = point(px(x_for(480)), px(lane_top));
+    piano_roll::pointer_down(&mut app, &down(p_down, Modifiers::default(), 1));
+    piano_roll::pointer_up(&mut app);
+
+    let controls = &app.session.project.tracks[0].regions[0].controls;
+    assert_eq!(controls.len(), 1);
+    assert_eq!(controls[0].controller, CC_SUSTAIN);
+    assert_eq!(controls[0].tick, 480);
+    assert_eq!(controls[0].value, 127);
+    let first_id = controls[0].id;
+
+    // Double-click near the bottom adds a sustain-up (0) point at beat 2 (tick 960).
+    app.ui.edit.roll_tool = Tool::Pointer;
+    let p_up = point(px(x_for(960)), px(lane_bot));
+    piano_roll::pointer_down(&mut app, &down(p_up, Modifiers::default(), 2));
+    piano_roll::pointer_up(&mut app);
+    assert_eq!(app.session.project.tracks[0].regions[0].controls.len(), 2);
+
+    // Drag the first point right by one beat (480 -> 960) and down to half-pedal (~64).
+    piano_roll::pointer_down(&mut app, &down(p_down, Modifiers::default(), 1));
+    piano_roll::pointer_move(&mut app, &drag(point(px(x_for(960)), px(lane_mid))));
+    piano_roll::pointer_up(&mut app);
+    assert_eq!(app.session.history.undo_label(), Some("Edit Sustain"));
+    let moved = app.session.project.tracks[0].regions[0]
+        .control(first_id)
+        .expect("moved control still exists");
+    assert_eq!(moved.tick, 960);
+    assert!(
+        (55..=72).contains(&moved.value),
+        "expected half-pedal value, got {}",
+        moved.value
+    );
+
+    // One undo restores both tick and value atomically.
+    app.session.undo();
+    let restored = app.session.project.tracks[0].regions[0]
+        .control(first_id)
+        .expect("restored control");
+    assert_eq!((restored.tick, restored.value), (480, 127));
+
+    // Delete removes the selected sustain point, and undo brings it back.
+    app.ui.edit.focus = Focus::Roll;
+    app.ui.edit.notes.clear();
+    app.ui.edit.controls = [first_id].into();
+    editing::delete(&mut app.session, &mut app.ui.edit);
+    assert!(
+        app.session.project.tracks[0].regions[0]
+            .control(first_id)
+            .is_none()
+    );
+    app.session.undo();
+    assert!(
+        app.session.project.tracks[0].regions[0]
+            .control(first_id)
+            .is_some()
+    );
+}

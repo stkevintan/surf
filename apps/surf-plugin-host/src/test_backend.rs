@@ -287,6 +287,8 @@ impl Instrument for TestInstrument {
     fn control_change(&mut self, channel: u8, controller: u8, value: u8) {
         if controller == 7 {
             self.channel_gain[(channel & 15) as usize] = value as f32 / 127.0;
+        } else {
+            self.synth.control_change(channel, controller, value);
         }
     }
 

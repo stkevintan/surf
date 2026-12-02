@@ -13,6 +13,8 @@ pub const FIRST_KEY: u8 = 21;
 pub const LAST_KEY: u8 = 108;
 pub const KEY_COUNT: usize = (LAST_KEY - FIRST_KEY + 1) as usize;
 pub const DRUM_CHANNEL: u8 = 9;
+/// MIDI CC 64: damper / sustain pedal (`>= 64` down, `1..=63` half-pedal, `0` up).
+pub const CC_SUSTAIN: u8 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Tempo {
@@ -63,9 +65,34 @@ impl TimedNote {
     }
 }
 
+/// A MIDI control-change event in song ticks (e.g. CC 64 sustain pedal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlChange {
+    pub controller: u8,
+    pub value: u8,
+    pub channel: u8,
+    pub tick: u64,
+}
+
+/// A control-change event flattened onto the wall-clock timeline, ready for
+/// playback and offline rendering.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimedControl {
+    pub controller: u8,
+    pub value: u8,
+    pub channel: u8,
+    /// Index of the project track it plays on, which picks its instrument.
+    /// 0 for a plain song.
+    pub track: u16,
+    /// The track's stable id (`project::Id.0`), or 0 for a plain song.
+    pub track_id: u64,
+    pub time: f64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Timeline {
     pub notes: Vec<TimedNote>,
+    pub controls: Vec<TimedControl>,
     pub duration: f64,
 }
 
@@ -92,6 +119,21 @@ pub struct RecordedNote {
     pub end: f64,
 }
 
+/// A MIDI control-change event captured from live input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecordedControl {
+    pub controller: u8,
+    pub value: u8,
+    pub time: f64,
+}
+
+/// Everything captured during one live recording pass.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordedTake {
+    pub notes: Vec<RecordedNote>,
+    pub controls: Vec<RecordedControl>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Song {
     pub name: String,
@@ -100,6 +142,8 @@ pub struct Song {
     pub tempos: Vec<Tempo>,
     pub time_signature: (u8, u8),
     pub notes: Vec<Note>,
+    /// MIDI control-change events (such as CC 64 sustain pedal), sorted by tick.
+    pub controls: Vec<ControlChange>,
     pub source_path: Option<PathBuf>,
 }
 
@@ -120,15 +164,26 @@ impl Song {
             }],
             time_signature: (4, 4),
             notes: Vec::new(),
+            controls: Vec::new(),
             source_path: None,
         }
     }
 
     pub fn from_recorded(name: impl Into<String>, recorded: &[RecordedNote]) -> Self {
+        Self::from_recorded_take(
+            name,
+            &RecordedTake {
+                notes: recorded.to_vec(),
+                controls: Vec::new(),
+            },
+        )
+    }
+
+    pub fn from_recorded_take(name: impl Into<String>, take: &RecordedTake) -> Self {
         let mut song = Self::empty();
         song.name = name.into();
-        let mut notes = Vec::with_capacity(recorded.len());
-        for r in recorded {
+        let mut notes = Vec::with_capacity(take.notes.len());
+        for r in &take.notes {
             if r.end <= r.start {
                 continue;
             }
@@ -142,6 +197,18 @@ impl Song {
         }
         notes.sort_by_key(|n| n.start_tick);
         song.notes = notes;
+        let mut controls: Vec<ControlChange> = take
+            .controls
+            .iter()
+            .map(|c| ControlChange {
+                controller: c.controller.min(127),
+                value: c.value.min(127),
+                channel: 0,
+                tick: song.sec_to_tick(c.time.max(0.0)),
+            })
+            .collect();
+        controls.sort_by_key(|c| (c.tick, c.controller, c.value));
+        song.controls = controls;
         song
     }
 
@@ -165,6 +232,18 @@ impl Song {
                 duration_ticks: (song.sec_to_tick(n.end) - song.sec_to_tick(n.start)).max(1),
             })
             .collect();
+        song.controls = timeline
+            .controls
+            .iter()
+            .map(|c| ControlChange {
+                controller: c.controller.min(127),
+                value: c.value.min(127),
+                channel: c.channel.min(15),
+                tick: song.sec_to_tick(c.time.max(0.0)),
+            })
+            .collect();
+        song.controls
+            .sort_by_key(|c| (c.tick, c.controller, c.value));
         song
     }
 
@@ -227,7 +306,12 @@ impl Song {
     }
 
     pub fn duration_ticks(&self) -> u64 {
-        self.notes.iter().map(Note::end_tick).max().unwrap_or(0)
+        self.notes
+            .iter()
+            .map(Note::end_tick)
+            .chain(self.controls.iter().map(|c| c.tick))
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn duration_secs(&self) -> f64 {
@@ -291,8 +375,34 @@ impl Song {
             })
             .collect();
         notes.sort_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.key.cmp(&b.key)));
-        let duration = notes.iter().map(|n| n.end).fold(0.0, f64::max);
-        Timeline { notes, duration }
+        let mut controls: Vec<TimedControl> = self
+            .controls
+            .iter()
+            .map(|c| TimedControl {
+                controller: c.controller,
+                value: c.value,
+                channel: c.channel,
+                track: 0,
+                track_id: 0,
+                time: self.tick_to_sec(c.tick),
+            })
+            .collect();
+        controls.sort_by(|a, b| {
+            a.time
+                .total_cmp(&b.time)
+                .then_with(|| a.controller.cmp(&b.controller))
+                .then_with(|| a.value.cmp(&b.value))
+        });
+        let duration = notes
+            .iter()
+            .map(|n| n.end)
+            .chain(controls.iter().map(|c| c.time))
+            .fold(0.0, f64::max);
+        Timeline {
+            notes,
+            controls,
+            duration,
+        }
     }
 }
 

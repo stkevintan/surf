@@ -16,10 +16,11 @@ use gpui::{
 };
 
 use surf_core::edit::Edit;
-use surf_core::project::{Id, Project};
+use surf_core::project::{ControlEvent, Id, Project};
+use surf_core::song::CC_SUSTAIN;
 use surf_midi::LiveEvent;
 
-use crate::editing::{self, Focus, Snap, Tool};
+use crate::editing::{self, Focus, RollLane, Snap, Tool};
 use crate::shell::{Drag, SurfApp, on_click};
 use crate::theme::{color, font, radius, size};
 use crate::views::{self, is_black, mix, note_name, tracks, velocity_color, with_alpha};
@@ -50,10 +51,11 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .child(grid(app, cx))
 }
 
-/// Bar above the roll: tool and grid.
+/// Bar above the roll: tool, grid and bottom automation lane.
 pub fn bar(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let tool = app.ui.edit.roll_tool;
     let grid = app.ui.edit.roll_snap;
+    let lane = app.ui.edit.roll_lane;
     div()
         .flex()
         .flex_row()
@@ -75,6 +77,15 @@ pub fn bar(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 segment(g.label(), grid == g).id(SharedString::from(format!("rg-{}", g.label()))),
                 cx,
                 move |a| a.ui.edit.roll_snap = g,
+            )
+        })))
+        .child(label("Lane"))
+        .child(segmented().children(RollLane::ALL.iter().map(|l| {
+            let l = *l;
+            on_click(
+                segment(l.label(), lane == l).id(SharedString::from(format!("rl-{}", l.label()))),
+                cx,
+                move |a| a.ui.edit.roll_lane = l,
             )
         })))
 }
@@ -102,6 +113,29 @@ fn local_inspector(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement
             "{} avg",
             selected.iter().map(|v| *v as u32).sum::<u32>() / n as u32
         ),
+    };
+    let selected_sustain: Vec<u8> = region
+        .map(|(_, r)| {
+            r.controls
+                .iter()
+                .filter(|c| c.controller == CC_SUSTAIN && e.controls.contains(&c.id))
+                .map(|c| c.value)
+                .collect()
+        })
+        .unwrap_or_default();
+    let sustain_count = region
+        .map(|(_, r)| {
+            r.controls
+                .iter()
+                .filter(|c| c.controller == CC_SUSTAIN)
+                .count()
+        })
+        .unwrap_or(0);
+    let sustain_label = match selected_sustain.len() {
+        0 if sustain_count == 0 => "Sustain –".to_string(),
+        0 => format!("Sustain · {sustain_count} pts"),
+        1 => format!("Sustain {}", selected_sustain[0]),
+        n => format!("Sustain · {n} sel"),
     };
     let strength = e.quantize_strength;
     let grid = e.quantize;
@@ -178,6 +212,17 @@ fn local_inspector(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement
             ),
         )
         .child(
+            caption(sustain_label).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(sustain_preset(cx, "Off", 0))
+                    .child(sustain_preset(cx, "Half", 64))
+                    .child(sustain_preset(cx, "On", 127)),
+            ),
+        )
+        .child(
             caption("Scale Quantize · planned")
                 .when_planned(true)
                 .child(crate::widgets::field("Off")),
@@ -221,6 +266,39 @@ fn vel_step(cx: &mut Context<SurfApp>, text: &'static str, delta: i32) -> impl I
             }
             a.session
                 .apply("Change Velocity", Edit::SetVelocity { region, velocities });
+        },
+    )
+}
+
+fn sustain_preset(cx: &mut Context<SurfApp>, text: &'static str, value: u8) -> impl IntoElement {
+    on_click(
+        button(text)
+            .id(SharedString::from(format!("sus-{text}")))
+            .px(px(6.0)),
+        cx,
+        move |a| {
+            let Some((_, r)) = a.ui.edit.edit_region(&a.session.project) else {
+                return;
+            };
+            let region = r.id;
+            let controls: Vec<(Id, u64, u8)> = r
+                .controls
+                .iter()
+                .filter(|c| c.controller == CC_SUSTAIN && a.ui.edit.controls.contains(&c.id))
+                .map(|c| (c.id, c.tick, value))
+                .collect();
+            if controls.is_empty() {
+                a.ui.edit.roll_lane = RollLane::Sustain;
+                a.session.status = "Select sustain points in the Sustain lane".to_string();
+                return;
+            }
+            a.session.apply(
+                "Edit Sustain",
+                Edit::SetControls {
+                    region,
+                    updates: controls,
+                },
+            );
         },
     )
 }
@@ -272,19 +350,65 @@ enum Area {
     Ruler,
     Keys(u8),
     Grid,
-    Velocity,
+    LaneHeader,
+    Lane,
 }
 
 fn area(g: &Geom, x: f32, y: f32) -> Area {
     if y < size::RULER_EDITOR_H {
         Area::Ruler
     } else if y >= g.h - size::ROLL_VELOCITY_H {
-        Area::Velocity
+        if x < size::ROLL_KEYS_W {
+            Area::LaneHeader
+        } else {
+            Area::Lane
+        }
     } else if x < size::ROLL_KEYS_W {
         Area::Keys(g.key_at(y).clamp(0, 127) as u8)
     } else {
         Area::Grid
     }
+}
+
+fn lane_value_at(g: &Geom, y: f32) -> u8 {
+    let span = (size::ROLL_VELOCITY_H - 12.0).max(1.0);
+    let t = ((g.h - 4.0 - y) / span).clamp(0.0, 1.0);
+    let raw = (t * 127.0).round() as u8;
+    if raw >= 120 {
+        127
+    } else if raw <= 7 {
+        0
+    } else {
+        raw
+    }
+}
+
+/// The sustain control point nearest to (x, y), within hit radius.
+fn control_at(
+    p: &Project,
+    region: Id,
+    g: &Geom,
+    x: f32,
+    y: f32,
+    selected: &std::collections::BTreeSet<Id>,
+) -> Option<Id> {
+    let (_, r) = p.find_region(region)?;
+    let span = size::ROLL_VELOCITY_H - 12.0;
+    r.controls
+        .iter()
+        .filter(|c| c.controller == CC_SUSTAIN)
+        .filter_map(|c| {
+            let dx = (g.x_of(c.tick) - x).abs();
+            let cy = g.h - 4.0 - span * c.value as f32 / 127.0;
+            let dy = (cy - y).abs();
+            (dx < 7.0 && dy < 12.0).then_some((c.id, dx * dx + dy * dy))
+        })
+        .min_by(|a, b| {
+            (!selected.contains(&a.0), a.1)
+                .partial_cmp(&(!selected.contains(&b.0), b.1))
+                .unwrap()
+        })
+        .map(|(id, _)| id)
 }
 
 /// The note under (x, y) in the grid, and whether it was its right edge.
@@ -346,6 +470,8 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .edit_region(p)
         .map(|(t, r)| (views::track_color(t), r.clone()));
     let selected = e.notes.clone();
+    let selected_controls = e.controls.clone();
+    let roll_lane = e.roll_lane;
     let marquee = app
         .ui
         .marquee
@@ -524,7 +650,7 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 );
             }
         });
-        // Velocity lane
+        // Bottom lane (Velocity or Sustain CC 64)
         let vy = o.y + px(h - vel_h);
         window.paint_quad(fill(
             Bounds::new(point(o.x, vy), gsize(px(w), px(vel_h))),
@@ -539,41 +665,120 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 bounds: Bounds::new(point(gx, vy), gsize(px(w - keys_w), px(vel_h))),
             }),
             |window| {
-                for v in [32.0, 64.0, 96.0] {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(gx, vy + px(vel_h - 4.0 - (vel_h - 12.0) * v / 127.0)),
-                            gsize(px(w), px(1.0)),
-                        ),
-                        color::GRID_SUB,
-                    ));
-                }
-                if let Some((_, r)) = &region {
-                    for n in &r.notes {
-                        let x = x_of(n.start);
-                        let stem = (vel_h - 12.0) * n.velocity as f32 / 127.0;
-                        let c = if selected.contains(&n.id) {
-                            WHITE
-                        } else {
-                            velocity_color(n.velocity)
-                        };
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(x, vy + px(vel_h - 4.0 - stem)),
-                                gsize(px(2.0), px(stem)),
-                            ),
-                            c,
-                        ));
-                        window.paint_quad(
-                            fill(
-                                Bounds::new(
-                                    point(x - px(2.0), vy + px(vel_h - 7.0 - stem)),
-                                    gsize(px(6.0), px(6.0)),
-                                ),
-                                c,
-                            )
-                            .corner_radii(px(3.0)),
-                        );
+                let y_of_val = |v: f32| vy + px(vel_h - 4.0 - (vel_h - 12.0) * v / 127.0);
+                match roll_lane {
+                    RollLane::Velocity => {
+                        for v in [32.0, 64.0, 96.0] {
+                            window.paint_quad(fill(
+                                Bounds::new(point(gx, y_of_val(v)), gsize(px(w), px(1.0))),
+                                color::GRID_SUB,
+                            ));
+                        }
+                        if let Some((_, r)) = &region {
+                            for n in &r.notes {
+                                let x = x_of(n.start);
+                                let stem = (vel_h - 12.0) * n.velocity as f32 / 127.0;
+                                let c = if selected.contains(&n.id) {
+                                    WHITE
+                                } else {
+                                    velocity_color(n.velocity)
+                                };
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(x, vy + px(vel_h - 4.0 - stem)),
+                                        gsize(px(2.0), px(stem)),
+                                    ),
+                                    c,
+                                ));
+                                window.paint_quad(
+                                    fill(
+                                        Bounds::new(
+                                            point(x - px(2.0), vy + px(vel_h - 7.0 - stem)),
+                                            gsize(px(6.0), px(6.0)),
+                                        ),
+                                        c,
+                                    )
+                                    .corner_radii(px(3.0)),
+                                );
+                            }
+                        }
+                    }
+                    RollLane::Sustain => {
+                        for (v, line_color) in [
+                            (0.0, color::GRID_SUB),
+                            (64.0, color::GRID_BEAT),
+                            (127.0, color::GRID_SUB),
+                        ] {
+                            window.paint_quad(fill(
+                                Bounds::new(point(gx, y_of_val(v)), gsize(px(w), px(1.0))),
+                                line_color,
+                            ));
+                        }
+                        if let Some((_, r)) = &region {
+                            let mut events: Vec<_> = r
+                                .controls
+                                .iter()
+                                .filter(|c| c.controller == CC_SUSTAIN)
+                                .collect();
+                            events.sort_by_key(|c| (c.tick, c.value, c.id));
+                            let y_base = y_of_val(0.0);
+                            let mut prev_val = 0u8;
+                            for (i, ev) in events.iter().enumerate() {
+                                let x0 = x_of(ev.tick);
+                                let x1 = events
+                                    .get(i + 1)
+                                    .map(|next| x_of(next.tick))
+                                    .unwrap_or_else(|| x_of(r.len.max(ev.tick)));
+                                let y_cur = y_of_val(ev.value as f32);
+                                if ev.value != prev_val {
+                                    let y_prev = y_of_val(prev_val as f32);
+                                    let top = y_cur.min(y_prev);
+                                    let bot = y_cur.max(y_prev);
+                                    window.paint_quad(fill(
+                                        Bounds::new(point(x0, top), gsize(px(1.0), bot - top)),
+                                        with_alpha(color::ACCENT_FG, 0.55),
+                                    ));
+                                }
+                                if ev.value > 0 && x1 > x0 {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(x0, y_cur),
+                                            gsize(x1 - x0, y_base - y_cur),
+                                        ),
+                                        with_alpha(color::ACCENT_FG, 0.2),
+                                    ));
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(x0, y_cur - px(1.0)),
+                                            gsize(x1 - x0, px(2.0)),
+                                        ),
+                                        color::ACCENT_FG,
+                                    ));
+                                }
+                                prev_val = ev.value;
+                            }
+                            for ev in &events {
+                                let x = x_of(ev.tick);
+                                let y = y_of_val(ev.value as f32);
+                                let c = if selected_controls.contains(&ev.id) {
+                                    WHITE
+                                } else if ev.value >= 64 {
+                                    color::ACCENT_FG
+                                } else {
+                                    color::TEXT_SECONDARY
+                                };
+                                window.paint_quad(
+                                    fill(
+                                        Bounds::new(
+                                            point(x - px(3.0), y - px(3.0)),
+                                            gsize(px(6.0), px(6.0)),
+                                        ),
+                                        c,
+                                    )
+                                    .corner_radii(px(3.0)),
+                                );
+                            }
+                        }
                     }
                 }
             },
@@ -585,14 +790,27 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         tracks::text(
             window,
             cx,
-            "Velocity",
+            roll_lane.label(),
             o.x + px(8.0),
             vy + px(7.0),
             10.0,
-            color::TEXT_TERTIARY,
+            color::TEXT_SECONDARY,
             font::UI,
             false,
         );
+        if roll_lane == RollLane::Sustain {
+            tracks::text(
+                window,
+                cx,
+                "CC 64",
+                o.x + px(8.0),
+                vy + px(21.0),
+                9.0,
+                color::TEXT_TERTIARY,
+                font::MONO,
+                false,
+            );
+        }
         // Keyboard column
         window.paint_quad(fill(
             Bounds::new(point(o.x, gy), gsize(px(keys_w), px(grid_h))),
@@ -766,7 +984,7 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
 fn cursor_for(app: &SurfApp) -> CursorStyle {
     match (&app.ui.drag, app.ui.edit.roll_tool) {
         (Some(Drag::ResizeNotes { .. }), _) => CursorStyle::ResizeLeftRight,
-        (Some(Drag::MoveNotes { .. }), _) => CursorStyle::ClosedHand,
+        (Some(Drag::MoveNotes { .. } | Drag::Control { .. }), _) => CursorStyle::ClosedHand,
         (Some(Drag::Velocity { .. }), _) => CursorStyle::ResizeUpDown,
         (_, Tool::Pencil) => CursorStyle::Crosshair,
         (_, Tool::Eraser) => CursorStyle::OperationNotAllowed,
@@ -807,25 +1025,147 @@ pub(crate) fn pointer_down(app: &mut SurfApp, e: &MouseDownEvent) {
             app.ui.drag = Some(Drag::Scrub { tracks: false });
         }
         Area::Keys(key) => audition(app, key, 96),
-        Area::Velocity => {
+        Area::LaneHeader => {
+            app.ui.edit.roll_lane = match app.ui.edit.roll_lane {
+                RollLane::Velocity => RollLane::Sustain,
+                RollLane::Sustain => RollLane::Velocity,
+            };
+        }
+        Area::Lane => {
             let Some(region) = app.ui.edit.edit_region else {
                 return;
             };
-            let p = &app.session.project;
-            let Some(id) = stem_at(p, region, &g, x, &app.ui.edit.notes) else {
-                return;
-            };
-            if !app.ui.edit.notes.contains(&id) {
-                app.ui.edit.notes = [id].into();
+            match app.ui.edit.roll_lane {
+                RollLane::Velocity => {
+                    let p = &app.session.project;
+                    let Some(id) = stem_at(p, region, &g, x, &app.ui.edit.notes) else {
+                        return;
+                    };
+                    if !app.ui.edit.notes.contains(&id) {
+                        app.ui.edit.notes = [id].into();
+                    }
+                    let (_, r) = p.find_region(region).expect("edit region exists");
+                    let base = r
+                        .notes
+                        .iter()
+                        .filter(|n| app.ui.edit.notes.contains(&n.id))
+                        .map(|n| (n.id, n.velocity))
+                        .collect();
+                    app.ui.drag = Some(Drag::Velocity { y0: y, base });
+                }
+                RollLane::Sustain => {
+                    let hit = control_at(
+                        &app.session.project,
+                        region,
+                        &g,
+                        x,
+                        y,
+                        &app.ui.edit.controls,
+                    );
+                    let tool = app.ui.edit.roll_tool;
+                    if e.click_count == 2 {
+                        match hit {
+                            Some(id) => {
+                                app.session.apply(
+                                    "Delete Sustain",
+                                    Edit::DeleteControls {
+                                        region,
+                                        controls: vec![id],
+                                    },
+                                );
+                                app.ui.edit.controls.remove(&id);
+                            }
+                            None => {
+                                let tick = snap(g.tick_at(x), grid).max(0) as u64;
+                                let value = lane_value_at(&g, y);
+                                let id = app.session.project.alloc();
+                                app.session.apply(
+                                    "Add Sustain",
+                                    Edit::AddControls {
+                                        region,
+                                        controls: vec![ControlEvent {
+                                            id,
+                                            controller: CC_SUSTAIN,
+                                            value,
+                                            tick,
+                                        }],
+                                    },
+                                );
+                                app.ui.edit.notes.clear();
+                                app.ui.edit.controls = [id].into();
+                            }
+                        }
+                        return;
+                    }
+                    match (tool, hit) {
+                        (Tool::Eraser, Some(id)) => {
+                            app.session.apply(
+                                "Delete Sustain",
+                                Edit::DeleteControls {
+                                    region,
+                                    controls: vec![id],
+                                },
+                            );
+                            app.ui.edit.controls.remove(&id);
+                        }
+                        (Tool::Eraser, None) => {}
+                        (_, Some(id)) => {
+                            let add = e.modifiers.shift;
+                            if add && app.ui.edit.controls.contains(&id) {
+                                app.ui.edit.controls.remove(&id);
+                                return;
+                            }
+                            app.ui.edit.notes.clear();
+                            if add {
+                                app.ui.edit.controls.insert(id);
+                            } else if !app.ui.edit.controls.contains(&id) {
+                                app.ui.edit.controls = [id].into();
+                            }
+                            let (_, r) = app
+                                .session
+                                .project
+                                .find_region(region)
+                                .expect("edit region exists");
+                            let base = r
+                                .controls
+                                .iter()
+                                .filter(|c| app.ui.edit.controls.contains(&c.id))
+                                .map(|c| (c.id, c.tick, c.value))
+                                .collect();
+                            app.ui.drag = Some(Drag::Control { x0: x, y0: y, base });
+                        }
+                        (Tool::Pencil, None) => {
+                            let tick = snap(g.tick_at(x), grid).max(0) as u64;
+                            let value = lane_value_at(&g, y);
+                            let id = app.session.project.alloc();
+                            app.session.apply(
+                                "Add Sustain",
+                                Edit::AddControls {
+                                    region,
+                                    controls: vec![ControlEvent {
+                                        id,
+                                        controller: CC_SUSTAIN,
+                                        value,
+                                        tick,
+                                    }],
+                                },
+                            );
+                            app.ui.edit.notes.clear();
+                            app.ui.edit.controls = [id].into();
+                            app.ui.drag = Some(Drag::Control {
+                                x0: x,
+                                y0: y,
+                                base: vec![(id, tick, value)],
+                            });
+                        }
+                        (_, None) => {
+                            if !e.modifiers.shift {
+                                app.ui.edit.controls.clear();
+                            }
+                        }
+                    }
+                }
             }
-            let (_, r) = p.find_region(region).expect("edit region exists");
-            let base = r
-                .notes
-                .iter()
-                .filter(|n| app.ui.edit.notes.contains(&n.id))
-                .map(|n| (n.id, n.velocity))
-                .collect();
-            app.ui.drag = Some(Drag::Velocity { y0: y, base });
         }
         Area::Grid => {
             let Some(region) = app.ui.edit.edit_region else {
@@ -1051,6 +1391,43 @@ pub(crate) fn pointer_move(app: &mut SurfApp, e: &MouseMoveEvent) -> bool {
             app.session
                 .preview("Change Velocity", Edit::SetVelocity { region, velocities });
         }
+        Drag::Control { x0, y0, base } => {
+            if (x - x0).abs() < DRAG_SLOP && (y - y0).abs() < DRAG_SLOP {
+                return false;
+            }
+            let dt = snap(((x - x0) / g.tick_w) as f64, grid);
+            let dv = ((y0 - y) * 127.0 / (size::ROLL_VELOCITY_H - 12.0)).round() as i32;
+            let controls: Vec<(Id, u64, u8)> = if let [(id, tick, _)] = base.as_slice() {
+                let new_tick = (*tick as i64 + dt).max(0) as u64;
+                let new_val = lane_value_at(&g, y);
+                vec![(*id, new_tick, new_val)]
+            } else {
+                base.iter()
+                    .map(|(id, tick, val)| {
+                        (
+                            *id,
+                            (*tick as i64 + dt).max(0) as u64,
+                            (*val as i32 + dv).clamp(0, 127) as u8,
+                        )
+                    })
+                    .collect()
+            };
+            if let [(_, tick, val)] = controls.as_slice() {
+                app.session.status = format!(
+                    "Sustain {val} · {}",
+                    position_label(&app.session.project, g.region_start + *tick)
+                );
+            } else {
+                app.session.status = format!("Sustain ({} pts)", controls.len());
+            }
+            app.session.preview(
+                "Edit Sustain",
+                Edit::SetControls {
+                    region,
+                    updates: controls,
+                },
+            );
+        }
         _ => return false,
     }
     true
@@ -1062,7 +1439,12 @@ pub(crate) fn pointer_up(app: &mut SurfApp) {
             .handle_live(LiveEvent::NoteOff { key }, Instant::now(), true);
     }
     match app.ui.drag.take() {
-        Some(Drag::MoveNotes { .. } | Drag::ResizeNotes { .. } | Drag::Velocity { .. }) => {
+        Some(
+            Drag::MoveNotes { .. }
+            | Drag::ResizeNotes { .. }
+            | Drag::Velocity { .. }
+            | Drag::Control { .. },
+        ) => {
             app.session.commit();
             if let Some(label) = app.session.history.undo_label() {
                 app.session.status = format!("{label} · ⌘Z to undo");

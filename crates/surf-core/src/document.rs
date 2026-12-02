@@ -18,7 +18,9 @@ use crate::project::Project;
 
 /// Written as `format` so a newer file is refused instead of misread.
 pub const FORMAT: &str = "surf-project";
-pub const VERSION: u32 = 1;
+/// Current `.surf` project schema version (`1`: notes + plugins; `2`: adds
+/// per-region `controls` such as CC 64 sustain pedal).
+pub const VERSION: u32 = 2;
 pub const EXTENSION: &str = "surf";
 
 #[derive(Debug, PartialEq)]
@@ -66,6 +68,9 @@ impl Document {
         let file: File = serde_json::from_str(text).context("not a Surf project")?;
         if file.format != FORMAT {
             bail!("not a Surf project (format {:?})", file.format);
+        }
+        if file.version == 0 {
+            bail!("not a Surf project (version 0)");
         }
         if file.version > VERSION {
             bail!(
@@ -240,6 +245,15 @@ mod tests {
 
     fn doc() -> Document {
         let mut project = Project::from_song(&Song::demo());
+        let cid = project.alloc();
+        project.tracks[0].regions[0]
+            .controls
+            .push(crate::project::ControlEvent {
+                id: cid,
+                controller: crate::song::CC_SUSTAIN,
+                tick: 240,
+                value: 127,
+            });
         project.tracks[0].instrument = Some("/Library/Audio/Plug-Ins/VST3/Kontakt 8.vst3".into());
         project.tracks[0].volume = 0.7;
         project.tracks[0].mute = true;
@@ -270,11 +284,11 @@ mod tests {
             .tracks
             .iter()
             .flat_map(|t| {
-                std::iter::once(t.id).chain(
-                    t.regions
-                        .iter()
-                        .flat_map(|r| std::iter::once(r.id).chain(r.notes.iter().map(|n| n.id))),
-                )
+                std::iter::once(t.id).chain(t.regions.iter().flat_map(|r| {
+                    std::iter::once(r.id)
+                        .chain(r.notes.iter().map(|n| n.id))
+                        .chain(r.controls.iter().map(|c| c.id))
+                }))
             })
             .max()
             .unwrap();
@@ -282,12 +296,30 @@ mod tests {
     }
 
     #[test]
+    fn loads_v1_projects_without_controls_field() {
+        let mut v1 = doc();
+        v1.project.tracks[0].regions[0].controls.clear();
+        let json = v1
+            .to_json()
+            .unwrap()
+            .replace("\"version\": 2", "\"version\": 1");
+        assert!(!json.contains("\"controls\""));
+        let back = Document::from_json(&json).unwrap();
+        assert_eq!(back, v1);
+    }
+
+    #[test]
     fn refuses_other_files_and_newer_versions() {
         assert!(Document::from_json("{\"hello\": 1}").is_err());
+        let zero = doc()
+            .to_json()
+            .unwrap()
+            .replace("\"version\": 2", "\"version\": 0");
+        assert!(Document::from_json(&zero).is_err());
         let newer = doc()
             .to_json()
             .unwrap()
-            .replace("\"version\": 1", "\"version\": 99");
+            .replace("\"version\": 2", "\"version\": 99");
         let err = Document::from_json(&newer).unwrap_err().to_string();
         assert!(err.contains("newer Surf"), "{err}");
     }
