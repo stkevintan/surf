@@ -583,12 +583,50 @@ impl Session {
     }
 
     fn is_load_wanted(&self, path: &Path, pending: &PendingLoad) -> bool {
-        !pending.assign_tracks.is_empty()
+        pending
+            .assign_tracks
+            .iter()
+            .any(|&id| self.project.track(id).is_some())
             || self
                 .project
                 .tracks
                 .iter()
                 .any(|t| t.instrument.as_deref() == Some(path) && !self.rack.failed.contains(path))
+    }
+
+    fn max_plugin_hosts(&self) -> usize {
+        self.rack.slots.len().saturating_sub(1)
+    }
+
+    /// Whether another plugin host load can be spawned right now: there must
+    /// be a free instrument slot beyond wanted loads AND total live + in-flight
+    /// helpers (including obsolete ones still finishing) must stay bounded.
+    fn has_plugin_load_capacity(&self) -> bool {
+        self.rack.free_slot_count() > self.loading_plugin_count()
+            && self.rack.hosts.len() + self.loading_plugins.len() < self.max_plugin_hosts()
+    }
+
+    fn snapshot_track_instruments(&self) -> Vec<(Id, Option<PathBuf>)> {
+        self.project
+            .tracks
+            .iter()
+            .map(|t| (t.id, t.instrument.clone()))
+            .collect()
+    }
+
+    /// Drop pending `load_vst_path` assignments for any track that was deleted
+    /// or whose instrument was changed by an edit, Undo, or Redo.
+    fn invalidate_pending_assignments_after_edit(&mut self, before: &[(Id, Option<PathBuf>)]) {
+        for pending in self.loading_plugins.values_mut() {
+            pending.assign_tracks.retain(|&id| {
+                self.project.track(id).is_some_and(|after| {
+                    before
+                        .iter()
+                        .find(|(bid, _)| *bid == id)
+                        .is_some_and(|(_, prev)| *prev == after.instrument)
+                })
+            });
+        }
     }
 
     /// Whether an asynchronous project save is currently running.
@@ -656,7 +694,7 @@ impl Session {
                 if self.loading_plugins.contains_key(path) {
                     continue;
                 }
-                if self.rack.free_slot_count() <= self.loading_plugin_count() {
+                if !self.has_plugin_load_capacity() {
                     continue;
                 }
                 self.spawn_plugin_load(path.clone(), None, false);
@@ -885,6 +923,9 @@ impl Session {
                     if !still_wanted {
                         let _ = handle.shutdown_async();
                         self.finish_pending_open_for(&done.path, None);
+                        // Removing this obsolete load freed concurrency capacity
+                        // for any deferred wanted plugins.
+                        self.sync_instruments();
                         continue;
                     }
                     if self.rack.host(&done.path).is_some() {
@@ -979,7 +1020,9 @@ impl Session {
 
     /// Apply an edit as one undo step and refresh playback.
     pub fn apply(&mut self, label: &str, edit: Edit) {
+        let before = self.snapshot_track_instruments();
         self.history.apply(&mut self.project, label, edit);
+        self.invalidate_pending_assignments_after_edit(&before);
         self.project_changed();
     }
 
@@ -999,18 +1042,22 @@ impl Session {
     }
 
     pub fn undo(&mut self) {
+        let before = self.snapshot_track_instruments();
         self.status = match self.history.undo(&mut self.project) {
             Some(label) => format!("Undo {label}"),
             None => "Nothing to undo".to_string(),
         };
+        self.invalidate_pending_assignments_after_edit(&before);
         self.project_changed();
     }
 
     pub fn redo(&mut self) {
+        let before = self.snapshot_track_instruments();
         self.status = match self.history.redo(&mut self.project) {
             Some(label) => format!("Redo {label}"),
             None => "Nothing to redo".to_string(),
         };
+        self.invalidate_pending_assignments_after_edit(&before);
         self.project_changed();
     }
 
@@ -1703,16 +1750,14 @@ impl Session {
         };
         // Picking a plugin again is how to retry one that failed.
         self.rack.failed.remove(&path);
-        // Cancel any earlier pending load assignment for this track so a slower
-        // plugin cannot overwrite a newer pick.
-        for (p, pending) in &mut self.loading_plugins {
-            if p != &path {
-                pending.assign_tracks.retain(|&id| id != track);
-            }
-        }
 
         // If the host is already running, assign immediately and share it.
         if let Some(host_name) = self.rack.host(&path).map(|h| h.name.clone()) {
+            for (p, pending) in &mut self.loading_plugins {
+                if p != &path {
+                    pending.assign_tracks.retain(|&id| id != track);
+                }
+            }
             let was_clean = !self.history.is_dirty();
             self.set_instrument(track, Some(path.clone()));
             if clear_history_if_clean && was_clean {
@@ -1740,21 +1785,42 @@ impl Session {
         }
 
         // Deduplicate if the same plugin is already loading in the background.
-        if let Some(pending) = self.loading_plugins.get_mut(&path) {
-            if !pending.assign_tracks.contains(&track) {
-                pending.assign_tracks.push(track);
+        if self.loading_plugins.contains_key(&path) {
+            for (p, pending) in &mut self.loading_plugins {
+                if p != &path {
+                    pending.assign_tracks.retain(|&id| id != track);
+                }
             }
-            pending.clear_history_if_clean |= clear_history_if_clean;
+            if let Some(pending) = self.loading_plugins.get_mut(&path) {
+                if !pending.assign_tracks.contains(&track) {
+                    pending.assign_tracks.push(track);
+                }
+                pending.clear_history_if_clean |= clear_history_if_clean;
+            }
             self.status = format!("Loading {}…", plugin_label(&path));
             return;
         }
 
-        // Start the host off-thread first: if it fails, the track keeps its
-        // instrument and nothing lands on the undo stack.
+        // Bound both wanted slot reservations and total concurrent in-flight
+        // helpers (including obsolete loads still winding down).
         if self.rack.free_slot_count() <= self.loading_plugin_count() {
             self.status = "Every instrument slot is in use".to_string();
             return;
         }
+        if self.rack.hosts.len() + self.loading_plugins.len() >= self.max_plugin_hosts() {
+            self.status =
+                "Too many plugins are still loading · wait for them to finish".to_string();
+            return;
+        }
+        // Cancel any earlier pending load assignment for this track so a slower
+        // plugin cannot overwrite a newer pick.
+        for (p, pending) in &mut self.loading_plugins {
+            if p != &path {
+                pending.assign_tracks.retain(|&id| id != track);
+            }
+        }
+        // Start the host off-thread first: if it fails, the track keeps its
+        // instrument and nothing lands on the undo stack.
         self.spawn_plugin_load(path.clone(), Some(track), clear_history_if_clean);
         self.status = format!("Loading {}…", plugin_label(&path));
     }
@@ -3923,5 +3989,121 @@ mod tests {
             "stem_dir must be removed only after host B finishes rendering"
         );
         std::fs::remove_file(&wav_path).ok();
+    }
+
+    /// Review (PR #26): undoing an instrument assignment while a slow load of
+    /// another plugin is in flight invalidates the pending load so the late
+    /// plugin neither overwrites the undone instrument nor clears the redo stack.
+    #[test]
+    fn undo_instrument_change_invalidates_pending_load_assignment() {
+        let ctrl_a = FakePluginControls::new(b"a");
+        let ctrl_b = FakePluginControls::new(b"b");
+        let plugin_a = fake_plugin_path("UndoKeepA");
+        let plugin_b = fake_plugin_path("UndoCancelB");
+        let backend = Arc::new(PerPathBackend {
+            by_path: [
+                (plugin_a.clone(), Arc::clone(&ctrl_a)),
+                (plugin_b.clone(), Arc::clone(&ctrl_b)),
+            ]
+            .into(),
+        });
+        let mut s = Session::with_plugin_backend(backend);
+        s.set_project(Project::from_song(&Song::demo()));
+        let t0 = s.project.tracks[0].id;
+        s.set_input_track(Some(t0));
+
+        // Load plugin A on track 0.
+        s.load_vst_path(plugin_a.clone());
+        tick_until(&mut s, |s| !s.is_loading_plugins());
+        assert_eq!(s.project.tracks[0].instrument.as_ref(), Some(&plugin_a));
+
+        // Start a slow load of plugin B on track 0, then Undo A back to piano.
+        let gate_b = DoneSignal::new();
+        *ctrl_b.load_gate.lock().unwrap() = Some(gate_b.clone());
+        s.load_vst_path(plugin_b.clone());
+        assert!(s.is_loading_plugin(&plugin_b));
+
+        s.undo();
+        assert_eq!(s.project.tracks[0].instrument, None);
+        assert!(s.history.redo_label().is_some());
+        assert!(
+            !s.is_loading_plugins(),
+            "undoing the track's instrument must drop B's pending assignment"
+        );
+
+        gate_b.signal();
+        tick_until(&mut s, |s| s.loading_plugins.is_empty());
+        assert_eq!(
+            s.project.tracks[0].instrument, None,
+            "late B load must not overwrite the undone piano"
+        );
+        assert!(
+            s.history.redo_label().is_some(),
+            "redo stack must stay intact"
+        );
+        assert!(s.rack.host(&plugin_b).is_none());
+    }
+
+    /// Review (PR #26): repeatedly picking distinct slow plugins on one track
+    /// cannot spawn unbounded in-flight helpers past the max host limit, even
+    /// after earlier picks become obsolete.
+    #[test]
+    fn obsolete_plugin_loads_are_bounded_by_max_hosts() {
+        let ctrl = FakePluginControls::new(b"slow");
+        let load_gate = DoneSignal::new();
+        *ctrl.load_gate.lock().unwrap() = Some(load_gate.clone());
+        let mut s = two_tracks_with_backend(&ctrl);
+        let limit = s.max_plugin_hosts();
+
+        for i in 0..limit {
+            s.load_vst_path(fake_plugin_path(&format!("SlowSpam{i}")));
+        }
+        assert_eq!(s.loading_plugins.len(), limit);
+        assert_eq!(s.loading_plugin_count(), 1);
+
+        // One more distinct plugin must be rejected while `limit` helpers are
+        // still in flight, keeping the last wanted pick intact.
+        let extra = fake_plugin_path("SlowSpamOverflow");
+        s.load_vst_path(extra.clone());
+        assert_eq!(s.loading_plugins.len(), limit);
+        assert!(!s.loading_plugins.contains_key(&extra));
+        assert!(s.status.contains("still loading"), "status: {}", s.status);
+
+        load_gate.signal();
+        tick_until(&mut s, |s| s.loading_plugins.is_empty());
+        assert_eq!(
+            s.rack.hosts.len(),
+            1,
+            "only the final wanted plugin attaches"
+        );
+    }
+
+    /// Review (PR #26): deleting a track while its plugin is loading drops its
+    /// pending assignment immediately so saves and exports are not blocked.
+    #[test]
+    fn deleting_track_clears_pending_load_and_unblocks_save() {
+        let ctrl = FakePluginControls::new(b"state");
+        let load_gate = DoneSignal::new();
+        *ctrl.load_gate.lock().unwrap() = Some(load_gate.clone());
+        let mut s = two_tracks_with_backend(&ctrl);
+        let t0 = s.project.tracks[0].id;
+        s.set_input_track(Some(t0));
+
+        let plugin = fake_plugin_path("DeletedTrackPlugin");
+        s.load_vst_path(plugin);
+        assert!(s.is_loading_plugins());
+
+        s.apply("Delete Track", Edit::RemoveTrack { track: t0 });
+        assert!(
+            !s.is_loading_plugins(),
+            "deleting the only target track must clear wanted-load state immediately"
+        );
+        let path = temp_project("save-after-delete-track");
+        assert_eq!(s.save_project_to(path.clone()), Saved::Yes);
+        std::fs::remove_file(&path).ok();
+
+        load_gate.signal();
+        tick_until(&mut s, |s| s.loading_plugins.is_empty());
+        assert!(s.rack.hosts.is_empty());
     }
 }
