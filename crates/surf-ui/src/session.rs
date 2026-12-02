@@ -2165,7 +2165,7 @@ impl Session {
     /// Update the combined pedal after one of the two moved.
     fn pedal_changed(&mut self, at: Instant) {
         let value = self.live_sustain_value();
-        let down = value > 0;
+        let down = value >= 64;
         // The recorder hears every pedal event: it may have started a take (and
         // reset its own pedal) while one was already held.
         if self.recorder.is_recording() {
@@ -2250,11 +2250,17 @@ impl Session {
         self.engine.position.clamp(0.0, duration.max(0.0))
     }
 
-    /// Keys sounding right now: song notes under the playhead, held live
-    /// notes, and notes the sustain pedal is holding.
+    /// Keys sounding right now: song notes under the playhead (including notes
+    /// sustained by CC 64), held live notes, and notes the live sustain pedal
+    /// is holding.
     pub fn active_keys(&self) -> HashSet<u8> {
         let position = self.position();
-        let mut keys: HashSet<u8> = self.timeline.active_at(position).map(|n| n.key).collect();
+        let mut keys: HashSet<u8> = self
+            .timeline
+            .sounding_at(position)
+            .into_iter()
+            .map(|n| n.key)
+            .collect();
         keys.extend(
             self.live_notes
                 .iter()
@@ -4493,6 +4499,110 @@ mod tests {
         assert!(
             s.can_export_midi(),
             "control-only take must be exportable to MIDI"
+        );
+    }
+
+    #[test]
+    fn live_sustain_highlight_uses_cc64_threshold_and_playback_highlights_sustained_notes() {
+        let mut s = Session::new();
+        let now = Instant::now();
+        // Press pedal (127), strike & release C4, then lower pedal below 64 (48).
+        s.handle_live(LiveEvent::Sustain(127), now, true);
+        s.handle_live(
+            LiveEvent::NoteOn {
+                key: 60,
+                velocity: 100,
+            },
+            now,
+            true,
+        );
+        s.handle_live(LiveEvent::NoteOff { key: 60 }, now, true);
+        assert!(s.sustain);
+        assert!(s.sustained_keys.contains(&60));
+        assert!(s.active_keys().contains(&60));
+
+        // Recording still captures the raw value 48, while highlighting clears at < 64.
+        s.toggle_record();
+        s.handle_live(LiveEvent::Sustain(48), Instant::now(), true);
+        assert!(
+            !s.sustain,
+            "sustain highlighting state must turn off below CC 64 threshold"
+        );
+        assert!(
+            s.sustained_keys.is_empty(),
+            "sustained keys must clear when pedal drops below 64"
+        );
+        let raw_recorded = s
+            .recorder
+            .finish(Instant::now())
+            .controls
+            .iter()
+            .any(|c| c.controller == CC_SUSTAIN && c.value == 48);
+        assert!(
+            raw_recorded,
+            "raw CC 64 value 48 must still be forwarded to the recorder"
+        );
+
+        // Playback highlighting: note [0.0, 0.1] under pedal [0.0..1.0] stays
+        // highlighted at 0.5 s and clears at 1.0 s without stretching note len.
+        let mut p = Project::new("playback-sustain-highlight");
+        let tid = p.alloc();
+        let rid = p.alloc();
+        let nid = p.alloc();
+        let c1 = p.alloc();
+        let c2 = p.alloc();
+        p.tracks.push(surf_core::project::Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![surf_core::project::Region {
+                id: rid,
+                name: "R".to_string(),
+                start: 0,
+                len: 1920,
+                notes: vec![surf_core::project::Note {
+                    id: nid,
+                    key: 64,
+                    velocity: 100,
+                    start: 0,
+                    len: 96, // 0.1 s at 120 BPM
+                }],
+                controls: vec![
+                    surf_core::project::ControlEvent {
+                        id: c1,
+                        controller: CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    },
+                    surf_core::project::ControlEvent {
+                        id: c2,
+                        controller: CC_SUSTAIN,
+                        tick: 960, // 1.0 s at 120 BPM
+                        value: 0,
+                    },
+                ],
+            }],
+        });
+        s.timeline = p.timeline();
+        s.engine.duration = s.timeline.duration;
+        s.engine.position = 0.5;
+        assert!(
+            s.active_keys().contains(&64),
+            "released note held by CC 64 must stay highlighted during playback"
+        );
+        s.engine.position = 1.0;
+        assert!(
+            !s.active_keys().contains(&64),
+            "note highlight must clear when CC 64 lifts at 1.0 s"
+        );
+        assert_eq!(
+            p.tracks[0].regions[0].notes[0].len, 96,
+            "editable note duration must remain untouched"
         );
     }
 }

@@ -390,7 +390,10 @@ impl Edit {
                     return Edit::Batch(vec![]);
                 };
                 let original = p.tracks[ti].regions[ri].clone();
-                if *at <= original.start || *at >= original.end() {
+                if *at <= original.start
+                    || *at >= original.end()
+                    || !split_preserves_controls(&p.tracks[ti], ri, *at)
+                {
                     return Edit::Batch(vec![]);
                 }
                 let cut = at - original.start;
@@ -878,6 +881,89 @@ fn split_carry_sustain(track: &Track, region: &Region, cut: u64) -> Option<u8> {
         .last()
         .unwrap_or(0);
     (effective > 0).then_some(effective)
+}
+
+/// True when splitting `track.regions[ri]` at absolute tick `at` preserves
+/// effective track-level control playback across any overlapping regions.
+fn split_preserves_controls(track: &Track, ri: usize, at: u64) -> bool {
+    let region = &track.regions[ri];
+    if at <= region.start || at >= region.end() {
+        return false;
+    }
+    let overlaps_other = track
+        .regions
+        .iter()
+        .enumerate()
+        .any(|(j, other)| j != ri && other.start < region.end() && other.end() > region.start);
+    if !overlaps_other {
+        return true;
+    }
+
+    let cut = at - region.start;
+    let before = crate::project::track_controls(track);
+    let carry = split_carry_sustain(track, region, cut);
+
+    let (left_controls, right_raw): (Vec<ControlEvent>, Vec<ControlEvent>) =
+        region.controls.iter().cloned().partition(|c| c.tick < cut);
+    let mut right_controls = Vec::with_capacity(right_raw.len() + usize::from(carry.is_some()));
+    if let Some(value) = carry {
+        right_controls.push(ControlEvent {
+            id: Id(0),
+            controller: CC_SUSTAIN,
+            value,
+            tick: 0,
+        });
+    }
+    for mut c in right_raw {
+        c.tick -= cut;
+        right_controls.push(c);
+    }
+
+    let mut sim = track.clone();
+    sim.regions[ri].controls = left_controls;
+    sim.regions[ri].len = cut;
+    let mut right = Region {
+        id: Id(0),
+        name: region.name.clone(),
+        start: at,
+        len: region.len - cut,
+        notes: Vec::new(),
+        controls: right_controls,
+    };
+    right.sort_controls();
+    sim.regions.insert(ri + 1, right);
+
+    let after = crate::project::track_controls(&sim);
+    match carry {
+        None => before == after,
+        Some(v) => {
+            if after.len() != before.len() + 1 {
+                return false;
+            }
+            let mut prev_sustain = 0u8;
+            for (i, &(tick, ctrl, val)) in after.iter().enumerate() {
+                if tick == at && ctrl == CC_SUSTAIN && val == v && prev_sustain == v {
+                    let matches = after[..i].iter().chain(&after[i + 1..]).eq(before.iter());
+                    if matches {
+                        return true;
+                    }
+                }
+                if ctrl == CC_SUSTAIN {
+                    prev_sustain = val;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// True when `region` can be split at absolute tick `at` without changing
+/// track-level control playback across overlapping regions.
+pub fn can_split_region(p: &Project, region: Id, at: u64) -> bool {
+    let Some((ti, ri)) = p.region_index(region) else {
+        return false;
+    };
+    split_preserves_controls(&p.tracks[ti], ri, at)
 }
 
 /// How many control IDs `Edit::SplitRegion` needs in `new_controls` when
@@ -2148,6 +2234,151 @@ mod tests {
         assert_eq!(
             p2, snapshot,
             "unpreservable interleaving join must be a no-op"
+        );
+    }
+
+    #[test]
+    fn split_region_refuses_overlapping_control_regressions() {
+        // Case 1: A [0..1920] presses 127 at 0, B [480..1440] releases 0 at 480,
+        // C [1200..1500] presses 127 at 1200. Splitting A at 960 without carry
+        // would drop A's hold and move the release from 1920 to 1500.
+        let mut p1 = Project::new("split-early-release");
+        let tid = p1.alloc();
+        let a = p1.alloc();
+        let b = p1.alloc();
+        let c = p1.alloc();
+        let ca = p1.alloc();
+        let cb = p1.alloc();
+        let cc = p1.alloc();
+        p1.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 1920,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: ca,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: b,
+                    name: "B".to_string(),
+                    start: 480,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cb,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 0,
+                    }],
+                },
+                Region {
+                    id: c,
+                    name: "C".to_string(),
+                    start: 1200,
+                    len: 300,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cc,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+            ],
+        });
+        let snap1 = p1.clone();
+        assert!(!can_split_region(&p1, a, 960));
+        let new_r = p1.alloc();
+        Edit::SplitRegion {
+            region: a,
+            at: 960,
+            new_region: new_r,
+            new_notes: vec![],
+            new_controls: vec![],
+        }
+        .apply(&mut p1);
+        assert_eq!(
+            p1.tracks[0].regions, snap1.tracks[0].regions,
+            "split that moves a later release earlier must be rejected"
+        );
+
+        // Case 2: A [0..1920] has CC 64=127 at 960, B [480..1440] has CC 64=0
+        // at absolute tick 960 (rel 480). Splitting A at 960 would sort B before
+        // A's right half and reverse [127, 0] into [0, 127].
+        let mut p2 = Project::new("split-reverse-simultaneous");
+        let tid2 = p2.alloc();
+        let a2 = p2.alloc();
+        let b2 = p2.alloc();
+        let ca2 = p2.alloc();
+        let cb2 = p2.alloc();
+        p2.tracks.push(Track {
+            id: tid2,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a2,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 1920,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: ca2,
+                        controller: song::CC_SUSTAIN,
+                        tick: 960,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: b2,
+                    name: "B".to_string(),
+                    start: 480,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: cb2,
+                        controller: song::CC_SUSTAIN,
+                        tick: 480,
+                        value: 0,
+                    }],
+                },
+            ],
+        });
+        let snap2 = p2.clone();
+        assert!(!can_split_region(&p2, a2, 960));
+        let new_r2 = p2.alloc();
+        let new_c2 = p2.alloc();
+        Edit::SplitRegion {
+            region: a2,
+            at: 960,
+            new_region: new_r2,
+            new_notes: vec![],
+            new_controls: vec![new_c2],
+        }
+        .apply(&mut p2);
+        assert_eq!(
+            p2.tracks[0].regions, snap2.tracks[0].regions,
+            "split that reverses simultaneous overlapping controls must be rejected"
         );
     }
 }

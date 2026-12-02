@@ -101,6 +101,55 @@ impl Timeline {
         self.notes.iter().filter(move |n| n.is_active(t))
     }
 
+    /// Notes sounding at `t`: physically held notes (`[start, end)`) plus
+    /// released notes kept ringing by an uninterrupted CC 64 sustain
+    /// (`value >= 64`) on the same `(track_id, track, channel)` scope.
+    ///
+    /// Tie-breaking matches the audio engine (`NoteOff < Control < NoteOn`): a
+    /// pedal pressed at `n.end` does not catch `n`, and a pedal release at
+    /// `n.end` (including a same-tick repedal `0` then `127`) releases `n`.
+    pub fn sounding_at(&self, t: f64) -> Vec<&TimedNote> {
+        let mut down_since: Vec<((u64, u16, u8), Option<f64>)> = Vec::new();
+        let ctrl_end = self.controls.partition_point(|c| c.time <= t);
+        for c in &self.controls[..ctrl_end] {
+            if c.controller != CC_SUSTAIN {
+                continue;
+            }
+            let scope = (c.track_id, c.track, c.channel);
+            let slot = match down_since.iter_mut().find(|(s, _)| *s == scope) {
+                Some((_, state)) => state,
+                None => {
+                    down_since.push((scope, None));
+                    &mut down_since.last_mut().unwrap().1
+                }
+            };
+            if c.value >= 64 {
+                if slot.is_none() {
+                    *slot = Some(c.time);
+                }
+            } else {
+                *slot = None;
+            }
+        }
+        self.notes
+            .iter()
+            .filter(|n| {
+                if n.is_active(t) {
+                    return true;
+                }
+                if n.end <= n.start || n.end > t {
+                    return false;
+                }
+                let scope = (n.track_id, n.track, n.channel);
+                down_since
+                    .iter()
+                    .find(|(s, _)| *s == scope)
+                    .and_then(|(_, since)| *since)
+                    .is_some_and(|since| since < n.end)
+            })
+            .collect()
+    }
+
     /// Notes whose start time falls in `[from, to)`.
     pub fn starting_in(&self, from: f64, to: f64) -> impl Iterator<Item = &TimedNote> {
         self.notes
@@ -504,5 +553,96 @@ mod tests {
         let from_tl = Song::from_timeline("rt", &tl, 120.0);
         let rt_vals: Vec<u8> = from_tl.controls.iter().map(|c| c.value).collect();
         assert_eq!(rt_vals, vec![127, 0]);
+    }
+
+    #[test]
+    fn sounding_at_includes_sustained_notes_and_respects_threshold_and_repedal() {
+        let tl = Timeline {
+            notes: vec![
+                TimedNote {
+                    key: 60,
+                    velocity: 100,
+                    channel: 0,
+                    track: 0,
+                    track_id: 1,
+                    start: 0.0,
+                    end: 0.1,
+                },
+                TimedNote {
+                    key: 64,
+                    velocity: 100,
+                    channel: 0,
+                    track: 0,
+                    track_id: 1,
+                    start: 0.5,
+                    end: 0.6,
+                },
+                // Different track must not be sustained by track 1's pedal.
+                TimedNote {
+                    key: 67,
+                    velocity: 100,
+                    channel: 0,
+                    track: 1,
+                    track_id: 2,
+                    start: 0.0,
+                    end: 0.1,
+                },
+            ],
+            controls: vec![
+                TimedControl {
+                    controller: CC_SUSTAIN,
+                    value: 127,
+                    channel: 0,
+                    track: 0,
+                    track_id: 1,
+                    time: 0.0,
+                },
+                // Same-tick repedal at 0.5 releases key 60 and catches key 64.
+                TimedControl {
+                    controller: CC_SUSTAIN,
+                    value: 0,
+                    channel: 0,
+                    track: 0,
+                    track_id: 1,
+                    time: 0.5,
+                },
+                TimedControl {
+                    controller: CC_SUSTAIN,
+                    value: 127,
+                    channel: 0,
+                    track: 0,
+                    track_id: 1,
+                    time: 0.5,
+                },
+                // Half-pedal drop below 64 releases key 64.
+                TimedControl {
+                    controller: CC_SUSTAIN,
+                    value: 48,
+                    channel: 0,
+                    track: 0,
+                    track_id: 1,
+                    time: 0.8,
+                },
+            ],
+            duration: 1.0,
+        };
+
+        let keys = |t: f64| -> Vec<u8> { tl.sounding_at(t).into_iter().map(|n| n.key).collect() };
+        assert_eq!(keys(0.05), vec![60, 67], "both notes held at 0.05 s");
+        assert_eq!(
+            keys(0.3),
+            vec![60],
+            "only track 1 key 60 sustained at 0.3 s"
+        );
+        assert_eq!(
+            keys(0.55),
+            vec![64],
+            "repedal at 0.5 s releases key 60 while key 64 is held"
+        );
+        assert_eq!(keys(0.7), vec![64], "key 64 sustained after release");
+        assert!(
+            keys(0.8).is_empty(),
+            "CC 64 dropping below 64 releases sustained key 64"
+        );
     }
 }

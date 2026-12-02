@@ -525,11 +525,16 @@ pub fn split_at_playhead(s: &mut Session, e: &mut Editing) {
     } else {
         e.regions.iter().copied().collect()
     };
+    let mut blocked_by_controls = false;
     for id in candidates {
         let Some((t, r)) = s.project.find_region(id) else {
             continue;
         };
         if at <= r.start || at >= r.end() {
+            continue;
+        }
+        if !surf_core::edit::can_split_region(&s.project, id, at) {
+            blocked_by_controls = true;
             continue;
         }
         let cut = at - r.start;
@@ -547,7 +552,11 @@ pub fn split_at_playhead(s: &mut Session, e: &mut Editing) {
         });
     }
     if edits.is_empty() {
-        s.status = "Put the playhead inside a region to split it".to_string();
+        s.status = if blocked_by_controls {
+            "Cannot split region where overlapping controls would change playback".to_string()
+        } else {
+            "Put the playhead inside a region to split it".to_string()
+        };
         return;
     }
     s.apply("Split Region", Edit::Batch(edits));
@@ -558,6 +567,11 @@ pub fn split_region_at(s: &mut Session, e: &mut Editing, region: Id, at: u64) {
         return;
     };
     if at <= r.start || at >= r.end() {
+        return;
+    }
+    if !surf_core::edit::can_split_region(&s.project, region, at) {
+        s.status =
+            "Cannot split region where overlapping controls would change playback".to_string();
         return;
     }
     let cut = at - r.start;
