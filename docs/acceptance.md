@@ -4,7 +4,7 @@ Surf uses a three-gate acceptance funnel so each layer checks only what it is be
 
 | Gate | When | Environment | What it verifies | Pass criterion |
 |---|---|---|---|---|
-| **Gate 1 — Automated CI** | Every PR and push to `main` | GitHub Actions (`Linux`, `macOS`, `Windows`) | Format, Clippy, workspace unit & state-machine tests, real out-of-process `surf-vst-host` E2E (`.surf-test` backend), standalone & packaged-archive `surf --self-check` | All CI checks green |
+| **Gate 1 — Automated CI** | Every PR (standalone checks) and push to `main` / manual `workflow_dispatch` (adds packaged release archives) | GitHub Actions (`Linux`, `macOS`, `Windows`) | Format, Clippy, workspace unit & state-machine tests, real out-of-process `surf-vst-host` E2E (`.surf-test` backend), standalone `surf --self-check` on PRs; packaged-archive `surf --self-check` on `main` / `workflow_dispatch` | All required CI checks green |
 | **Gate 2 — Real-Machine Automation** | Before releases and after UI, audio/MIDI, plugin-host, or packaging changes | Developer workstation with real GPU, audio/MIDI stack, and real VST3/VST2 plugins (`apps/surf-accept`) | `surf --version` / `--self-check`, OS audio & MIDI survey, 6 GPUI view launches + native window screenshots + clean exit, real-plugin scan/load/live SHM/editor/state round-trip/WAV render/multi-track `Session` sharing & crash recovery | `surf-accept` exits `0` (`Gate 2 PASS`) + visual sanity check of `screenshots/*.png` |
 | **Gate 3 — Human Experience Sign-Off** | Before cutting a release (5–10 minutes) | Target release OS(es) with physical hardware (audio output, optional MIDI keyboard, real plugin) | Subjective & physical-hardware flows machines cannot judge: live MIDI/sustain feel, audio hot-plug recovery, editing during playback, high-DPI plugin editor UX, unsaved-change prompts, audio listening check, clean-folder launch | All 8 checklist items below checked off |
 
@@ -25,7 +25,7 @@ cargo test --workspace --locked
 What Gate 1 covers:
 - **Unit & state-machine tests** across `surf-core`, `surf-midi`, `surf-audio`, `surf-platform`, `surf-plugin`, `surf-ui` (including headless GPUI editor tests), and `surf-accept`.
 - **Real out-of-process host E2E** (`apps/surf-plugin-host/tests/host_e2e.rs` and `session_e2e.rs`): spawns the real `surf-vst-host` binary with the opt-in `.surf-test` backend (`SURF_ALLOW_TEST_PLUGIN=1`) to verify OS shared memory, stdout-to-stderr isolation, binary state save/reload and startup `--state`, multi-channel CC 7 offline WAV renders, unprompted editor dismissal, helper crash detection, and `Session` fallback to the built-in piano.
-- **Standalone & release archive smoke checks**: copies `surf` + `surf-vst-host` outside `target/` (in `build-test`) and extracts the finished `.zip` / `.tar.gz` release archives (in `release`) to verify `surf --version` and `surf --self-check` succeed with sibling helper discovery.
+- **Standalone & release archive smoke checks**: on every PR, `build-test` copies `surf` + `surf-vst-host` outside `target/` and verifies `surf --version` and `surf --self-check` with sibling helper discovery. On pushes to `main` and manual `workflow_dispatch` runs (skipped on ordinary PRs), the `release` job additionally builds and extracts the finished `.zip` / `.tar.gz` release archives and runs the same smoke check against them — trigger `workflow_dispatch` manually when a PR changes packaging.
 
 ---
 
@@ -91,12 +91,12 @@ Before signing off Gate 2:
 Complete these **8 checks** (5–10 minutes) on the target release build before publishing a release. Items already verified automatically by Gate 1 or Gate 2 are intentionally omitted.
 
 - [ ] **1. Live MIDI keyboard & sustain pedal feel**
-  Connect a MIDI keyboard (or test Musical Typing `A W S E D F T G Y H U J K O L P ;` with `Tab` for sustain). Play chords and hold/release CC 64 sustain pedal in `Perform` view.
+  Connect a MIDI keyboard — or, on a machine without one, enable Musical Typing first (`Ctrl+K` / `⌘K` or menu **Musical Typing**) and use `A W S E D F T G Y H U J K O L P ;` with `Tab` for sustain. Play chords and hold/release CC 64 sustain pedal in `Perform` view.
   *Pass:* responsive latency, smooth pedal sustain/release, no stuck notes, falling notes align with keys.
 
 - [ ] **2. Audio output hot-plug / device switch recovery**
-  Start Demo playback, then unplug headphones / USB audio interface or switch the OS default output device; plug it back in or switch back.
-  *Pass:* status bar reports reroute/loss clearly, UI stays responsive, and audio resumes cleanly (or falls back to silent clock without freezing/crashing).
+  Start Demo playback, then unplug headphones / USB audio interface or switch the OS default output device; restore a device supporting the engine's sample rate, then press Play (`Space`) to resume.
+  *Pass:* status bar reports reroute or device loss clearly and UI stays responsive; on full device loss, playback intentionally pauses on the silent clock until a compatible device returns and reports recovered, after which resuming Play produces clean audible output. (If the returning device runs at an incompatible sample rate, verify the status bar reports the sample-rate mismatch cleanly instead of freezing or crashing.)
 
 - [ ] **3. Live editing during playback**
   While playing back a multi-note sequence, drag notes in Piano Roll, move/split/resize regions in Tracks, and press Undo (`Ctrl+Z` / `⌘Z`) and Redo.
@@ -116,10 +116,10 @@ Complete these **8 checks** (5–10 minutes) on the target release build before 
 
 - [ ] **7. Exported WAV & MIDI listening check**
   Export both `.wav` and `.mid` from a project (at least one built-in piano track and, if available, one real plugin track). Play the `.wav` in an external audio player and re-import the `.mid` into Surf.
-  *Pass:* WAV sounds clean with natural stereo balance, full tail decay, no clicks/clipping/timing drift; re-imported `.mid` preserves tempo, tracks, and notes.
+  *Pass:* WAV sounds clean with natural stereo balance, full tail decay, no clicks/clipping/timing drift; re-imported `.mid` preserves tempo, notes, and MIDI-channel grouping (note that SMF import groups notes by MIDI channel, so tracks sharing a channel legitimately merge).
 
 - [ ] **8. Clean-folder packaged release launch**
-  Extract the built release archive (`.zip` on Windows, `.tar.gz` on macOS/Linux) into a fresh folder outside the repository, launch `surf` normally (double-click / Finder / desktop launcher, no terminal), open Demo, and run `SCAN`.
+  Extract the built release archive (`.zip` on Windows, `.tar.gz` on macOS/Linux) into a fresh folder outside the repository. On Windows, launch `surf.exe` directly by double-clicking (no terminal); on macOS/Linux (where archives ship bare `surf` and `surf-vst-host` binaries without a `.app` bundle or `.desktop` entry), run `./surf` from the extracted folder (clearing quarantine on downloaded macOS archives first with `xattr -d com.apple.quarantine surf surf-vst-host` if Gatekeeper prompts). Open Demo and run `SCAN`.
   *Pass:* app starts without missing-DLL/helper errors, finds installed plugins, and produces no `surf-vst-host-panic.log` or unexpected error dialogs.
 
 ---
