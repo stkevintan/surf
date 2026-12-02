@@ -230,6 +230,13 @@ pub struct Session {
     /// Whether startup and `SCAN` automatically upgrade the default piano when
     /// a SoundFont is discovered (disabled in isolated test sessions).
     auto_discover_soundfonts: bool,
+    /// Whether startup may automatically download `A320U.sf2` when no GM
+    /// SoundFont is installed (enabled only in production sessions when
+    /// `soundfont::auto_download_enabled()` is true).
+    auto_download_gm_soundfont: bool,
+    /// Prevents repeating automatic background `A320U.sf2` download attempts
+    /// within the same session if an earlier attempt was cancelled or failed.
+    auto_download_attempted: bool,
     /// Queued and in-flight background `.sf2` loads (both per-track and
     /// default piano), keyed by absolute path so the same file is never parsed
     /// twice and concurrency stays bounded by `MAX_CONCURRENT_SOUNDFONT_LOADS`.
@@ -386,6 +393,9 @@ impl Session {
             default_soundfont: None,
             pending_default_soundfont: None,
             auto_discover_soundfonts,
+            auto_download_gm_soundfont: auto_discover_soundfonts
+                && soundfont::auto_download_enabled(),
+            auto_download_attempted: false,
             loading_soundfonts: BTreeMap::new(),
             sf_load_seq: 0,
             sf_load_tx,
@@ -427,7 +437,8 @@ impl Session {
         if auto_discover_soundfonts {
             if let Some(default_sf2) = soundfont::default_soundfont_path(&session.soundfont_scan) {
                 session.spawn_default_soundfont_load(default_sf2);
-            } else if soundfont::auto_download_enabled() {
+            } else if session.auto_download_gm_soundfont {
+                session.auto_download_attempted = true;
                 session.start_default_soundfont_download();
             }
         }
@@ -774,6 +785,19 @@ impl Session {
         self.default_soundfont.as_ref()
     }
 
+    /// Whether the active (or pending) default SoundFont provides a full
+    /// General MIDI instrument set rather than a solo instrument (e.g. a
+    /// piano-only SoundFont).
+    pub fn has_gm_default_soundfont(&self) -> bool {
+        self.default_soundfont
+            .as_ref()
+            .is_some_and(SoundFontBank::is_gm_bank)
+            || self
+                .pending_default_soundfont
+                .as_ref()
+                .is_some_and(SoundFontBank::is_gm_bank)
+    }
+
     /// Loaded SoundFont bank for an explicit `.sf2` path, if cached.
     pub fn soundfont_bank(&self, path: &Path) -> Option<&SoundFontBank> {
         self.soundfonts.get(path)
@@ -790,8 +814,12 @@ impl Session {
     }
 
     /// Resolved preset/program label for a SoundFont or default GM track.
-    /// Returns `None` for VST plugins or for the built-in synth on default
-    /// piano `(channel != 9, bank == 0, program == 0)`.
+    ///
+    /// When a SoundFont bank is loaded, returns `Some` only if that bank
+    /// actually defines a preset for `(track.channel, track.bank, track.program)`
+    /// (avoiding misleading GM labels on single-instrument banks such as a
+    /// solo piano SoundFont). Returns `None` for VST plugins or for the
+    /// built-in synth on default piano `(channel != 9, bank == 0, program == 0)`.
     pub fn track_preset_name(&self, track: &Track) -> Option<String> {
         if let Some(path) = &track.instrument
             && !is_soundfont_path(path)
@@ -799,10 +827,9 @@ impl Session {
             return None;
         }
         if let Some(bank) = self.active_soundfont_bank(track) {
-            if let Some(name) = bank.preset_name(track.channel, track.bank, track.program) {
-                return Some(name.to_string());
-            }
-            return Some(gm::program_name(track.channel, track.program).to_string());
+            return bank
+                .preset_name(track.channel, track.bank, track.program)
+                .map(str::to_string);
         }
         if track.channel == DRUM_CHANNEL || track.program != 0 || track.bank != 0 {
             return Some(gm::program_name(track.channel, track.program).to_string());
@@ -846,7 +873,11 @@ impl Session {
         }
         self.sf_download_rx = None;
         self.default_sf_download = SoundFontDownloadState::Idle;
-        self.status = "A320U SoundFont download cancelled · using built-in piano".to_string();
+        let fallback = self
+            .default_soundfont_name()
+            .unwrap_or("built-in piano")
+            .to_string();
+        self.status = format!("A320U SoundFont download cancelled · using {fallback}");
     }
 
     fn poll_soundfont_download(&mut self) {
@@ -873,7 +904,11 @@ impl Session {
                     self.sf_download_cancel = None;
                     let msg = format!("{err:#}");
                     self.default_sf_download = SoundFontDownloadState::Failed(msg.clone());
-                    self.status = format!("A320U download failed ({msg}) · using built-in piano");
+                    let fallback = self
+                        .default_soundfont_name()
+                        .unwrap_or("built-in piano")
+                        .to_string();
+                    self.status = format!("A320U download failed ({msg}) · using {fallback}");
                     return;
                 }
                 Err(TryRecvError::Empty) => {
@@ -1500,7 +1535,19 @@ impl Session {
                     self.soundfonts.insert(done.path.clone(), bank.clone());
 
                     if pending.set_as_default {
+                        let loaded_is_gm = bank.is_gm_bank();
                         self.apply_default_soundfont_when_idle(bank);
+                        // Existing users who already had a piano-only SoundFont
+                        // (e.g. UprightPianoKW) still need A320U.sf2 for full
+                        // GM instruments and drums; start downloading it in the
+                        // background while keeping their piano bank playable.
+                        if self.auto_download_gm_soundfont
+                            && !loaded_is_gm
+                            && !self.auto_download_attempted
+                        {
+                            self.auto_download_attempted = true;
+                            self.start_default_soundfont_download();
+                        }
                     }
 
                     let assign_tracks: Vec<Id> = pending
@@ -2154,9 +2201,18 @@ impl Session {
     }
 
     pub fn export_midi_to(&mut self, path: &Path) {
-        let song = self.project.to_song();
+        let (song, warnings) = self.project.to_song_with_warnings();
         match surf_midi::smf::save(&song, path) {
-            Ok(()) => self.status = format!("MIDI exported to {}", path.display()),
+            Ok(()) if warnings.is_empty() => {
+                self.status = format!("MIDI exported to {}", path.display());
+            }
+            Ok(()) => {
+                self.status = format!(
+                    "MIDI exported to {} (patch conflict: {})",
+                    path.display(),
+                    warnings.join("; ")
+                );
+            }
             Err(err) => self.status = format!("MIDI export failed: {err:#}"),
         }
     }
@@ -2500,7 +2556,7 @@ impl Session {
 
     fn maybe_load_default_soundfont_from_scan(&mut self) -> bool {
         if !self.auto_discover_soundfonts
-            || self.default_soundfont.is_some()
+            || self.has_gm_default_soundfont()
             || self.pending_default_soundfont.is_some()
             || self.is_loading_default_soundfont()
         {
@@ -2509,7 +2565,16 @@ impl Session {
         let Some(default_path) = soundfont::default_soundfont_path(&self.soundfont_scan) else {
             return false;
         };
-        self.spawn_default_soundfont_load(default_path);
+        let default_abs = std::path::absolute(&default_path).unwrap_or(default_path);
+        if self
+            .default_soundfont
+            .as_ref()
+            .and_then(SoundFontBank::path)
+            == Some(default_abs.as_path())
+        {
+            return false;
+        }
+        self.spawn_default_soundfont_load(default_abs);
         self.is_loading_default_soundfont()
             || self.default_soundfont.is_some()
             || self.pending_default_soundfont.is_some()
@@ -2929,16 +2994,20 @@ impl Session {
             };
             self.apply("Change Instrument", edit);
         }
-        let name = self
-            .default_soundfont
-            .as_ref()
-            .and_then(|b| b.preset_name(0, 0, program))
-            .unwrap_or_else(|| gm::instrument_name(program));
-        self.status = match self.default_soundfont_name() {
-            Some(sf) => format!("GM #{:03} {name} ({sf})", program + 1),
+        self.status = match self.default_soundfont.as_ref() {
+            Some(bank) => match bank.preset_name(0, 0, program) {
+                Some(name) => format!("GM #{:03} {name} ({})", program + 1, bank.name()),
+                None => format!(
+                    "{} has no GM #{:03} ({}) · download A320U for GM instruments",
+                    bank.name(),
+                    program + 1,
+                    gm::instrument_name(program)
+                ),
+            },
             None => format!(
-                "GM #{:03} {name} · download A320U for sampled GM sound",
-                program + 1
+                "GM #{:03} {} · download A320U for sampled GM sound",
+                program + 1,
+                gm::instrument_name(program)
             ),
         };
     }
@@ -2981,14 +3050,18 @@ impl Session {
             };
             self.apply("Change Drum Kit", edit);
         }
-        let name = self
-            .default_soundfont
-            .as_ref()
-            .and_then(|b| b.preset_name(DRUM_CHANNEL, 0, program))
-            .unwrap_or_else(|| gm::drum_kit_name(program));
-        self.status = match self.default_soundfont_name() {
-            Some(sf) => format!("Drums: {name} ({sf})"),
-            None => format!("Drums: {name} · download A320U for sampled drums"),
+        self.status = match self.default_soundfont.as_ref() {
+            Some(bank) => match bank.preset_name(DRUM_CHANNEL, 0, program) {
+                Some(name) => format!("Drums: {name} ({})", bank.name()),
+                None => format!(
+                    "{} has no drum kits · download A320U for sampled drums",
+                    bank.name()
+                ),
+            },
+            None => format!(
+                "Drums: {} · download A320U for sampled drums",
+                gm::drum_kit_name(program)
+            ),
         };
     }
 
@@ -3150,14 +3223,28 @@ impl Session {
                 },
             },
         );
-        if let Some(updated) = self.project.track(track)
-            && let Some(label) = self.track_preset_name(updated)
-        {
-            self.status = if is_drum {
-                format!("Drums: {label}")
-            } else {
-                format!("#{:03} {label}", next_program + 1)
-            };
+        if let Some(updated) = self.project.track(track) {
+            if let Some(label) = self.track_preset_name(updated) {
+                self.status = if is_drum {
+                    format!("Drums: {label}")
+                } else {
+                    format!("#{:03} {label}", next_program + 1)
+                };
+            } else if let Some(bank) = self.active_soundfont_bank(updated) {
+                self.status = if is_drum {
+                    format!(
+                        "{} has no drum kits · download A320U for sampled drums",
+                        bank.name()
+                    )
+                } else {
+                    format!(
+                        "{} has no GM #{:03} ({}) · download A320U for GM instruments",
+                        bank.name(),
+                        next_program + 1,
+                        gm::instrument_name(next_program)
+                    )
+                };
+            }
         }
     }
 
@@ -6492,5 +6579,98 @@ mod tests {
         let before = s.project.track(t0).unwrap().program;
         s.step_track_program(t0, 1);
         assert_eq!(s.project.track(t0).unwrap().program, before);
+    }
+
+    #[test]
+    fn non_gm_default_soundfont_does_not_claim_gm_and_allows_upgrade() {
+        let dir = std::env::temp_dir().join(format!(
+            "surf-non-gm-default-{}",
+            NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let piano_sf2 = std::path::absolute(dir.join("UprightPianoKW.sf2")).unwrap();
+        let a320u_sf2 = std::path::absolute(dir.join("A320U.sf2")).unwrap();
+        std::fs::write(&piano_sf2, soundfont::synthetic_test_sf2()).unwrap();
+        std::fs::write(&a320u_sf2, soundfont::synthetic_gm_test_sf2()).unwrap();
+
+        let mut s = Session::with_plugin_backend(Arc::new(VstBackend::production()));
+        let t0 = s.project.tracks[0].id;
+        s.set_input_track(Some(t0));
+        s.auto_discover_soundfonts = true;
+
+        // Load a solo piano SoundFont as the default bank.
+        s.spawn_default_soundfont_load(piano_sf2.clone());
+        tick_until(&mut s, |s| s.loading_soundfonts.is_empty());
+        assert_eq!(s.default_soundfont_name(), Some("UprightPianoKW"));
+        assert!(!s.has_gm_default_soundfont());
+
+        // Picking GM Violin or Drums on a solo piano bank must not report a
+        // bogus GM preset label from the bank, and should prompt for A320U.
+        s.select_gm_instrument(40);
+        assert_eq!(s.track_preset_name(s.project.track(t0).unwrap()), None);
+        assert!(
+            s.status.contains("has no GM #041") && s.status.contains("A320U"),
+            "status: {}",
+            s.status
+        );
+
+        s.select_gm_drum_kit(0);
+        assert_eq!(s.track_preset_name(s.project.track(t0).unwrap()), None);
+        assert!(
+            s.status.contains("has no drum kits") && s.status.contains("A320U"),
+            "status: {}",
+            s.status
+        );
+
+        // Once A320U.sf2 appears in the scan list, scan upgrade replaces the
+        // solo piano default SoundFont even though a default was already loaded.
+        s.soundfont_scan = vec![
+            soundfont::SoundFontEntry {
+                name: "UprightPianoKW".to_string(),
+                path: piano_sf2.clone(),
+                size_bytes: 0,
+            },
+            soundfont::SoundFontEntry {
+                name: "A320U".to_string(),
+                path: a320u_sf2.clone(),
+                size_bytes: 0,
+            },
+        ];
+        assert!(s.maybe_load_default_soundfont_from_scan());
+        tick_until(&mut s, |s| s.loading_soundfonts.is_empty());
+        assert_eq!(s.default_soundfont_name(), Some("A320U"));
+        assert_eq!(
+            s.track_preset_name(s.project.track(t0).unwrap()).as_deref(),
+            Some("Test Standard Kit")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_track_inherits_melodic_preset_but_resets_drum_kit_on_melodic_channel() {
+        let mut s = Session::with_plugin_backend(Arc::new(VstBackend::production()));
+        let t0 = s.project.tracks[0].id;
+        s.project.tracks[0].bank = 2;
+        s.project.tracks[0].program = 40;
+        let mut e = crate::editing::Editing::default();
+        e.reconcile(&s.project);
+        e.track = Some(t0);
+
+        crate::editing::new_track(&mut s, &mut e);
+        let t1 = s.project.track(e.track.unwrap()).unwrap();
+        assert_eq!((t1.bank, t1.program), (2, 40));
+        assert_ne!(t1.channel, DRUM_CHANNEL);
+
+        // Selecting a drum track must not copy its kit program onto a newly
+        // allocated melodic channel.
+        s.project.tracks[0].channel = DRUM_CHANNEL;
+        s.project.tracks[0].bank = 0;
+        s.project.tracks[0].program = 32;
+        e.track = Some(t0);
+        crate::editing::new_track(&mut s, &mut e);
+        let t2 = s.project.track(e.track.unwrap()).unwrap();
+        assert_ne!(t2.channel, DRUM_CHANNEL);
+        assert_eq!((t2.bank, t2.program), (0, 0));
     }
 }

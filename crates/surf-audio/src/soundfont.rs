@@ -224,15 +224,38 @@ impl SoundFontBank {
         self.has_percussion_bank
     }
 
+    /// Whether this SoundFont provides a General MIDI instrument set (at least
+    /// 100 distinct Bank-0 melodic programs plus at least one Bank-128
+    /// percussion kit), as opposed to a single-instrument bank such as a solo
+    /// piano SoundFont.
+    pub fn is_gm_bank(&self) -> bool {
+        if !self.has_percussion_bank {
+            return false;
+        }
+        let mut seen = [false; 128];
+        let mut count = 0usize;
+        for p in &self.presets {
+            if p.bank == 0 && (0..128).contains(&p.program) && !seen[p.program as usize] {
+                seen[p.program as usize] = true;
+                count += 1;
+            }
+        }
+        count >= 100
+    }
+
     /// Look up the preset name that `rustysynth` selects for `(channel, bank, program)`.
     ///
-    /// On MIDI drum channel 9 (0-based), `rustysynth` offsets the bank by +128
-    /// when a percussion bank is present; on melodic channels it matches `(bank, program)`
-    /// with fallback to `(0, program)`.
+    /// On MIDI drum channel 9 (0-based), returns `None` if the SoundFont has no
+    /// percussion bank; otherwise `rustysynth` offsets the bank by +128 with
+    /// fallback to `(128, program)` and `(128, 0)`. On melodic channels it
+    /// matches `(bank, program)` with fallback to `(0, program)`.
     pub fn preset_name(&self, channel: u8, bank: u8, program: u8) -> Option<&str> {
         let bank = (bank & 127) as i32;
         let program = (program & 127) as i32;
-        let found = if channel == DRUM_CHANNEL && self.has_percussion_bank {
+        let found = if channel == DRUM_CHANNEL {
+            if !self.has_percussion_bank {
+                return None;
+            }
             self.presets
                 .iter()
                 .find(|p| p.bank == 128 + bank && p.program == program)
@@ -792,10 +815,13 @@ where
     std::fs::create_dir_all(parent)
         .with_context(|| format!("could not create SoundFont directory {}", parent.display()))?;
 
+    // Avoid a short global or total-body timeout so slow links can finish
+    // downloading the 9.25 MiB SoundFont; use per-phase timeouts and a
+    // per-read stall timeout to catch dead connections instead.
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(180)))
         .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(60)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
         .build();
     let agent = ureq::Agent::new_with_config(config);
 
@@ -1032,21 +1058,33 @@ fn default_soundfont_path_in_roots(
         }
     }
 
-    // 4. Default GM or piano-named bank in OS shared/system SoundFont dirs.
+    // 4. Default GM bank in OS shared/system SoundFont dirs, then piano-named
+    //    banks there.
     for root in platform_roots {
-        if let Some(entry) = scanned.iter().find(|e| {
-            entry_in_root(&e.path, root)
-                && (is_default_gm_filename(&e.path) || is_piano_hint_name(&e.name))
-        }) {
+        if let Some(entry) = scanned
+            .iter()
+            .find(|e| entry_in_root(&e.path, root) && is_default_gm_filename(&e.path))
+        {
+            return Some(entry.path.clone());
+        }
+    }
+    for root in platform_roots {
+        if let Some(entry) = scanned
+            .iter()
+            .find(|e| entry_in_root(&e.path, root) && is_piano_hint_name(&e.name))
+        {
             return Some(entry.path.clone());
         }
     }
 
-    // 5. Default GM or piano-named bank from any other scanned location (never
-    //    adopt an arbitrary non-piano bank such as a drum kit or system GM bank).
+    // 5. Default GM bank from any other scanned location, then piano-named
+    //    banks (never adopt an arbitrary non-piano bank such as a drum kit).
+    if let Some(entry) = scanned.iter().find(|e| is_default_gm_filename(&e.path)) {
+        return Some(entry.path.clone());
+    }
     scanned
         .iter()
-        .find(|e| is_default_gm_filename(&e.path) || is_piano_hint_name(&e.name))
+        .find(|e| is_piano_hint_name(&e.name))
         .map(|e| e.path.clone())
 }
 
@@ -1761,5 +1799,28 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_gm_bank_distinguishes_solo_piano_from_full_gm_bank() {
+        let solo = test_bank();
+        assert!(!solo.has_percussion_bank());
+        assert!(!solo.is_gm_bank());
+        // A solo piano bank must not report its piano preset for MIDI channel 10.
+        assert_eq!(solo.preset_name(DRUM_CHANNEL, 0, 0), None);
+        assert_eq!(solo.preset_name(0, 0, 40), None);
+
+        let partial_gm = SoundFontBank::from_bytes("Partial GM", &synthetic_gm_test_sf2()).unwrap();
+        assert!(partial_gm.has_percussion_bank());
+        assert!(
+            !partial_gm.is_gm_bank(),
+            "a 4-preset bank should not be mistaken for a full GM bank"
+        );
+
+        let mut specs: Vec<(u16, u16, &str)> = (0..128).map(|p| (0, p, "GM Voice")).collect();
+        specs.push((128, 0, "Standard Kit"));
+        let full_bytes = synthetic_sf2_with_presets("Full GM", &specs);
+        let full_gm = SoundFontBank::from_bytes("Full GM", &full_bytes).unwrap();
+        assert!(full_gm.is_gm_bank());
     }
 }

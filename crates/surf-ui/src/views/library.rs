@@ -30,8 +30,10 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let track_program = track.map_or(0, |t| t.program);
     let is_drum = track_channel == DRUM_CHANNEL;
     let default_sf_name = s.default_soundfont_name().map(str::to_string);
-    let default_piano_badge: &'static str = if default_sf_name.is_some() {
+    let default_piano_badge: &'static str = if s.has_gm_default_soundfont() {
         "GM SF2"
+    } else if default_sf_name.is_some() {
+        "SF2"
     } else if s.is_loading_default_soundfont() {
         "Loading…"
     } else {
@@ -344,7 +346,7 @@ fn soundfont_download_banner(
     s: &crate::session::Session,
     cx: &mut Context<SurfApp>,
 ) -> Option<gpui::AnyElement> {
-    if s.default_soundfont_name().is_some() || s.is_loading_default_soundfont() {
+    if s.has_gm_default_soundfont() || s.is_loading_default_soundfont() {
         return None;
     }
     match &s.default_sf_download {

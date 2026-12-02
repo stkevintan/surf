@@ -31,13 +31,26 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let is_program_track =
         track.is_some_and(|t| t.instrument.as_ref().is_none_or(|p| is_soundfont_path(p)));
     let program_label = track.map(|t| {
-        let name = s
-            .track_preset_name(t)
-            .unwrap_or_else(|| gm::program_name(t.channel, t.program).to_string());
-        if t.channel == DRUM_CHANNEL {
-            name
+        if let Some(name) = s.track_preset_name(t) {
+            if t.channel == DRUM_CHANNEL {
+                name
+            } else {
+                format!("#{:03} {name}", t.program + 1)
+            }
+        } else if let Some(bank) = s.active_soundfont_bank(t) {
+            let fallback = &bank.default_preset().name;
+            if t.channel == DRUM_CHANNEL {
+                format!("{fallback} (no drums)")
+            } else {
+                format!("#{:03} — ({fallback})", t.program + 1)
+            }
         } else {
-            format!("#{:03} {name}", t.program + 1)
+            let name = gm::program_name(t.channel, t.program);
+            if t.channel == DRUM_CHANNEL {
+                name.to_string()
+            } else {
+                format!("#{:03} {name}", t.program + 1)
+            }
         }
     });
 
