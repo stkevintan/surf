@@ -224,7 +224,21 @@ impl Project {
         p.tempos = song.tempos.clone();
         p.time_signature = song.time_signature;
         let bar = p.ticks_per_bar().max(1);
-        let len = song.duration_ticks().div_ceil(bar).max(1) * bar;
+        // Non-zero CC 64 events strictly at `r.len` are clipped out by
+        // `region_controls`, so extend past any final non-zero sustain event.
+        let ctrl_end = song
+            .controls
+            .iter()
+            .map(|c| {
+                if c.controller == CC_SUSTAIN && c.value > 0 {
+                    c.tick + 1
+                } else {
+                    c.tick
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let len = song.duration_ticks().max(ctrl_end).div_ceil(bar).max(1) * bar;
 
         let mut by_channel: BTreeMap<u8, (Vec<&song::Note>, Vec<&ControlChange>)> = BTreeMap::new();
         for n in &song.notes {
@@ -861,5 +875,57 @@ mod tests {
         }];
         assert!(p.to_song().controls.is_empty());
         assert!(p.timeline().controls.is_empty());
+    }
+
+    #[test]
+    fn from_song_retains_final_nonzero_sustain_at_bar_boundary() {
+        let mut s = Song::empty();
+        s.notes.push(song::Note {
+            key: 60,
+            velocity: 90,
+            channel: 0,
+            start_tick: 0,
+            duration_ticks: 480,
+        });
+        s.controls.push(ControlChange {
+            controller: CC_SUSTAIN,
+            value: 127,
+            channel: 0,
+            tick: 1920, // exact 1-bar boundary at 4/4, 480 PPQ
+        });
+        let p = Project::from_song(&s);
+        assert_eq!(p.tracks[0].regions[0].len, 3840);
+        assert_eq!(
+            p.to_song()
+                .controls
+                .iter()
+                .map(|c| (c.tick, c.value))
+                .collect::<Vec<_>>(),
+            vec![(1920, 127), (3840, 0)]
+        );
+
+        // A pedal-up (0) at the bar end must not pad an extra empty bar.
+        let mut closed = Song::empty();
+        closed.notes.push(song::Note {
+            key: 60,
+            velocity: 90,
+            channel: 0,
+            start_tick: 0,
+            duration_ticks: 1920,
+        });
+        closed.controls.push(ControlChange {
+            controller: CC_SUSTAIN,
+            value: 127,
+            channel: 0,
+            tick: 0,
+        });
+        closed.controls.push(ControlChange {
+            controller: CC_SUSTAIN,
+            value: 0,
+            channel: 0,
+            tick: 1920,
+        });
+        let p_closed = Project::from_song(&closed);
+        assert_eq!(p_closed.tracks[0].regions[0].len, 1920);
     }
 }

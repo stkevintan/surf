@@ -207,7 +207,7 @@ impl Song {
                 tick: song.sec_to_tick(c.time.max(0.0)),
             })
             .collect();
-        controls.sort_by_key(|c| (c.tick, c.controller, c.value));
+        controls.sort_by_key(|c| c.tick);
         song.controls = controls;
         song
     }
@@ -242,8 +242,7 @@ impl Song {
                 tick: song.sec_to_tick(c.time.max(0.0)),
             })
             .collect();
-        song.controls
-            .sort_by_key(|c| (c.tick, c.controller, c.value));
+        song.controls.sort_by_key(|c| c.tick);
         song
     }
 
@@ -387,12 +386,7 @@ impl Song {
                 time: self.tick_to_sec(c.tick),
             })
             .collect();
-        controls.sort_by(|a, b| {
-            a.time
-                .total_cmp(&b.time)
-                .then_with(|| a.controller.cmp(&b.controller))
-                .then_with(|| a.value.cmp(&b.value))
-        });
+        controls.sort_by(|a, b| a.time.total_cmp(&b.time));
         let duration = notes
             .iter()
             .map(|n| n.end)
@@ -480,5 +474,35 @@ mod tests {
         assert_eq!(key_name(21), "A0");
         assert_eq!(key_name(60), "C4");
         assert_eq!(key_name(108), "C8");
+    }
+
+    #[test]
+    fn song_conversions_preserve_simultaneous_control_order() {
+        let take = RecordedTake {
+            notes: vec![],
+            controls: vec![
+                RecordedControl {
+                    controller: CC_SUSTAIN,
+                    value: 127,
+                    time: 0.5,
+                },
+                RecordedControl {
+                    controller: CC_SUSTAIN,
+                    value: 0,
+                    time: 0.5,
+                },
+            ],
+        };
+        let from_take = Song::from_recorded_take("take", &take);
+        let vals: Vec<u8> = from_take.controls.iter().map(|c| c.value).collect();
+        assert_eq!(vals, vec![127, 0]);
+
+        let tl = from_take.timeline();
+        let tl_vals: Vec<u8> = tl.controls.iter().map(|c| c.value).collect();
+        assert_eq!(tl_vals, vec![127, 0]);
+
+        let from_tl = Song::from_timeline("rt", &tl, 120.0);
+        let rt_vals: Vec<u8> = from_tl.controls.iter().map(|c| c.value).collect();
+        assert_eq!(rt_vals, vec![127, 0]);
     }
 }

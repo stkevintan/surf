@@ -17,6 +17,7 @@ use crate::song::{CC_SUSTAIN, RecordedControl, RecordedNote, RecordedTake};
 pub struct Recorder {
     started: Option<Instant>,
     active: HashMap<u8, (f64, u8)>,
+    initial_sustain: u8,
     sustain_value: u8,
     notes: Vec<RecordedNote>,
     controls: Vec<RecordedControl>,
@@ -36,7 +37,21 @@ impl Recorder {
         self.active.clear();
         self.notes.clear();
         self.controls.clear();
+        self.initial_sustain = 0;
         self.sustain_value = 0;
+    }
+
+    /// Remember a sustain pedal already held down when recording starts.
+    /// The initial CC 64 event at `0.0` is emitted on [`Self::finish`] only if
+    /// the take captures at least one note or live control change, so starting
+    /// and stopping with a resting foot never creates an empty take.
+    pub fn seed_sustain(&mut self, value: u8) {
+        if self.started.is_none() {
+            return;
+        }
+        let value = value.min(127);
+        self.initial_sustain = value;
+        self.sustain_value = value;
     }
 
     pub fn elapsed(&self, now: Instant) -> f64 {
@@ -77,13 +92,17 @@ impl Recorder {
         let controller = controller.min(127);
         let value = value.min(127);
         let offset = at.saturating_duration_since(start).as_secs_f64();
-        if self
+        let last = self
             .controls
             .iter()
             .rev()
             .find(|c| c.controller == controller)
-            .is_some_and(|c| c.value == value)
-        {
+            .map(|c| c.value)
+            .or_else(|| {
+                (controller == CC_SUSTAIN && self.initial_sustain > 0)
+                    .then_some(self.initial_sustain)
+            });
+        if last == Some(value) {
             return;
         }
         if controller == CC_SUSTAIN {
@@ -121,23 +140,32 @@ impl Recorder {
         for key in active {
             self.finish_note(key, end);
         }
-        if self.sustain_value > 0 {
-            self.controls.push(RecordedControl {
+        let initial_sustain = std::mem::take(&mut self.initial_sustain);
+        let sustain_value = std::mem::take(&mut self.sustain_value);
+        let mut notes = std::mem::take(&mut self.notes);
+        let mut controls = std::mem::take(&mut self.controls);
+        if notes.is_empty() && controls.is_empty() {
+            return RecordedTake::default();
+        }
+        if initial_sustain > 0 {
+            controls.insert(
+                0,
+                RecordedControl {
+                    controller: CC_SUSTAIN,
+                    value: initial_sustain,
+                    time: 0.0,
+                },
+            );
+        }
+        if sustain_value > 0 {
+            controls.push(RecordedControl {
                 controller: CC_SUSTAIN,
                 value: 0,
                 time: end,
             });
         }
-        self.sustain_value = 0;
-        let mut notes = std::mem::take(&mut self.notes);
         notes.sort_by(|a, b| a.start.total_cmp(&b.start));
-        let mut controls = std::mem::take(&mut self.controls);
-        controls.sort_by(|a, b| {
-            a.time
-                .total_cmp(&b.time)
-                .then_with(|| a.controller.cmp(&b.controller))
-                .then_with(|| a.value.cmp(&b.value))
-        });
+        controls.sort_by(|a, b| a.time.total_cmp(&b.time));
         RecordedTake { notes, controls }
     }
 
@@ -146,6 +174,7 @@ impl Recorder {
         self.active.clear();
         self.notes.clear();
         self.controls.clear();
+        self.initial_sustain = 0;
         self.sustain_value = 0;
     }
 }
@@ -203,5 +232,34 @@ mod tests {
         assert_eq!(take.controls[0].value, 127);
         assert_eq!(take.controls[1].value, 0);
         assert!((take.controls[1].time - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn seeded_sustain_alone_does_not_create_a_take_but_preserves_order_and_real_takes() {
+        let t0 = Instant::now();
+        let mut rec = Recorder::new();
+        rec.start(t0);
+        rec.seed_sustain(127);
+        // Redundant MIDI message matching the seeded state still counts as empty.
+        rec.control_change(CC_SUSTAIN, 127, t0 + Duration::from_millis(50));
+        let empty = rec.finish(t0 + Duration::from_millis(200));
+        assert!(empty.notes.is_empty() && empty.controls.is_empty());
+
+        // Releasing a seeded pedal produces a real control-only take.
+        rec.start(t0);
+        rec.seed_sustain(127);
+        rec.control_change(CC_SUSTAIN, 0, t0 + Duration::from_millis(100));
+        let released = rec.finish(t0 + Duration::from_millis(200));
+        let vals: Vec<u8> = released.controls.iter().map(|c| c.value).collect();
+        assert_eq!(vals, vec![127, 0]);
+
+        // Simultaneous [127, 0] events at the same timestamp preserve source order.
+        rec.start(t0);
+        let at = t0 + Duration::from_millis(50);
+        rec.control_change(CC_SUSTAIN, 127, at);
+        rec.control_change(CC_SUSTAIN, 0, at);
+        let same_t = rec.finish(t0 + Duration::from_millis(100));
+        let same_vals: Vec<u8> = same_t.controls.iter().map(|c| c.value).collect();
+        assert_eq!(same_vals, vec![127, 0]);
     }
 }

@@ -102,11 +102,13 @@ pub fn render_with_instrument(
     }
 
     while pos < total_frames {
-        let chunk = (block.len() / 2).min((total_frames - pos) as usize);
-        let end = pos + chunk as u64;
+        let mut limit = pos + (block.len() / 2).min((total_frames - pos) as usize) as u64;
 
         // Dispatch NoteOff, Control, and NoteOn in chronological frame order
-        // within `[pos, end)`. At equal frames: NoteOff (0) < Control (1) < NoteOn (2).
+        // within `[pos, limit)`. At equal frames: NoteOff (0) < Control (1) < NoteOn (2).
+        // If a note struck inside this block also ends before `limit`, shorten
+        // the sub-block to `note_end` so the note renders audibly and its
+        // note-off fires before any later control or note-on.
         loop {
             while next_note < timeline.notes.len()
                 && ((timeline.notes[next_note].start.max(0.0) * sample_rate) as u64) < pos
@@ -116,7 +118,7 @@ pub fn render_with_instrument(
 
             let mut best: Option<(u64, u8, NextKind)> = None;
             for (idx, &(_, _, note_end, struck_at)) in active.iter().enumerate() {
-                if note_end <= end && struck_at < pos {
+                if note_end <= limit && struck_at < pos {
                     let cand = (note_end, 0u8, NextKind::NoteOff(idx));
                     if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
                         best = Some(cand);
@@ -125,7 +127,7 @@ pub fn render_with_instrument(
             }
             if let Some(control) = timeline.controls.get(next_control) {
                 let at = (control.time.max(0.0) * sample_rate) as u64;
-                if at < end {
+                if at < limit {
                     let cand = (at, 1u8, NextKind::Control);
                     if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
                         best = Some(cand);
@@ -134,7 +136,7 @@ pub fn render_with_instrument(
             }
             if let Some(note) = timeline.notes.get(next_note) {
                 let start = (note.start.max(0.0) * sample_rate) as u64;
-                if start < end {
+                if start < limit {
                     let cand = (start, 2u8, NextKind::NoteOn);
                     if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
                         best = Some(cand);
@@ -173,16 +175,18 @@ pub fn render_with_instrument(
                     let note = timeline.notes[next_note];
                     next_note += 1;
                     let start = (note.start.max(0.0) * sample_rate) as u64;
+                    let note_end = ((note.end * sample_rate) as u64).max(start + 1);
+                    if note_end < limit {
+                        limit = note_end;
+                    }
                     instrument.note_on(note.channel, note.key, note.velocity);
-                    active.push((
-                        note.channel,
-                        note.key,
-                        ((note.end * sample_rate) as u64).max(start + 1),
-                        start,
-                    ));
+                    active.push((note.channel, note.key, note_end, start));
                 }
             }
         }
+
+        let end = limit;
+        let chunk = (end - pos) as usize;
 
         // Once past the content boundary, lift any pedal still held so the
         // release tail captures natural damper decay instead of hanging notes.
@@ -474,6 +478,79 @@ mod tests {
             events,
             vec!["on 60", "pedal true", "off 60", "pedal false", "all off"],
             "pedal-down must precede same-block note-off and lift before the tail ends"
+        );
+    }
+
+    #[test]
+    fn render_releases_micro_note_before_later_same_block_pedal_down() {
+        use std::sync::{Arc, Mutex};
+        use surf_core::song::{TimedControl, TimedNote};
+
+        struct Spy(Arc<Mutex<Vec<String>>>);
+        impl Instrument for Spy {
+            fn name(&self) -> &str {
+                "spy"
+            }
+            fn note_on(&mut self, _ch: u8, key: u8, _vel: u8) {
+                self.0.lock().unwrap().push(format!("on {key}"));
+            }
+            fn note_off(&mut self, _ch: u8, key: u8) {
+                self.0.lock().unwrap().push(format!("off {key}"));
+            }
+            fn set_sustain(&mut self, _ch: u8, down: bool) {
+                self.0.lock().unwrap().push(format!("pedal {down}"));
+            }
+            fn all_notes_off(&mut self) {
+                self.0.lock().unwrap().push("all off".to_string());
+            }
+            fn process(&mut self, out: &mut [f32], frames: usize) {
+                self.0.lock().unwrap().push(format!("proc {frames}"));
+                out[..frames * 2].fill(0.0);
+            }
+        }
+
+        let sr = 48_000.0;
+        let timeline = Timeline {
+            notes: vec![TimedNote {
+                key: 60,
+                velocity: 100,
+                channel: 0,
+                track: 0,
+                track_id: 1,
+                start: 0.0,
+                end: 16.0 / sr,
+            }],
+            controls: vec![TimedControl {
+                controller: CC_SUSTAIN,
+                value: 127,
+                channel: 0,
+                track: 0,
+                track_id: 1,
+                time: 32.0 / sr,
+            }],
+            duration: 64.0 / sr,
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut spy = Spy(Arc::clone(&log));
+        let path = std::env::temp_dir().join(format!("surf-micro-{}.wav", std::process::id()));
+        render_with_instrument(
+            &timeline,
+            &mut spy,
+            &path,
+            &RenderOptions {
+                sample_rate: sr as u32,
+                tail_secs: 0.0,
+                gain: 1.0,
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(path).ok();
+
+        let events = log.lock().unwrap().clone();
+        assert_eq!(
+            &events[..4],
+            &["on 60", "proc 16", "off 60", "pedal true"],
+            "micro-note must render its 16 frames and release before same-block pedal-down: {events:?}"
         );
     }
 }

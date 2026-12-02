@@ -594,7 +594,15 @@ pub fn join(s: &mut Session, e: &mut Editing) {
         .iter()
         .min_by_key(|r| s.project.find_region(**r).map(|(_, r)| r.start))
         .copied();
-    s.apply("Join Regions", Edit::JoinRegions { regions: ids });
+    let needed = surf_core::edit::join_control_count(&s.project, &ids);
+    let new_controls: Vec<Id> = (0..needed).map(|_| s.project.alloc()).collect();
+    s.apply(
+        "Join Regions",
+        Edit::JoinRegions {
+            regions: ids,
+            new_controls,
+        },
+    );
     e.regions = first.into_iter().collect();
     e.edit_region = first;
     e.notes.clear();

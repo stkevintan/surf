@@ -406,10 +406,11 @@ impl Session {
         } else {
             let now = Instant::now();
             self.recorder.start(now);
-            // A pedal already held when the take starts holds its notes too.
+            // A pedal already held when the take starts holds its notes too,
+            // without creating an empty take if nothing is played or moved.
             let sustain_val = self.live_sustain_value();
             if sustain_val > 0 {
-                self.recorder.control_change(CC_SUSTAIN, sustain_val, now);
+                self.recorder.seed_sustain(sustain_val);
             }
             self.live_notes.clear();
             self.stop_audio_keeping_pedals();
@@ -560,19 +561,13 @@ impl Session {
     }
 
     /// Call after every change to the project, so playback hears it.
+    /// Routes, live-input track, and any changed timeline are sent in a single
+    /// audio-thread command so track deletions/reorders never chase an old
+    /// timeline through reindexed routes.
     pub fn project_changed(&mut self) {
-        self.sync_instruments();
-        self.refresh_timeline();
-    }
-
-    /// Hand the engine the edited notes. It swaps them in where it is,
-    /// so playback doesn't restart and notes that weren't touched keep
-    /// sounding. Mixer-only changes leave the timeline as it was.
-    fn refresh_timeline(&mut self) {
         let timeline = self.project.timeline();
-        if timeline != self.timeline {
-            self.audio.update(timeline.clone());
-        }
+        let next = (timeline != self.timeline).then(|| timeline.clone());
+        self.sync_instruments_inner(next);
         self.timeline = timeline;
     }
 
@@ -668,6 +663,10 @@ impl Session {
     /// new in the background, stop ones no track uses off-thread, add or drop
     /// built-in pianos, then send the engine each track's route and gain.
     pub fn sync_instruments(&mut self) {
+        self.sync_instruments_inner(None);
+    }
+
+    fn sync_instruments_inner(&mut self, timeline: Option<Timeline>) {
         let sample_rate = self.audio.sample_rate();
         self.retiring_hosts.retain(|_, sigs| {
             sigs.retain(|s| !s.is_done());
@@ -747,11 +746,15 @@ impl Session {
                 .set_slot(slot, Some(Box::new(piano(sample_rate))));
             self.rack.slots[slot as usize] = Some(source);
         }
-        self.send_plan();
+        self.send_plan_with_timeline(timeline);
     }
 
     /// Routes, slot gains and channel volumes for the current project.
     fn send_plan(&mut self) {
+        self.send_plan_with_timeline(None);
+    }
+
+    fn send_plan_with_timeline(&mut self, timeline: Option<Timeline>) {
         let plan = rack::plan(&self.project, &self.rack.slots, &self.rack.failed);
         // Live input plays the record-armed track, else the selected one.
         let input = self
@@ -759,12 +762,19 @@ impl Session {
             .or(self.input_track)
             .and_then(|id| self.project.tracks.iter().position(|t| t.id == id))
             .unwrap_or(0);
-        // Routes and input in one command, so a held pedal never passes through
-        // the new routes paired with the old input index.
-        self.audio.send(Command::SetRoutesAndInput {
-            routes: plan.routes,
-            input: input as u16,
-        });
+        // Routes, input, and any updated timeline go in one command so neither
+        // live nor playback sustain passes through an intermediate mismatch.
+        match timeline {
+            Some(timeline) => self.audio.send(Command::SetRoutesAndTimeline {
+                routes: plan.routes,
+                input: input as u16,
+                timeline,
+            }),
+            None => self.audio.send(Command::SetRoutesAndInput {
+                routes: plan.routes,
+                input: input as u16,
+            }),
+        }
         for (slot, gain) in plan.gains {
             self.audio.send(Command::SetSlotGain { slot, gain });
         }
@@ -1056,8 +1066,10 @@ impl Session {
         self.history.preview(&mut self.project, label, edit);
         // Drags are heard while they move: notes and regions where they are
         // now, and a fader at its current level.
-        self.refresh_timeline();
-        self.send_plan();
+        let timeline = self.project.timeline();
+        let next = (timeline != self.timeline).then(|| timeline.clone());
+        self.send_plan_with_timeline(next);
+        self.timeline = timeline;
     }
 
     /// End a drag started with [`Session::preview`].
@@ -4405,6 +4417,21 @@ mod tests {
             vals,
             vec![48, 0],
             "half-pedal CC 64 value must be preserved"
+        );
+    }
+
+    #[test]
+    fn empty_take_with_preheld_sustain_does_not_create_region() {
+        let mut s = two_tracks();
+        let before_regions = s.project.tracks[0].regions.len();
+        let t0 = Instant::now();
+        s.handle_live(LiveEvent::Sustain(127), t0, false);
+        s.toggle_record();
+        s.toggle_record();
+        assert_eq!(
+            s.project.tracks[0].regions.len(),
+            before_regions,
+            "holding the pedal without playing or moving it must not create an empty take"
         );
     }
 }

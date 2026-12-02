@@ -72,6 +72,14 @@ pub enum Command {
         routes: Vec<Route>,
         input: u16,
     },
+    /// New routes, live-input track, and updated timeline together so track
+    /// deletions or reorders chase playback controls against the matching
+    /// timeline in one atomic step.
+    SetRoutesAndTimeline {
+        routes: Vec<Route>,
+        input: u16,
+        timeline: Timeline,
+    },
     /// Linear output gain of a slot: the track's fader, or for a shared
     /// plugin the loudest of its tracks.
     SetSlotGain {
@@ -636,6 +644,18 @@ impl Core {
                     self.chase_controls();
                 }
             }
+            Command::SetRoutesAndTimeline {
+                routes,
+                input,
+                timeline,
+            } => {
+                let before = self.route(self.input);
+                let old = std::mem::replace(&mut self.routes, routes);
+                self.input = input;
+                self.retire(Retired::Routes(old));
+                self.hand_pedal_over(before);
+                self.update(timeline);
+            }
             Command::SetInput(track) => {
                 let before = self.route(self.input);
                 self.input = track;
@@ -834,24 +854,27 @@ impl Core {
     fn drain(&mut self, rx: &mut CommandRx) {
         // Hand held payloads back on every call, even with nothing queued, so the
         // reserve empties as soon as the UI makes room.
-        let room = self.has_retire_room();
+        let _ = self.has_retire_room(0);
+        let retire_slots = |cmd: &Command| match cmd {
+            Command::SetRoutesAndTimeline { .. } => 2,
+            Command::Play { .. }
+            | Command::TogglePlay { .. }
+            | Command::Update { .. }
+            | Command::SetRoutes(_)
+            | Command::SetRoutesAndInput { .. } => 1,
+            _ => 0,
+        };
         if let Some(command) = self.deferred.take() {
-            if !room {
+            let slots = retire_slots(&command);
+            if slots > 0 && !self.has_retire_room(slots) {
                 self.deferred = Some(command);
                 return;
             }
             self.apply(command);
         }
         while let Some(command) = rx.try_recv() {
-            let retires = matches!(
-                command,
-                Command::Play { .. }
-                    | Command::TogglePlay { .. }
-                    | Command::Update { .. }
-                    | Command::SetRoutes(_)
-                    | Command::SetRoutesAndInput { .. }
-            );
-            if retires && !self.has_retire_room() {
+            let slots = retire_slots(&command);
+            if slots > 0 && !self.has_retire_room(slots) {
                 self.deferred = Some(command);
                 return;
             }
@@ -859,15 +882,15 @@ impl Core {
         }
     }
 
-    /// Whether one more replaced payload can be retired without freeing it here.
-    fn has_retire_room(&mut self) -> bool {
+    /// Whether `slots` more replaced payloads can be retired without freeing them here.
+    fn has_retire_room(&mut self, slots: usize) -> bool {
         while let Some(t) = self.retired.pop() {
             if let Err(e) = self.trash.try_send(t) {
                 self.retired.push(e.into_inner());
                 break;
             }
         }
-        self.retired.len() < self.retired.capacity()
+        self.retired.len() + slots <= self.retired.capacity()
     }
 
     /// Fill a device buffer of `channels` interleaved channels. `render` stops at
@@ -932,11 +955,11 @@ impl Core {
         let mut slot_peaks = [0.0f32; MAX_SLOTS];
 
         while done < frames {
-            let chunk = CHUNK.min(frames - done);
+            let mut chunk = CHUNK.min(frames - done);
             if self.playing {
                 let start = self.pos_frames;
+                chunk = self.trigger(start, start + chunk as u64);
                 let end = start + chunk as u64;
-                self.trigger(start, end);
                 if end >= self.duration_frames && self.duration_frames > 0 {
                     if self.looping {
                         self.reset_to_start();
@@ -975,9 +998,14 @@ impl Core {
         (peak, slot_peaks)
     }
 
-    fn trigger(&mut self, start: u64, end: u64) {
+    /// Dispatch playback events within `[start, end)` and return the sub-block
+    /// length (`<= end - start`) to render. When a note struck inside the block
+    /// also ends before `end`, the block is shortened to that note's `end_frame`
+    /// so it renders audibly and its note-off runs before any later control or
+    /// note-on at or after `end_frame`.
+    fn trigger(&mut self, start: u64, end: u64) -> usize {
         if self.timeline.is_none() {
-            return;
+            return (end - start) as usize;
         }
 
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -987,8 +1015,10 @@ impl Core {
             NoteOn,
         }
 
+        let mut limit = end;
+
         // Dispatch NoteOff, Control, and NoteOn in chronological frame order
-        // within `[start, end)` without allocating. For equal frames,
+        // within `[start, limit)` without allocating. For equal frames,
         // NoteOff (0) < Control (1) < NoteOn (2) so back-to-back notes on the
         // same key retrigger cleanly and a same-tick repedal releases the old
         // chord before catching the new one.
@@ -1020,7 +1050,7 @@ impl Core {
 
             let mut best: Option<(u64, u8, NextKind)> = None;
             for (idx, note) in self.active.iter().enumerate() {
-                if note.end_frame <= end && note.struck_at < start {
+                if note.end_frame <= limit && note.struck_at < start {
                     let cand = (note.end_frame, 0u8, NextKind::NoteOff(idx));
                     if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
                         best = Some(cand);
@@ -1033,7 +1063,7 @@ impl Core {
                 .and_then(|t| t.controls.get(self.next_control))
             {
                 let f = (ctrl.time.max(0.0) * self.sample_rate) as u64;
-                if f < end {
+                if f < limit {
                     let cand = (f, 1u8, NextKind::Control);
                     if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
                         best = Some(cand);
@@ -1046,7 +1076,7 @@ impl Core {
                 .and_then(|t| t.notes.get(self.next_note))
             {
                 let f = (note.start.max(0.0) * self.sample_rate) as u64;
-                if f < end {
+                if f < limit {
                     let cand = (f, 2u8, NextKind::NoteOn);
                     if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
                         best = Some(cand);
@@ -1099,6 +1129,9 @@ impl Core {
                     }
                     self.strike_at(route, note.key, note.velocity, Some(start));
                     let note_end = ((note.end * self.sample_rate) as u64).max(note_start + 1);
+                    if note_end < limit {
+                        limit = note_end;
+                    }
                     self.active.push(ActiveNote {
                         track_id: note.track_id,
                         route,
@@ -1109,6 +1142,7 @@ impl Core {
                 }
             }
         }
+        (limit - start) as usize
     }
 }
 
@@ -3848,6 +3882,104 @@ mod tests {
         assert_eq!(
             *calls.lock(),
             ["cc 64=48", "pedal true", "cc 64=48", "pedal false"]
+        );
+    }
+
+    #[test]
+    fn set_routes_and_timeline_keeps_surviving_track_pedal_on_track_delete() {
+        let mut c = core();
+        let (slot1, slot2): (Calls, Calls) = Default::default();
+        c.apply(Command::SetSlot {
+            slot: 1,
+            instrument: Some(Box::new(Recorder(slot1.clone()))),
+            ack: None,
+        });
+        c.apply(Command::SetSlot {
+            slot: 2,
+            instrument: Some(Box::new(Recorder(slot2.clone()))),
+            ack: None,
+        });
+        c.apply(Command::SetRoutes(vec![
+            Route {
+                slot: 1,
+                channel: 0,
+            },
+            Route {
+                slot: 2,
+                channel: 0,
+            },
+        ]));
+        let note_on_track1 = TimedNote {
+            key: 60,
+            velocity: 90,
+            channel: 0,
+            track: 1,
+            track_id: 20,
+            start: 0.0,
+            end: 0.2,
+        };
+        let pedal_on_track1 = surf_core::song::TimedControl {
+            controller: CC_SUSTAIN,
+            value: 127,
+            channel: 0,
+            track: 1,
+            track_id: 20,
+            time: 0.0,
+        };
+        c.apply(Command::Play {
+            timeline: Timeline {
+                notes: vec![note_on_track1],
+                controls: vec![pedal_on_track1],
+                duration: 2.0,
+            },
+            from: 0.0,
+        });
+        secs(&mut c, 0.05);
+        slot2.lock().clear();
+
+        // Delete track 0: surviving track (slot 2) shifts from track index 1 -> 0.
+        let mut shifted_note = note_on_track1;
+        shifted_note.track = 0;
+        let mut shifted_pedal = pedal_on_track1;
+        shifted_pedal.track = 0;
+        c.apply(Command::SetRoutesAndTimeline {
+            routes: vec![Route {
+                slot: 2,
+                channel: 0,
+            }],
+            input: 0,
+            timeline: Timeline {
+                notes: vec![shifted_note],
+                controls: vec![shifted_pedal],
+                duration: 2.0,
+            },
+        });
+        assert!(
+            slot2.lock().is_empty(),
+            "surviving track must not blip pedal off on track delete: {:?}",
+            *slot2.lock()
+        );
+    }
+
+    #[test]
+    fn micro_note_releases_before_later_same_block_pedal_down() {
+        let (mut c, calls) = recorder_core();
+        let sr = c.sample_rate;
+        // Micro-note occupies frames [0, 16), pedal-down arrives at frame 32 in the same 64-frame block.
+        c.apply(Command::Play {
+            timeline: Timeline {
+                notes: vec![long(0, 60, 0.0, 16.0 / sr)],
+                controls: vec![ctrl(0, 127, 32.0 / sr)],
+                duration: 0.1,
+            },
+            from: 0.0,
+        });
+        run(&mut c, 64);
+        let seen = calls.lock().clone();
+        assert_eq!(
+            seen,
+            vec!["on 60", "off 60", "pedal true"],
+            "micro-note must end before later same-block pedal-down: {seen:?}"
         );
     }
 }

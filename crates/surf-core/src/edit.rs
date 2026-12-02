@@ -77,7 +77,8 @@ pub enum Edit {
         region: Id,
         updates: Vec<(Id, u64, u8)>,
     },
-    /// Restore control events exactly (inverse of `MoveControls` / `SetControls`).
+    /// Restore a region's full control list in exact order (inverse of control
+    /// edits so equal-tick ordering survives undo and redo).
     RestoreControls {
         region: Id,
         controls: Vec<ControlEvent>,
@@ -105,8 +106,12 @@ pub enum Edit {
         new_controls: Vec<Id>,
     },
     /// Merge regions on one track into the first, which spans them all.
+    /// `new_controls` supplies fresh ids for any boundary sustain releases
+    /// materialized when an unclosed sustain ends before a gap or another
+    /// region (see [`join_control_count`]).
     JoinRegions {
         regions: Vec<Id>,
+        new_controls: Vec<Id>,
     },
     /// Put a removed region back on a track at an index.
     InsertRegion {
@@ -262,23 +267,24 @@ impl Edit {
             }
 
             Edit::AddControls { region, controls } => {
+                let before = snapshot_all_controls(p, *region);
                 if let Some(r) = p.region_mut(*region) {
                     r.controls.extend(controls.iter().cloned());
                     r.sort_controls();
                 }
-                Edit::DeleteControls {
+                Edit::RestoreControls {
                     region: *region,
-                    controls: controls.iter().map(|c| c.id).collect(),
+                    controls: before,
                 }
             }
             Edit::DeleteControls { region, controls } => {
-                let removed = snapshot_controls(p, *region, controls);
+                let before = snapshot_all_controls(p, *region);
                 if let Some(r) = p.region_mut(*region) {
                     r.controls.retain(|c| !controls.contains(&c.id));
                 }
-                Edit::AddControls {
+                Edit::RestoreControls {
                     region: *region,
-                    controls: removed,
+                    controls: before,
                 }
             }
             Edit::MoveControls {
@@ -287,7 +293,7 @@ impl Edit {
                 ticks,
                 value_delta,
             } => {
-                let before = snapshot_controls(p, *region, controls);
+                let before = snapshot_all_controls(p, *region);
                 if let Some(r) = p.region_mut(*region) {
                     for c in r.controls.iter_mut().filter(|c| controls.contains(&c.id)) {
                         c.tick = (c.tick as i64 + ticks).max(0) as u64;
@@ -301,8 +307,7 @@ impl Edit {
                 }
             }
             Edit::SetControls { region, updates } => {
-                let ids: Vec<Id> = updates.iter().map(|(id, _, _)| *id).collect();
-                let before = snapshot_controls(p, *region, &ids);
+                let before = snapshot_all_controls(p, *region);
                 if let Some(r) = p.region_mut(*region) {
                     for (id, tick, value) in updates {
                         if let Some(c) = r.controls.iter_mut().find(|c| c.id == *id) {
@@ -318,15 +323,9 @@ impl Edit {
                 }
             }
             Edit::RestoreControls { region, controls } => {
-                let ids: Vec<Id> = controls.iter().map(|c| c.id).collect();
-                let before = snapshot_controls(p, *region, &ids);
+                let before = snapshot_all_controls(p, *region);
                 if let Some(r) = p.region_mut(*region) {
-                    for saved in controls {
-                        if let Some(c) = r.controls.iter_mut().find(|c| c.id == saved.id) {
-                            *c = saved.clone();
-                        }
-                    }
-                    r.sort_controls();
+                    r.controls = controls.clone();
                 }
                 Edit::RestoreControls {
                     region: *region,
@@ -462,7 +461,10 @@ impl Edit {
                     },
                 ])
             }
-            Edit::JoinRegions { regions } => {
+            Edit::JoinRegions {
+                regions,
+                new_controls,
+            } => {
                 let mut found: Vec<(usize, usize)> = regions
                     .iter()
                     .filter_map(|id| p.region_index(*id))
@@ -480,30 +482,28 @@ impl Edit {
                 let end = originals.iter().map(|(_, r)| r.end()).max().unwrap_or(0);
                 let mut notes = Vec::new();
                 let mut controls = Vec::new();
+                let mut fresh_ids = new_controls.iter().copied();
                 let mut prev_end: Option<u64> = None;
                 let mut prev_sustain = 0u8;
-                for (_, r) in &originals {
+                for (idx, (_, r)) in originals.iter().enumerate() {
                     for n in r.notes.iter().filter(|n| n.start < r.len) {
                         let mut n = n.clone();
                         n.start += r.start - start;
                         notes.push(n);
                     }
                     let contiguous = prev_end == Some(r.start);
-                    let mut dropped_seam = false;
+                    let mut checked_seam = false;
                     let mut last_sustain = if contiguous { prev_sustain } else { 0 };
-                    let mut r_controls: Vec<&ControlEvent> =
-                        r.controls.iter().filter(|c| c.tick <= r.len).collect();
-                    r_controls.sort_by_key(|c| c.tick);
-                    for c in r_controls {
-                        if contiguous
-                            && !dropped_seam
-                            && prev_sustain > 0
-                            && c.tick == 0
-                            && c.controller == CC_SUSTAIN
-                            && c.value == prev_sustain
+                    for c in clipped_region_controls(r) {
+                        if c.tick > 0 {
+                            checked_seam = true;
+                        }
+                        if contiguous && !checked_seam && c.tick == 0 && c.controller == CC_SUSTAIN
                         {
-                            dropped_seam = true;
-                            continue;
+                            checked_seam = true;
+                            if prev_sustain > 0 && c.value == prev_sustain {
+                                continue;
+                            }
                         }
                         if c.controller == CC_SUSTAIN {
                             last_sustain = c.value;
@@ -512,8 +512,21 @@ impl Edit {
                         c.tick += r.start - start;
                         controls.push(c);
                     }
+                    let next = originals.get(idx + 1).map(|(_, next_r)| next_r);
+                    if needs_boundary_release(r, last_sustain, next, end) {
+                        if let Some(id) = fresh_ids.next() {
+                            controls.push(ControlEvent {
+                                id,
+                                controller: CC_SUSTAIN,
+                                value: 0,
+                                tick: r.end() - start,
+                            });
+                        }
+                        prev_sustain = 0;
+                    } else {
+                        prev_sustain = last_sustain;
+                    }
                     prev_end = Some(r.end());
-                    prev_sustain = last_sustain;
                 }
                 let first = originals[0].1.clone();
                 let track_id = p.tracks[ti].id;
@@ -628,16 +641,86 @@ fn snapshot(p: &Project, region: Id, notes: &[Id]) -> Vec<Note> {
         .unwrap_or_default()
 }
 
-fn snapshot_controls(p: &Project, region: Id, controls: &[Id]) -> Vec<ControlEvent> {
+fn snapshot_all_controls(p: &Project, region: Id) -> Vec<ControlEvent> {
     p.find_region(region)
-        .map(|(_, r)| {
-            r.controls
-                .iter()
-                .filter(|c| controls.contains(&c.id))
-                .cloned()
-                .collect()
-        })
+        .map(|(_, r)| r.controls.clone())
         .unwrap_or_default()
+}
+
+/// Effective controls within a region's visible bounds, matching playback and
+/// MIDI export (`Project::region_controls`): excludes controls past `r.len` and
+/// excludes non-zero CC 64 presses strictly at `r.len`.
+fn clipped_region_controls(r: &Region) -> Vec<&ControlEvent> {
+    let mut out: Vec<&ControlEvent> = r
+        .controls
+        .iter()
+        .filter(|c| {
+            c.tick <= r.len && !(c.tick == r.len && c.controller == CC_SUSTAIN && c.value > 0)
+        })
+        .collect();
+    out.sort_by_key(|c| c.tick);
+    out
+}
+
+fn needs_boundary_release(
+    r: &Region,
+    last_sustain: u8,
+    next: Option<&Region>,
+    joined_end: u64,
+) -> bool {
+    if last_sustain == 0 {
+        return false;
+    }
+    match next {
+        Some(next_r) => {
+            let next_sets_at_zero = next_r.start == r.end()
+                && clipped_region_controls(next_r)
+                    .iter()
+                    .any(|c| c.tick == 0 && c.controller == CC_SUSTAIN);
+            !next_sets_at_zero
+        }
+        None => r.end() < joined_end,
+    }
+}
+
+/// How many fresh control IDs `Edit::JoinRegions` needs in `new_controls` to
+/// materialize synthetic boundary sustain releases when joining `regions`.
+pub fn join_control_count(p: &Project, regions: &[Id]) -> usize {
+    let mut found: Vec<(usize, usize)> = regions
+        .iter()
+        .filter_map(|id| p.region_index(*id))
+        .collect();
+    if found.len() < 2 || found.iter().any(|(ti, _)| *ti != found[0].0) {
+        return 0;
+    }
+    let ti = found[0].0;
+    found.sort_by_key(|(_, ri)| p.tracks[ti].regions[*ri].start);
+    let ordered: Vec<&Region> = found
+        .iter()
+        .map(|(_, ri)| &p.tracks[ti].regions[*ri])
+        .collect();
+    let end = ordered.iter().map(|r| r.end()).max().unwrap_or(0);
+    let mut count = 0usize;
+    let mut prev_end: Option<u64> = None;
+    let mut prev_sustain = 0u8;
+    for (idx, r) in ordered.iter().enumerate() {
+        let contiguous = prev_end == Some(r.start);
+        let mut last_sustain = if contiguous { prev_sustain } else { 0 };
+        for c in clipped_region_controls(r) {
+            if c.controller == CC_SUSTAIN {
+                last_sustain = c.value;
+            }
+        }
+        let next = ordered.get(idx + 1).copied();
+        if needs_boundary_release(r, last_sustain, next, end) {
+            count += 1;
+            prev_sustain = 0;
+        } else {
+            prev_sustain = last_sustain;
+        }
+        prev_end = Some(r.end());
+    }
+    count
 }
 
 /// How many control IDs `Edit::SplitRegion` needs in `new_controls` when
@@ -1086,6 +1169,7 @@ mod tests {
         assert_eq!(split_song_cc, vec![(240, 127), (960, 127), (1200, 0)]);
         Edit::JoinRegions {
             regions: vec![r, Id(20_000)],
+            new_controls: Vec::new(),
         }
         .apply(&mut p);
         assert_eq!(p.tracks[0].regions.len(), 1);
@@ -1322,5 +1406,206 @@ mod tests {
         assert!(h.is_dirty(), "edit after snapshot is still unsaved");
         h.undo(&mut p);
         assert!(!h.is_dirty(), "undoing back to snapshot is clean");
+    }
+
+    #[test]
+    fn control_edit_undo_preserves_equal_tick_order() {
+        let mut p = project();
+        let r = region(&p, 0);
+        let c1 = p.alloc();
+        let c2 = p.alloc();
+        Edit::AddControls {
+            region: r,
+            controls: vec![
+                ControlEvent {
+                    id: c1,
+                    controller: song::CC_SUSTAIN,
+                    tick: 480,
+                    value: 127,
+                },
+                ControlEvent {
+                    id: c2,
+                    controller: song::CC_SUSTAIN,
+                    tick: 480,
+                    value: 0,
+                },
+            ],
+        }
+        .apply(&mut p);
+        let expected: Vec<(Id, u64, u8)> = vec![(c1, 480, 127), (c2, 480, 0)];
+        for edit in [
+            Edit::DeleteControls {
+                region: r,
+                controls: vec![c1],
+            },
+            Edit::MoveControls {
+                region: r,
+                controls: vec![c1],
+                ticks: 480,
+                value_delta: 0,
+            },
+            Edit::SetControls {
+                region: r,
+                updates: vec![(c1, 960, 64)],
+            },
+        ] {
+            let undo = edit.apply(&mut p);
+            undo.apply(&mut p);
+            let actual: Vec<(Id, u64, u8)> = p.tracks[0].regions[0]
+                .controls
+                .iter()
+                .map(|c| (c.id, c.tick, c.value))
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "undo reversed equal-tick order for {edit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_regions_preserves_repedal_seam_and_materializes_boundary_releases() {
+        // Case 1: contiguous seam with explicit [0, 127] repedal must keep both.
+        let mut p = Project::new("repedal");
+        let tid = p.alloc();
+        let r1 = p.alloc();
+        let r2 = p.alloc();
+        let c1 = p.alloc();
+        let c2 = p.alloc();
+        let c3 = p.alloc();
+        let c4 = p.alloc();
+        p.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: r1,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: c1,
+                        controller: song::CC_SUSTAIN,
+                        tick: 240,
+                        value: 127,
+                    }],
+                },
+                Region {
+                    id: r2,
+                    name: "B".to_string(),
+                    start: 960,
+                    len: 480,
+                    notes: vec![],
+                    controls: vec![
+                        ControlEvent {
+                            id: c2,
+                            controller: song::CC_SUSTAIN,
+                            tick: 0,
+                            value: 0,
+                        },
+                        ControlEvent {
+                            id: c3,
+                            controller: song::CC_SUSTAIN,
+                            tick: 0,
+                            value: 127,
+                        },
+                        ControlEvent {
+                            id: c4,
+                            controller: song::CC_SUSTAIN,
+                            tick: 480,
+                            value: 0,
+                        },
+                    ],
+                },
+            ],
+        });
+        assert_eq!(join_control_count(&p, &[r1, r2]), 0);
+        Edit::JoinRegions {
+            regions: vec![r1, r2],
+            new_controls: vec![],
+        }
+        .apply(&mut p);
+        let joined_cc: Vec<(u64, u8)> = p.tracks[0].regions[0]
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(joined_cc, vec![(240, 127), (960, 0), (960, 127), (1440, 0)]);
+
+        // Case 2: unclosed sustain before a gap + excluded nonzero at source end.
+        let mut p2 = Project::new("gap");
+        let tid = p2.alloc();
+        let a = p2.alloc();
+        let b = p2.alloc();
+        let a1 = p2.alloc();
+        let a_end = p2.alloc();
+        let b1 = p2.alloc();
+        p2.tracks.push(Track {
+            id: tid,
+            name: "Piano".to_string(),
+            color: 0,
+            channel: 0,
+            volume: 1.0,
+            mute: false,
+            solo: false,
+            instrument: None,
+            regions: vec![
+                Region {
+                    id: a,
+                    name: "A".to_string(),
+                    start: 0,
+                    len: 960,
+                    notes: vec![],
+                    controls: vec![
+                        ControlEvent {
+                            id: a1,
+                            controller: song::CC_SUSTAIN,
+                            tick: 240,
+                            value: 127,
+                        },
+                        ControlEvent {
+                            id: a_end,
+                            controller: song::CC_SUSTAIN,
+                            tick: 960, // excluded by region_controls
+                            value: 127,
+                        },
+                    ],
+                },
+                Region {
+                    id: b,
+                    name: "B".to_string(),
+                    start: 1440,
+                    len: 480,
+                    notes: vec![],
+                    controls: vec![ControlEvent {
+                        id: b1,
+                        controller: song::CC_SUSTAIN,
+                        tick: 0,
+                        value: 127,
+                    }],
+                },
+            ],
+        });
+        let needed = join_control_count(&p2, &[a, b]);
+        assert_eq!(needed, 1);
+        let fresh = p2.alloc();
+        Edit::JoinRegions {
+            regions: vec![a, b],
+            new_controls: vec![fresh],
+        }
+        .apply(&mut p2);
+        let gap_cc: Vec<(u64, u8)> = p2.tracks[0].regions[0]
+            .controls
+            .iter()
+            .map(|c| (c.tick, c.value))
+            .collect();
+        assert_eq!(gap_cc, vec![(240, 127), (960, 0), (1440, 127)]);
     }
 }
