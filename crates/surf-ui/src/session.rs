@@ -23,7 +23,7 @@ use surf_midi::{LiveEvent, MidiHub, NoteSink, PortChange};
 use surf_plugin::client::{RenderNote, helper_log_path};
 use surf_plugin::scan::{self as vst_scan, PluginEntry};
 
-use crate::plugin_host::{DoneSignal, HostHandle, HostSender, PluginBackend, VstBackend};
+use crate::plugin_host::{DoneSignal, HostHandle, PluginBackend, VstBackend};
 use crate::rack::{self, Host, Rack, Source};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -77,6 +77,17 @@ struct PendingLoad {
     /// Clear undo history after applying `assign_tracks` if the project was
     /// still clean (used by `SURF_VST` startup loading).
     clear_history_if_clean: bool,
+    /// Signaled when the background load thread finishes touching any parked
+    /// state files and loading (or tearing down an orphaned host).
+    done: DoneSignal,
+}
+
+struct SignalOnDrop(DoneSignal);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        self.0.signal();
+    }
 }
 
 struct PluginLoadDone {
@@ -112,6 +123,7 @@ struct ProjectSaveDone {
     path: PathBuf,
     history_serial: Option<u64>,
     touch_gen: u64,
+    any_editor_open: bool,
     failed: Vec<String>,
     result: anyhow::Result<()>,
 }
@@ -146,8 +158,13 @@ pub struct Session {
     load_tx: Sender<PluginLoadDone>,
     load_rx: Receiver<PluginLoadDone>,
     /// Hosts currently parking state / shutting down on their worker threads,
-    /// so a reload (e.g. Undo) waits for parking to finish before spawning.
-    retiring_hosts: BTreeMap<PathBuf, DoneSignal>,
+    /// keyed by plugin path so a reload (e.g. Undo) or save waits for every
+    /// pending retirement barrier on that path without newer retirements
+    /// clobbering an earlier park in progress.
+    retiring_hosts: BTreeMap<PathBuf, Vec<DoneSignal>>,
+    /// Detached background teardown / stale-load completion signals that must
+    /// finish before `Session::drop` removes temporary parked state files.
+    cleanup_signals: Vec<DoneSignal>,
     /// Parked state temp files created by this session, removed on drop.
     parked_files: HashSet<PathBuf>,
     /// Tracks async plugin loads kicked off by `open_project` so the final
@@ -193,6 +210,9 @@ pub struct Session {
     /// Monotonic counter bumped whenever `plugins_touched` is set, so an async
     /// save that started earlier does not clear a newer touch.
     plugins_touch_gen: u64,
+    /// Whether any plugin editor was observed open while the current async
+    /// save was in flight.
+    editor_open_during_save: bool,
     /// Plugin states from the opened project, used when each plugin's host
     /// first starts.
     project_states: BTreeMap<PathBuf, Vec<u8>>,
@@ -254,6 +274,7 @@ impl Session {
             load_tx,
             load_rx,
             retiring_hosts: BTreeMap::new(),
+            cleanup_signals: Vec::new(),
             parked_files: HashSet::new(),
             pending_open: None,
             pending_host_ops: Vec::new(),
@@ -264,6 +285,7 @@ impl Session {
             rendering: false,
             plugins_touched: false,
             plugins_touch_gen: 0,
+            editor_open_during_save: false,
             pending_transport: None,
             pending_vst: std::env::var_os("SURF_VST").map(PathBuf::from),
             plugin_scan,
@@ -498,6 +520,7 @@ impl Session {
         }
         self.project = project;
         self.save_gen += 1;
+        self.editor_open_during_save = false;
         self.pending_open = None;
         for pending in self.loading_plugins.values_mut() {
             pending.assign_tracks.clear();
@@ -583,7 +606,11 @@ impl Session {
     /// built-in pianos, then send the engine each track's route and gain.
     pub fn sync_instruments(&mut self) {
         let sample_rate = self.audio.sample_rate();
-        self.retiring_hosts.retain(|_, sig| !sig.is_done());
+        self.retiring_hosts.retain(|_, sigs| {
+            sigs.retain(|s| !s.is_done());
+            !sigs.is_empty()
+        });
+        self.cleanup_signals.retain(|s| !s.is_done());
         let wanted: Vec<Source> = self
             .project
             .tracks
@@ -610,7 +637,7 @@ impl Session {
                 let parked = self.parked_state_path(&path);
                 self.parked_files.insert(parked.clone());
                 let done = host.handle.park_and_shutdown_async(parked);
-                self.retiring_hosts.insert(path, done);
+                self.record_retiring(path, done);
             }
             self.rack.sent_cc7.retain(|(s, _), _| *s as usize != slot);
         }
@@ -688,6 +715,28 @@ impl Session {
         }
     }
 
+    fn record_retiring(&mut self, path: PathBuf, done: DoneSignal) {
+        let entry = self.retiring_hosts.entry(path).or_default();
+        entry.retain(|s| !s.is_done());
+        if !done.is_done() {
+            entry.push(done);
+        }
+    }
+
+    fn retiring_signals(&self, path: &Path) -> Vec<DoneSignal> {
+        self.retiring_hosts
+            .get(path)
+            .map(|sigs| sigs.iter().filter(|s| !s.is_done()).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn record_cleanup(&mut self, done: DoneSignal) {
+        self.cleanup_signals.retain(|s| !s.is_done());
+        if !done.is_done() {
+            self.cleanup_signals.push(done);
+        }
+    }
+
     /// Spawn a background plugin host load, restoring the project's state,
     /// parked state (after waiting for any in-flight unload/park of the same
     /// plugin), or saved plugin state.
@@ -707,7 +756,9 @@ impl Session {
         if project_state.is_some() {
             self.parked_files.insert(parked.clone());
         }
-        let wait_for_retire = self.retiring_hosts.get(&path).cloned();
+        let wait_for_retire = self.retiring_signals(&path);
+        let load_done = DoneSignal::new();
+        let load_done_bg = load_done.clone();
 
         let mut assign_tracks = Vec::new();
         if let Some(track) = assign_track {
@@ -719,11 +770,13 @@ impl Session {
                 project_gen,
                 assign_tracks,
                 clear_history_if_clean,
+                done: load_done,
             },
         );
 
         std::thread::spawn(move || {
-            if let Some(done) = wait_for_retire {
+            let _done_guard = SignalOnDrop(load_done_bg);
+            for done in wait_for_retire {
                 done.wait();
             }
             let used_project_state = if let Some(blob) = project_state {
@@ -742,13 +795,18 @@ impl Session {
             let result = backend
                 .load(&path, sample_rate, state.as_deref())
                 .map(HostHandle::spawn);
-            let _ = load_tx.send(PluginLoadDone {
+            if let Err(mpsc::SendError(done)) = load_tx.send(PluginLoadDone {
                 path,
                 project_gen,
                 state_used: state,
                 used_project_state,
                 result,
-            });
+            }) && let Ok((handle, _, _)) = done.result
+            {
+                // Session was dropped while this load was in flight: tear the
+                // orphaned host down before signaling completion.
+                handle.shutdown_async().wait();
+            }
         });
     }
 
@@ -788,14 +846,14 @@ impl Session {
             if done.project_gen != self.project_gen {
                 if let Ok((handle, _, _)) = done.result {
                     let sig = handle.shutdown_async();
-                    self.retiring_hosts.insert(done.path, sig);
+                    self.record_cleanup(sig);
                 }
                 continue;
             }
             let Some(pending) = self.loading_plugins.remove(&done.path) else {
                 if let Ok((handle, _, _)) = done.result {
                     let sig = handle.shutdown_async();
-                    self.retiring_hosts.insert(done.path, sig);
+                    self.record_cleanup(sig);
                 }
                 continue;
             };
@@ -825,19 +883,19 @@ impl Session {
                             .any(|t| t.instrument.as_ref() == Some(&done.path));
                     if !still_wanted {
                         let sig = handle.shutdown_async();
-                        self.retiring_hosts.insert(done.path.clone(), sig);
+                        self.record_cleanup(sig);
                         self.finish_pending_open_for(&done.path, None);
                         continue;
                     }
                     if self.rack.host(&done.path).is_some() {
                         let sig = handle.shutdown_async();
-                        self.retiring_hosts.insert(done.path.clone(), sig);
+                        self.record_cleanup(sig);
                         self.finish_pending_open_for(&done.path, None);
                         continue;
                     }
                     let Some(slot) = self.rack.free_slot() else {
                         let sig = handle.shutdown_async();
-                        self.retiring_hosts.insert(done.path.clone(), sig);
+                        self.record_cleanup(sig);
                         self.status = "Every instrument slot is in use".to_string();
                         self.finish_pending_open_for(&done.path, None);
                         continue;
@@ -1011,7 +1069,7 @@ impl Session {
         let save_gen = self.save_gen;
 
         let mut fallback_states: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
-        let mut parked_fallbacks: Vec<(PathBuf, PathBuf, Option<DoneSignal>)> = Vec::new();
+        let mut parked_fallbacks: Vec<(PathBuf, PathBuf, Vec<DoneSignal>)> = Vec::new();
         let mut seen_fallback = HashSet::new();
         for t in &self.project.tracks {
             if let Some(p) = &t.instrument
@@ -1021,14 +1079,14 @@ impl Session {
                     fallback_states.insert(p.clone(), blob.clone());
                 } else {
                     let parked = self.parked_state_path(p);
-                    let wait = self.retiring_hosts.get(p).filter(|s| !s.is_done()).cloned();
+                    let wait = self.retiring_signals(p);
                     parked_fallbacks.push((p.clone(), parked, wait));
                 }
             }
         }
 
         let needs_async = !self.rack.hosts.is_empty()
-            || parked_fallbacks.iter().any(|(_, _, wait)| wait.is_some());
+            || parked_fallbacks.iter().any(|(_, _, wait)| !wait.is_empty());
 
         if !needs_async {
             let mut plugin_states = fallback_states;
@@ -1058,7 +1116,10 @@ impl Session {
             };
         }
 
-        let hosts: Vec<(PathBuf, String, HostSender, PathBuf)> = self
+        // Enqueue every active host's state capture on the UI thread BEFORE
+        // returning so a subsequent unload queues `ParkAndShutdown` behind the
+        // capture in each host's FIFO worker channel.
+        let hosts: Vec<_> = self
             .rack
             .hosts
             .iter()
@@ -1067,22 +1128,30 @@ impl Session {
                 let tmp = self
                     .parked_state_path(&h.path)
                     .with_extension(format!("save-{n}"));
-                (h.path.clone(), h.name.clone(), h.handle.sender(), tmp)
+                let rx = h.handle.sender().queue_capture_state(tmp);
+                (h.path.clone(), h.name.clone(), rx)
             })
             .collect();
         let project = self.project.clone();
         let (tx, rx) = mpsc::channel();
         self.save_rx = Some(rx);
         self.saving = true;
+        self.editor_open_during_save = self.rack.hosts.iter().any(|h| h.handle.editor_open());
         self.last_save_outcome = None;
         self.status = format!("Saving {}…", path.display());
 
         std::thread::spawn(move || {
             let mut plugin_states = BTreeMap::new();
             let mut failed = Vec::new();
-            for (host_path, name, sender, tmp) in hosts {
-                match sender.capture_state_blocking(tmp) {
-                    Ok(blob) => {
+            let mut any_editor_open = false;
+            for (host_path, name, capture_rx) in hosts {
+                let res = capture_rx
+                    .recv()
+                    .map_err(|_| anyhow::anyhow!("plugin host stopped before capturing state"))
+                    .and_then(|r| r);
+                match res {
+                    Ok((blob, editor_open)) => {
+                        any_editor_open |= editor_open;
                         plugin_states.insert(host_path, blob);
                     }
                     Err(err) => failed.push(format!("{name}: {err:#}")),
@@ -1095,7 +1164,7 @@ impl Session {
             }
             for (p, parked, wait) in parked_fallbacks {
                 if let std::collections::btree_map::Entry::Vacant(e) = plugin_states.entry(p) {
-                    if let Some(sig) = wait {
+                    for sig in wait {
                         sig.wait();
                     }
                     if let Ok(blob) = std::fs::read(&parked) {
@@ -1113,6 +1182,7 @@ impl Session {
                 path,
                 history_serial,
                 touch_gen,
+                any_editor_open,
                 failed,
                 result,
             });
@@ -1127,6 +1197,7 @@ impl Session {
         match rx.try_recv() {
             Ok(done) => {
                 self.saving = false;
+                let editor_open_during_save = std::mem::take(&mut self.editor_open_during_save);
                 if done.save_gen != self.save_gen {
                     return;
                 }
@@ -1138,11 +1209,16 @@ impl Session {
                             let editor_open =
                                 self.rack.hosts.iter().any(|h| h.handle.editor_open());
                             let touched_mid_save = self.plugins_touch_gen != done.touch_gen;
-                            if !touched_mid_save && !editor_open {
+                            let editor_was_open =
+                                editor_open_during_save || done.any_editor_open || editor_open;
+                            let editor_closed_mid_save = editor_was_open && !editor_open;
+                            if !touched_mid_save && !editor_was_open {
                                 self.plugins_touched = false;
                             }
                             self.status = format!("Saved {}", done.path.display());
-                            self.last_save_outcome = if self.history.is_dirty() || touched_mid_save
+                            self.last_save_outcome = if self.history.is_dirty()
+                                || touched_mid_save
+                                || editor_closed_mid_save
                             {
                                 Some(SaveOutcome::SavedWithPendingEdits)
                             } else {
@@ -1170,6 +1246,7 @@ impl Session {
             Err(TryRecvError::Empty) => self.save_rx = Some(rx),
             Err(TryRecvError::Disconnected) => {
                 self.saving = false;
+                self.editor_open_during_save = false;
                 self.status = "Could not save: save thread stopped unexpectedly".to_string();
                 self.last_save_outcome = Some(SaveOutcome::Failed);
             }
@@ -1200,13 +1277,16 @@ impl Session {
         // off the UI thread so opening never blocks.
         self.project_gen += 1;
         self.save_gen += 1;
-        self.loading_plugins.clear();
+        self.editor_open_during_save = false;
+        for (path, pending) in std::mem::take(&mut self.loading_plugins) {
+            self.record_retiring(path, pending.done);
+        }
         self.pending_open = None;
-        for host in self.rack.hosts.drain(..) {
+        for host in std::mem::take(&mut self.rack.hosts) {
             self.audio.set_slot(host.slot, None);
             self.rack.slots[host.slot as usize] = None;
             let sig = host.handle.shutdown_async();
-            self.retiring_hosts.insert(host.path, sig);
+            self.record_retiring(host.path, sig);
         }
         self.rack.sent_cc7.clear();
         self.rack.failed.clear();
@@ -1380,14 +1460,19 @@ impl Session {
 
         struct PluginStemJob {
             name: String,
-            sender: HostSender,
+            rx: Receiver<anyhow::Result<(String, f64, f32)>>,
             stem: PathBuf,
-            notes: Vec<RenderNote>,
-            duration: f64,
-            controls: Vec<(u8, u8, u8)>,
             gain: f32,
         }
 
+        if let Err(err) = std::fs::create_dir_all(&stem_dir) {
+            self.status = format!("WAV render failed: {err:#}");
+            return;
+        }
+
+        // Enqueue every plugin stem render on the UI thread BEFORE returning so
+        // unloading a host mid-export queues `ParkAndShutdown` behind its render
+        // job rather than ahead of it.
         let mut plugin_jobs = Vec::new();
         let mut pianos = Vec::new();
         for (slot, timeline) in by_slot {
@@ -1411,13 +1496,18 @@ impl Session {
                         .filter(|(s, _, _)| *s == slot)
                         .map(|&(_, channel, value)| (channel, 7, value))
                         .collect();
+                    let rx = host.handle.sender().queue_render(
+                        stem.clone(),
+                        notes,
+                        timeline.duration,
+                        sample_rate,
+                        options.tail_secs,
+                        controls,
+                    );
                     plugin_jobs.push(PluginStemJob {
                         name: host.name.clone(),
-                        sender: host.handle.sender(),
+                        rx,
                         stem,
-                        notes,
-                        duration: timeline.duration,
-                        controls,
                         gain: gain_of(slot),
                     });
                 }
@@ -1438,22 +1528,16 @@ impl Session {
         let master = self.volume;
         std::thread::spawn(move || {
             let result = (|| {
-                std::fs::create_dir_all(&stem_dir)?;
                 let mut stems = Vec::new();
                 for job in plugin_jobs {
                     let _ = tx.send(RenderEvent::Status(format!(
                         "Rendering {} in its plugin host…",
                         job.name
                     )));
-                    job.sender
-                        .render_blocking(
-                            job.stem.clone(),
-                            job.notes,
-                            job.duration,
-                            sample_rate,
-                            options.tail_secs,
-                            job.controls,
-                        )
+                    job.rx
+                        .recv()
+                        .map_err(|_| anyhow::anyhow!("plugin host stopped before rendering"))
+                        .and_then(|r| r)
                         .map_err(|err| anyhow::anyhow!("{} render failed: {err:#}", job.name))?;
                     stems.push((job.stem, job.gain));
                 }
@@ -1791,7 +1875,7 @@ impl Session {
                 self.audio.set_slot(host.slot, None);
                 self.rack.slots[host.slot as usize] = None;
                 let sig = host.handle.shutdown_async();
-                self.retiring_hosts.insert(path.clone(), sig);
+                self.record_retiring(path.clone(), sig);
             }
             self.rack.failed.insert(path.clone());
         }
@@ -1936,6 +2020,9 @@ impl Session {
         // even after a save, the project may have changed.
         if self.rack.hosts.iter().any(|h| h.handle.editor_open()) {
             self.plugins_touched = true;
+            if self.saving {
+                self.editor_open_during_save = true;
+            }
         }
         if let Some(path) = self.pending_vst.take()
             && path.exists()
@@ -2019,8 +2106,38 @@ impl Default for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        for path in &self.parked_files {
-            let _ = std::fs::remove_file(path);
+        let mut wait = std::mem::take(&mut self.cleanup_signals);
+        for host in self.rack.hosts.drain(..) {
+            wait.push(host.handle.shutdown_async());
+        }
+        for (_, sigs) in std::mem::take(&mut self.retiring_hosts) {
+            wait.extend(sigs);
+        }
+        for (_, pending) in std::mem::take(&mut self.loading_plugins) {
+            wait.push(pending.done);
+        }
+        wait.retain(|s| !s.is_done());
+
+        let files: Vec<PathBuf> = self.parked_files.drain().collect();
+        if files.is_empty() {
+            return;
+        }
+        if wait.is_empty() {
+            for path in files {
+                let _ = std::fs::remove_file(path);
+            }
+        } else {
+            // Let in-flight host parks and background loads finish writing
+            // before removing their temporary parked state files, without
+            // blocking the UI thread on drop.
+            std::thread::spawn(move || {
+                for sig in wait {
+                    sig.wait();
+                }
+                for path in files {
+                    let _ = std::fs::remove_file(path);
+                }
+            });
         }
     }
 }
@@ -3216,5 +3333,263 @@ mod tests {
             s.status
         );
         assert_eq!(pianos(&s).len(), 2, "crashed track gets a piano slot");
+    }
+
+    struct PerPathBackend {
+        by_path: BTreeMap<PathBuf, Arc<FakePluginControls>>,
+    }
+
+    impl PluginBackend for PerPathBackend {
+        fn load(
+            &self,
+            plugin: &Path,
+            sample_rate: u32,
+            state_path: Option<&Path>,
+        ) -> anyhow::Result<Box<dyn crate::plugin_host::PluginClient>> {
+            let ctrl = self
+                .by_path
+                .get(plugin)
+                .ok_or_else(|| anyhow::anyhow!("no fake backend for {}", plugin.display()))?;
+            FakePluginControls::wait_gate(&ctrl.load_gate);
+            let bytes = state_path.and_then(|p| std::fs::read(p).ok());
+            ctrl.loaded_states.lock().unwrap().push(bytes);
+            ctrl.load_count.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(FakePluginClient {
+                name: plugin_label(plugin),
+                sample_rate,
+                ctrl: Arc::clone(ctrl),
+            }))
+        }
+    }
+
+    /// Review (PR #26): a stale load from an earlier `project_gen` finishing
+    /// while the current project is parking the same plugin path must not
+    /// overwrite the active park barrier in `retiring_hosts`.
+    #[test]
+    fn stale_load_does_not_clobber_active_park_barrier() {
+        let ctrl = FakePluginControls::new(b"gen1-initial");
+        let mut s = two_tracks_with_backend(&ctrl);
+        let plugin = fake_plugin_path("BarrierPlugin");
+
+        // Advance to project_gen 1 via `open_project` so a synthetic gen-0
+        // completion is stale.
+        let empty_path = temp_project("barrier-empty");
+        Document {
+            project: two_tracks().project.clone(),
+            plugin_states: BTreeMap::new(),
+        }
+        .save(&empty_path)
+        .unwrap();
+        s.open_project(&empty_path);
+        std::fs::remove_file(&empty_path).ok();
+
+        s.load_vst_path(plugin.clone());
+        tick_until(&mut s, |s| !s.is_loading_plugins());
+        assert_eq!(s.rack.hosts.len(), 1);
+
+        // Start parking gen-1 with `save_gate` held closed.
+        let save_gate = DoneSignal::new();
+        *ctrl.save_gate.lock().unwrap() = Some(save_gate.clone());
+        *ctrl.state_payload.lock().unwrap() = b"gen1-parked".to_vec();
+        s.unload_vst();
+        assert!(s.rack.hosts.is_empty());
+
+        // Deliver a late gen-0 load completion for the SAME plugin path while
+        // gen-1's park barrier is still active.
+        let (stale_handle, stale_name, stale_inst) =
+            HostHandle::spawn(Box::new(FakePluginClient {
+                name: "BarrierPlugin".to_string(),
+                sample_rate: s.audio.sample_rate(),
+                ctrl: Arc::clone(&ctrl),
+            }));
+        let _ = s.load_tx.send(PluginLoadDone {
+            path: plugin.clone(),
+            project_gen: 0,
+            state_used: None,
+            used_project_state: false,
+            result: Ok((stale_handle, stale_name, stale_inst)),
+        });
+        s.tick();
+
+        // Undo immediately starts reloading `plugin`; it must still wait for
+        // `save_gate` to write "gen1-parked" before loading.
+        s.undo();
+        assert!(s.is_loading_plugin(&plugin));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            s.is_loading_plugin(&plugin),
+            "reload must stay blocked behind the active park barrier"
+        );
+
+        save_gate.signal();
+        tick_until(&mut s, |s| !s.is_loading_plugins());
+        let states = ctrl.loaded_states.lock().unwrap();
+        assert_eq!(states.last(), Some(&Some(b"gen1-parked".to_vec())));
+    }
+
+    /// Review (PR #26): dropping `Session` (and its `HostHandle`s) never blocks
+    /// the UI thread on an in-flight render or park, and temp parked files are
+    /// reaped once background parking completes.
+    #[test]
+    fn drop_session_is_non_blocking_and_reaps_parked_files_after_park() {
+        let ctrl = FakePluginControls::new(b"park-on-drop");
+        let mut s = two_tracks_with_backend(&ctrl);
+        let plugin = fake_plugin_path("DropReap");
+
+        s.load_vst_path(plugin.clone());
+        tick_until(&mut s, |s| !s.is_loading_plugins());
+
+        let parked = s.parked_state_path(&plugin);
+        let save_gate = DoneSignal::new();
+        *ctrl.save_gate.lock().unwrap() = Some(save_gate.clone());
+        s.unload_vst();
+
+        // Dropping `Session` while parking is still blocked must return
+        // immediately rather than joining the host worker thread.
+        let t0 = Instant::now();
+        drop(s);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(250),
+            "Session::drop blocked for {:?}",
+            t0.elapsed()
+        );
+
+        // Once the blocked park finishes writing, the background reaper must
+        // remove the parked temp file so nothing leaks.
+        save_gate.signal();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while parked.exists() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !parked.exists(),
+            "parked file {} was not cleaned up after delayed park",
+            parked.display()
+        );
+    }
+
+    /// Review (PR #26): `save_project_to` and `export_wav_to` enqueue every
+    /// host's work on the UI thread immediately, so unloading a second host
+    /// while the first is still busy cannot preempt the second host's capture
+    /// or render with `ParkAndShutdown`.
+    #[test]
+    fn unloading_second_host_mid_save_and_export_does_not_preempt_its_work() {
+        let ctrl_a = FakePluginControls::new(b"state-a");
+        let ctrl_b = FakePluginControls::new(b"state-b");
+        let plugin_a = fake_plugin_path("HostA");
+        let plugin_b = fake_plugin_path("HostB");
+        let backend = Arc::new(PerPathBackend {
+            by_path: [
+                (plugin_a.clone(), Arc::clone(&ctrl_a)),
+                (plugin_b.clone(), Arc::clone(&ctrl_b)),
+            ]
+            .into(),
+        });
+        let mut s = Session::with_plugin_backend(backend);
+        let mut song = Song::demo();
+        for n in song.notes.iter_mut().filter(|n| n.key < 55) {
+            n.channel = 1;
+        }
+        s.set_project(Project::from_song(&song));
+        let t0 = s.project.tracks[0].id;
+        let t1 = s.project.tracks[1].id;
+
+        s.set_input_track(Some(t0));
+        s.load_vst_path(plugin_a.clone());
+        tick_until(&mut s, |s| !s.is_loading_plugins());
+        s.set_input_track(Some(t1));
+        s.load_vst_path(plugin_b.clone());
+        tick_until(&mut s, |s| !s.is_loading_plugins());
+        tick_until(&mut s, |s| s.pending_host_ops.is_empty());
+        ctrl_a.editor_open.store(false, Ordering::Release);
+        ctrl_b.editor_open.store(false, Ordering::Release);
+        tick_until(&mut s, |s| {
+            s.rack.hosts.iter().all(|h| !h.handle.editor_open())
+        });
+
+        // 1. Async save: block HostA, start save, immediately unload HostB.
+        let save_gate_a = DoneSignal::new();
+        *ctrl_a.save_gate.lock().unwrap() = Some(save_gate_a.clone());
+        let save_path = temp_project("two-host-fifo-save");
+        assert_eq!(s.save_project_to(save_path.clone()), Saved::Pending);
+        s.set_instrument(t1, None);
+        save_gate_a.signal();
+        tick_until(&mut s, |s| !s.is_saving());
+        assert_eq!(
+            s.take_save_outcome(),
+            Some(SaveOutcome::SavedWithPendingEdits)
+        );
+        let doc = Document::load(&save_path).unwrap();
+        assert_eq!(
+            doc.plugin_states.get(&plugin_a).map(Vec::as_slice),
+            Some(b"state-a".as_slice())
+        );
+        assert_eq!(
+            doc.plugin_states.get(&plugin_b).map(Vec::as_slice),
+            Some(b"state-b".as_slice())
+        );
+        std::fs::remove_file(&save_path).ok();
+
+        // Reload HostB via Undo, then test WAV export with the same pattern.
+        s.undo();
+        tick_until(&mut s, |s| !s.is_loading_plugins());
+        assert_eq!(s.rack.hosts.len(), 2);
+
+        let render_gate_a = DoneSignal::new();
+        *ctrl_a.render_gate.lock().unwrap() = Some(render_gate_a.clone());
+        let wav_path = std::env::temp_dir().join(format!(
+            "surf-two-host-fifo-render-{}-{}.wav",
+            std::process::id(),
+            s.session_id
+        ));
+        s.export_wav_to(wav_path.clone());
+        assert!(s.rendering);
+        s.set_instrument(t1, None);
+        render_gate_a.signal();
+        tick_until(&mut s, |s| !s.rendering);
+        assert!(s.status.starts_with("WAV ready"), "status: {}", s.status);
+        assert_eq!(ctrl_a.render_count.load(Ordering::Relaxed), 1);
+        assert_eq!(ctrl_b.render_count.load(Ordering::Relaxed), 1);
+        std::fs::remove_file(&wav_path).ok();
+    }
+
+    /// Review (PR #26): if a plugin editor is open while an async save is in
+    /// flight and then closed before the save finishes, the project must stay
+    /// dirty and report `SavedWithPendingEdits` rather than clearing
+    /// `plugins_touched`.
+    #[test]
+    fn closing_open_editor_mid_save_keeps_project_dirty() {
+        let ctrl = FakePluginControls::new(b"editor-state");
+        let mut s = two_tracks_with_backend(&ctrl);
+        let plugin = fake_plugin_path("EditorMidSave");
+
+        s.load_vst_path(plugin.clone());
+        tick_until(&mut s, |s| !s.is_loading_plugins());
+        tick_until(&mut s, |s| s.pending_host_ops.is_empty());
+        assert!(s.rack.hosts[0].handle.editor_open());
+
+        let save_gate = DoneSignal::new();
+        *ctrl.save_gate.lock().unwrap() = Some(save_gate.clone());
+        let path = temp_project("editor-closed-mid-save");
+        assert_eq!(s.save_project_to(path.clone()), Saved::Pending);
+
+        // User edits in the already-open editor and closes it while the save
+        // is still in flight.
+        ctrl.editor_open.store(false, Ordering::Release);
+        // Let the worker stay blocked on `save_gate`, release it, and wait for
+        // `poll_project_save`: `save_gate` finishes with `editor_open == false`
+        // right after `save_state`, while `editor_open_during_save` was already
+        // recorded as true when the save began.
+        save_gate.signal();
+        tick_until(&mut s, |s| !s.is_saving());
+        assert!(
+            s.is_dirty(),
+            "closing an editor mid-save must not clear plugins_touched"
+        );
+        assert_eq!(
+            s.take_save_outcome(),
+            Some(SaveOutcome::SavedWithPendingEdits)
+        );
+        std::fs::remove_file(&path).ok();
     }
 }

@@ -10,7 +10,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -155,7 +154,7 @@ enum HostJob {
     },
     CaptureState {
         tmp: PathBuf,
-        reply: mpsc::Sender<anyhow::Result<Vec<u8>>>,
+        reply: mpsc::Sender<anyhow::Result<(Vec<u8>, bool)>>,
     },
     Render {
         output: PathBuf,
@@ -198,20 +197,32 @@ impl HostSender {
         }
     }
 
-    /// Capture the plugin's state blob through a temporary file. Must only be
-    /// called from a background thread (never the UI thread).
-    pub fn capture_state_blocking(&self, tmp: PathBuf) -> anyhow::Result<Vec<u8>> {
+    /// Queue a plugin state capture on this host's worker thread immediately
+    /// (non-blocking) and return the receiver for the captured state bytes and
+    /// whether the plugin's editor was open after capture.
+    ///
+    /// Enqueuing on the UI thread guarantees the capture is ordered ahead of
+    /// any subsequent `ParkAndShutdown` / `Shutdown` if the user unloads the
+    /// plugin while the save is still in flight.
+    pub fn queue_capture_state(
+        &self,
+        tmp: PathBuf,
+    ) -> mpsc::Receiver<anyhow::Result<(Vec<u8>, bool)>> {
         let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(HostJob::CaptureState { tmp, reply })
-            .map_err(|_| anyhow!("plugin host worker stopped"))?;
-        rx.recv()
-            .map_err(|_| anyhow!("plugin host worker exited during state save"))?
+        if let Err(mpsc::SendError(HostJob::CaptureState { reply, .. })) =
+            self.tx.send(HostJob::CaptureState { tmp, reply })
+        {
+            let _ = reply.send(Err(anyhow!("plugin host worker stopped")));
+        }
+        rx
     }
 
-    /// Render a plugin stem off-line. Must only be called from a background
-    /// thread (never the UI thread).
-    pub fn render_blocking(
+    /// Queue an offline stem render on this host's worker thread immediately
+    /// (non-blocking) and return the receiver for the render result.
+    ///
+    /// Enqueuing on the UI thread guarantees the render is ordered ahead of any
+    /// subsequent host retirement if the user unloads the plugin mid-export.
+    pub fn queue_render(
         &self,
         output: PathBuf,
         notes: Vec<RenderNote>,
@@ -219,36 +230,33 @@ impl HostSender {
         sample_rate: u32,
         tail_secs: f64,
         controls: Vec<(u8, u8, u8)>,
-    ) -> anyhow::Result<(String, f64, f32)> {
+    ) -> mpsc::Receiver<anyhow::Result<(String, f64, f32)>> {
         let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(HostJob::Render {
-                output,
-                notes,
-                duration,
-                sample_rate,
-                tail_secs,
-                controls,
-                reply,
-            })
-            .map_err(|_| anyhow!("plugin host worker stopped"))?;
-        rx.recv()
-            .map_err(|_| anyhow!("plugin host worker exited during render"))?
+        if let Err(mpsc::SendError(HostJob::Render { reply, .. })) = self.tx.send(HostJob::Render {
+            output,
+            notes,
+            duration,
+            sample_rate,
+            tail_secs,
+            controls,
+            reply,
+        }) {
+            let _ = reply.send(Err(anyhow!("plugin host worker stopped")));
+        }
+        rx
     }
 }
 
 /// Handle to a running plugin host's dedicated worker thread.
 ///
-/// All methods on [`HostHandle`] are non-blocking. Dropping it directly (for
-/// example when [`crate::session::Session`] exits) joins the worker so helper
-/// processes are not leaked; mid-session unloads should call
-/// [`HostHandle::park_and_shutdown_async`] or [`HostHandle::shutdown_async`] so
-/// the UI thread never blocks waiting for `save_state` or helper teardown.
+/// All methods on [`HostHandle`], including [`Drop`], are non-blocking: every
+/// teardown path queues a shutdown job onto the worker thread so the UI thread
+/// never blocks waiting for slow RPCs (such as offline renders or `save_state`)
+/// or helper teardown.
 pub(crate) struct HostHandle {
     tx: Option<mpsc::Sender<HostJob>>,
     alive: Arc<AtomicBool>,
     editor_open: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl HostHandle {
@@ -260,7 +268,7 @@ impl HostHandle {
         let editor_open = Arc::new(AtomicBool::new(false));
         let alive_bg = Arc::clone(&alive);
         let editor_bg = Arc::clone(&editor_open);
-        let worker = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             worker_loop(client, rx, alive_bg, editor_bg);
         });
         (
@@ -268,7 +276,6 @@ impl HostHandle {
                 tx: Some(tx),
                 alive,
                 editor_open,
-                worker: Some(worker),
             },
             name,
             instrument,
@@ -310,8 +317,6 @@ impl HostHandle {
         } else {
             done.signal();
         }
-        // Detach the worker thread so Drop does not join on the UI thread.
-        self.worker.take();
         done
     }
 
@@ -325,7 +330,6 @@ impl HostHandle {
         } else {
             done.signal();
         }
-        self.worker.take();
         done
     }
 }
@@ -336,10 +340,6 @@ impl Drop for HostHandle {
             let _ = tx.send(HostJob::Shutdown {
                 done: DoneSignal::new(),
             });
-            drop(tx);
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
         }
     }
 }
@@ -382,13 +382,16 @@ fn worker_loop(
                         .and_then(|_| Ok(std::fs::read(&tmp)?));
                     let _ = std::fs::remove_file(&tmp);
                     let failed = res.is_err();
-                    if failed && !client.is_alive() {
+                    let open = if failed && !client.is_alive() {
                         alive.store(false, Ordering::Release);
                         editor_open.store(false, Ordering::Release);
+                        false
                     } else {
-                        editor_open.store(client.editor_open(), Ordering::Release);
-                    }
-                    let _ = reply.send(res);
+                        let open = client.editor_open();
+                        editor_open.store(open, Ordering::Release);
+                        open
+                    };
+                    let _ = reply.send(res.map(|bytes| (bytes, open)));
                 }
                 HostJob::Render {
                     output,
