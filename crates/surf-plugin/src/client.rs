@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-pub use crate::protocol::{HelperEvent, HelperRequest, RenderNote};
+pub use crate::protocol::{
+    ALLOW_TEST_PLUGIN_ENV, HelperEvent, HelperRequest, RenderNote, TEST_PLUGIN_EXTENSION,
+};
 use crate::protocol::{Reply, Request, answers};
 use crate::remote::RemoteInstrument;
 use crate::shm::SharedMap;
@@ -48,14 +50,35 @@ impl VstClient {
         sample_rate: u32,
         state_path: Option<&Path>,
     ) -> Result<Self> {
-        let plugin =
-            std::path::absolute(plugin.as_ref()).unwrap_or_else(|_| plugin.as_ref().to_path_buf());
+        Self::load_inner(plugin.as_ref(), sample_rate, state_path, false)
+    }
+
+    /// Spawn the real `surf-vst-host` binary with the opt-in `.surf-test`
+    /// backend enabled on the child process only (without mutating the parent
+    /// process environment). Used by out-of-process E2E tests and
+    /// `surf --self-check`.
+    pub fn load_test(
+        plugin: impl AsRef<Path>,
+        sample_rate: u32,
+        state_path: Option<&Path>,
+    ) -> Result<Self> {
+        Self::load_inner(plugin.as_ref(), sample_rate, state_path, true)
+    }
+
+    fn load_inner(
+        plugin: &Path,
+        sample_rate: u32,
+        state_path: Option<&Path>,
+        allow_test_plugin: bool,
+    ) -> Result<Self> {
+        let plugin = std::path::absolute(plugin).unwrap_or_else(|_| plugin.to_path_buf());
         let helper = helper_path()?;
         let shm_name = crate::shm::make_name();
         let map = Arc::new(SharedMap::create(&shm_name)?);
         map.set_sample_rate(sample_rate);
 
         let mut command = Command::new(&helper);
+        configure_test_plugin_env(&mut command, allow_test_plugin);
         command
             .arg("--shm")
             .arg(&shm_name)
@@ -115,7 +138,14 @@ impl VstClient {
         // Start the helper in the plugin's parent directory (for Kontakt
         // Portable this is `...\Kontakt 8\x64`, next to ktp871.dll).  Doing
         // this at process creation is more reliable than only chdir-ing later.
-        if let Some(search_dir) = plugin_search_dir(&plugin) {
+        // Skip for `.surf-test` fixtures so the helper does not hold a Windows
+        // directory handle on a test's temporary folder.
+        let is_test_fixture = allow_test_plugin
+            && plugin
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(TEST_PLUGIN_EXTENSION));
+        if !is_test_fixture && let Some(search_dir) = plugin_search_dir(&plugin) {
             command.current_dir(search_dir);
         }
         let mut child = command
@@ -223,6 +253,14 @@ impl VstClient {
     /// The shared mapping, for diagnostics (see `examples/ring_backlog.rs`).
     pub fn shared_map(&self) -> Arc<SharedMap> {
         self.map.clone()
+    }
+
+    pub fn ping(&mut self) -> Result<()> {
+        let id = self.request(&HelperRequest::Ping)?;
+        self.wait_event(Duration::from_secs(15), Some(id), |ev| {
+            matches!(ev, HelperEvent::Pong)
+        })?;
+        Ok(())
     }
 
     pub fn open_editor(&mut self) -> Result<()> {
@@ -655,11 +693,24 @@ fn helper_path() -> Result<PathBuf> {
     } else {
         "surf-vst-host"
     };
-    // Normal app: target/debug/surf-vst-host.exe. Examples live one directory
-    // deeper (target/debug/examples), so also check the parent.
+    // Normal app: target/debug/surf-vst-host.exe (or sibling in a packaged
+    // release directory). Examples and classic Cargo tests live one directory
+    // deeper (`target/debug/examples`, `target/debug/deps`), and Cargo's
+    // build-dir layout places test/example binaries under
+    // `target/<profile>/build/<pkg>/<hash>/out/`.
     let mut candidates = vec![dir.join(name)];
     if let Some(parent) = dir.parent() {
         candidates.push(parent.join(name));
+    }
+    if dir.file_name().and_then(|s| s.to_str()) == Some("out") {
+        for ancestor in dir.ancestors().skip(1).take(4) {
+            if ancestor.file_name().and_then(|s| s.to_str()) == Some("build")
+                && let Some(profile_dir) = ancestor.parent()
+            {
+                candidates.push(profile_dir.join(name));
+                break;
+            }
+        }
     }
     for helper in candidates {
         if helper.exists() {
@@ -670,6 +721,14 @@ fn helper_path() -> Result<PathBuf> {
         "VST helper not found next to {} (build it with `cargo build`)",
         exe.display()
     )
+}
+
+fn configure_test_plugin_env(command: &mut Command, allow_test_plugin: bool) {
+    if allow_test_plugin {
+        command.env(ALLOW_TEST_PLUGIN_ENV, "1");
+    } else {
+        command.env_remove(ALLOW_TEST_PLUGIN_ENV);
+    }
 }
 
 fn spawn_reader(stdout: ChildStdout) -> Receiver<(Option<u64>, HelperEvent)> {
@@ -836,5 +895,27 @@ mod tests {
         );
         assert!(!gone.exists(), "a dead helper's directory is cleared");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn production_helper_clears_test_plugin_env() {
+        use super::{ALLOW_TEST_PLUGIN_ENV, configure_test_plugin_env};
+        use std::ffi::OsStr;
+
+        let mut prod = std::process::Command::new("surf-vst-host");
+        configure_test_plugin_env(&mut prod, false);
+        assert!(
+            prod.get_envs()
+                .any(|(k, v)| k == OsStr::new(ALLOW_TEST_PLUGIN_ENV) && v.is_none()),
+            "production spawn must explicitly remove {ALLOW_TEST_PLUGIN_ENV} so it cannot inherit it from the parent"
+        );
+
+        let mut test = std::process::Command::new("surf-vst-host");
+        configure_test_plugin_env(&mut test, true);
+        assert!(
+            test.get_envs()
+                .any(|(k, v)| k == OsStr::new(ALLOW_TEST_PLUGIN_ENV) && v == Some(OsStr::new("1"))),
+            "test spawn must set {ALLOW_TEST_PLUGIN_ENV}=1"
+        );
     }
 }

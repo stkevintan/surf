@@ -16,8 +16,13 @@ surf-audio.workspace = true
 surf-platform.workspace = true
 surf-plugin = { workspace = true, features = ["host"] }
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 vst3-host.workspace = true
+
+[dev-dependencies]
+hound.workspace = true
+surf-ui.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

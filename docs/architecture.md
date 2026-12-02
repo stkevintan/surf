@@ -492,18 +492,17 @@ Each of these comes from a reproduced failure; details are in [troubleshooting.m
 | `SURF_HELPER_LOG` | host log path (default `data_dir()/surf-vst-host.log`) |
 | `SURF_AUDIO_CUSHION` | host ring target depth in frames (128–16384, default 512) |
 | `SURF_STATE_DIR` | override `data_dir()` |
+| `SURF_ALLOW_TEST_PLUGIN` | set to `1` on helpers spawned by `VstClient::load_test` to enable the opt-in `.surf-test` synthetic plugin backend |
 | `SURF_TEST_CLOSE_EDITOR_AFTER_MS` | test only (macOS): the host presses its editor's close button this long after opening; used by `editor_reopen` |
 
 *Target:* persist user settings (last plugin, audio device, window size) in `data_dir()/settings.json`; keep the environment variables as debug overrides.
 
 ### 3.13 Testing
 
-- **Unit tests (current, 27):** run with `cargo test --workspace --lib`. They cover the tempo map, MIDI file round trip, recorded notes → ticks, synth note/release/sustain, non-silent 24-bit stereo WAV, and six scan rules. Also covered:
-  - MIDI message parsing, CoreMIDI packet walking, and a CoreMIDI loopback through a virtual source into `MidiHub` (macOS only, no hardware needed);
-  - shared memory create/open (`surf-platform`), plus the shm rings across two mappings: header, MIDI order, a two-thread audio stream across several wraps, and full-ring rejection;
-  - the JSON wire format of the control protocol.
+- **Unit & state-machine tests:** run with `cargo test --workspace --lib`. They cover the tempo map, MIDI file round trip, recorded notes → ticks, synth note/release/sustain, non-silent 24-bit stereo WAV, plugin scanning, MIDI/CoreMIDI parsing, shared-memory ring semantics, control protocol framing, `Session` async hosting/recovery, and headless GPUI editor tests.
+- **Out-of-process E2E acceptance (`apps/surf-plugin-host/tests/`):** `host_e2e` and `session_e2e` spawn the real `surf-vst-host` binary with the opt-in `.surf-test` backend (`SURF_ALLOW_TEST_PLUGIN=1`), verifying real OS shared memory, stdout-to-stderr isolation, state save/reload and startup `--state`, multi-channel CC 7 offline WAV renders, unprompted editor dismissal, helper crash detection, and `Session` fallback to the built-in piano.
+- **Packaged-binary smoke check (`surf --self-check`):** headless CLI entry point exercised in CI on both standalone debug layouts (`build-test`) and extracted release archives (`release`) across Linux, macOS, and Windows to confirm `surf` finds its sibling `surf-vst-host` and completes a full live/state/render round-trip outside `target/`.
 - **Probes** (`examples/`): load/render/state smoke tests per format (`vst_probe`, `vst_render`, `vst2_probe`, `helper_audio`, `helper_render`) and diagnostics for host failures (`raw_load_probe`, `crash_probe`, `fdpair_probe`, `shm_probe`, `latency_probe`, `glitch_probe`).
-- **Target:** `surf-core` commands get property tests (apply then undo is the identity), and CI runs the suite on Windows, macOS and Linux.
 
 ---
 

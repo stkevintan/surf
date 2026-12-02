@@ -1,9 +1,26 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod self_check;
+
 use gpui::{App, AppContext, Application, Bounds, WindowBounds, WindowOptions, point, px, size};
 use surf::ui::{Assets, SurfApp, fonts, menu};
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!("surf {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--self-check") => {
+            if let Err(err) = self_check::run() {
+                eprintln!("surf self-check failed: {err:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
+
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         fonts::register(cx);
         menu::init(cx);

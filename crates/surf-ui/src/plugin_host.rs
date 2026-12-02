@@ -51,7 +51,23 @@ pub(crate) trait PluginBackend: Send + Sync + 'static {
 }
 
 /// Production backend backed by out-of-process `surf-vst-host` helpers.
-pub(crate) struct VstBackend;
+pub(crate) struct VstBackend {
+    allow_test_plugin: bool,
+}
+
+impl VstBackend {
+    pub(crate) fn production() -> Self {
+        Self {
+            allow_test_plugin: false,
+        }
+    }
+
+    pub(crate) fn with_test_plugins() -> Self {
+        Self {
+            allow_test_plugin: true,
+        }
+    }
+}
 
 impl PluginBackend for VstBackend {
     fn load(
@@ -60,7 +76,11 @@ impl PluginBackend for VstBackend {
         sample_rate: u32,
         state_path: Option<&Path>,
     ) -> anyhow::Result<Box<dyn PluginClient>> {
-        let client = VstClient::load(plugin, sample_rate, state_path)?;
+        let client = if self.allow_test_plugin {
+            VstClient::load_test(plugin, sample_rate, state_path)?
+        } else {
+            VstClient::load(plugin, sample_rate, state_path)?
+        };
         Ok(Box::new(client))
     }
 }

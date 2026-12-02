@@ -6,6 +6,7 @@
 //! travel over stdin/stdout JSON lines.
 
 mod protocol_out;
+mod test_backend;
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -92,6 +93,7 @@ fn init_dpi_awareness() {}
 enum Backend {
     Vst3(VstPlugin),
     Vst2(Vst2Plugin),
+    Test(test_backend::TestPlugin),
 }
 
 /// A panic in the helper can be the last thing the process ever writes: the
@@ -119,6 +121,7 @@ fn install_panic_log() {
 enum EditorWindow {
     Vst3(PluginWindow),
     Vst2(Vst2EditorWindow),
+    Test(test_backend::TestEditorWindow),
 }
 
 /// Balances [`init_com`] on drop.
@@ -144,6 +147,7 @@ impl Backend {
         match self {
             Self::Vst3(v) => &v.name,
             Self::Vst2(v) => &v.name,
+            Self::Test(v) => &v.name,
         }
     }
 
@@ -151,6 +155,7 @@ impl Backend {
         match self {
             Self::Vst3(v) => Box::new(v.instrument()),
             Self::Vst2(v) => Box::new(v.instrument()),
+            Self::Test(v) => v.instrument(),
         }
     }
 
@@ -158,6 +163,7 @@ impl Backend {
         match self {
             Self::Vst3(v) => Ok(EditorWindow::Vst3(v.open_editor()?)),
             Self::Vst2(v) => Ok(EditorWindow::Vst2(v.open_editor()?)),
+            Self::Test(v) => Ok(EditorWindow::Test(v.open_editor()?)),
         }
     }
 
@@ -165,6 +171,7 @@ impl Backend {
         match self {
             Self::Vst3(v) => v.state(),
             Self::Vst2(v) => v.state(),
+            Self::Test(v) => v.state(),
         }
     }
 
@@ -172,6 +179,7 @@ impl Backend {
         match self {
             Self::Vst3(v) => v.load_state(bytes),
             Self::Vst2(v) => v.load_state(bytes),
+            Self::Test(v) => v.load_state(bytes),
         }
     }
 }
@@ -186,15 +194,20 @@ struct Args {
 fn main() -> Result<()> {
     install_panic_log();
     eprintln!("helper: starting");
-    init_dpi_awareness();
-    // Must happen before the plugin is loaded, and must outlive it (see ComGuard).
-    let _com = ComGuard(init_com());
-    #[cfg(target_os = "macos")]
-    appkit::init();
     // Before any plugin is loaded: plugins print to stdout, which must not
     // mix with protocol messages (see protocol_out).
     let mut out = protocol_out::take();
     let args = parse_args()?;
+    let use_test_backend = test_backend::is_enabled(&args.plugin);
+    if !use_test_backend {
+        init_dpi_awareness();
+    }
+    // Must happen before the plugin is loaded, and must outlive it (see ComGuard).
+    let _com = ComGuard(if use_test_backend { false } else { init_com() });
+    #[cfg(target_os = "macos")]
+    if !use_test_backend {
+        appkit::init();
+    }
     eprintln!("helper: opening shared memory {}", args.shm);
     let map = Arc::new(SharedMap::open(&args.shm)?);
     let state = args
@@ -207,7 +220,7 @@ fn main() -> Result<()> {
     // host's DLL search path does not include that folder, so the wrapper
     // crashes with an access violation.  Run the helper from the plugin's
     // parent directory, matching what the standalone launcher does.
-    if let Some(search_dir) = plugin_search_dir(&args.plugin) {
+    if !use_test_backend && let Some(search_dir) = plugin_search_dir(&args.plugin) {
         if let Err(err) = std::env::set_current_dir(search_dir) {
             eprintln!("helper: could not chdir to {}: {err}", search_dir.display());
         } else {
@@ -225,16 +238,27 @@ fn main() -> Result<()> {
     }
 
     eprintln!("helper: loading plugin {}", args.plugin.display());
-    let backend = match format::detect(&args.plugin) {
-        Some(Format::Vst2) => Backend::Vst2(
-            Vst2Plugin::load_with_state(&args.plugin, args.sample_rate, state.as_deref())
-                .context("helper failed to load VST2 plugin")?,
-        ),
-        // VST3 is the default: a `.vst3` path, or anything vst3-host can open.
-        _ => Backend::Vst3(
-            VstPlugin::load_with_state(&args.plugin, args.sample_rate, state.as_deref())
-                .context("helper failed to load VST3 plugin")?,
-        ),
+    let backend = if use_test_backend {
+        Backend::Test(
+            test_backend::TestPlugin::load_with_state(
+                &args.plugin,
+                args.sample_rate,
+                state.as_deref(),
+            )
+            .context("helper failed to load test plugin")?,
+        )
+    } else {
+        match format::detect(&args.plugin) {
+            Some(Format::Vst2) => Backend::Vst2(
+                Vst2Plugin::load_with_state(&args.plugin, args.sample_rate, state.as_deref())
+                    .context("helper failed to load VST2 plugin")?,
+            ),
+            // VST3 is the default: a `.vst3` path, or anything vst3-host can open.
+            _ => Backend::Vst3(
+                VstPlugin::load_with_state(&args.plugin, args.sample_rate, state.as_deref())
+                    .context("helper failed to load VST3 plugin")?,
+            ),
+        }
     };
     eprintln!("helper: plugin loaded: {}", backend.name());
     let name = backend.name().to_string();
@@ -291,9 +315,12 @@ fn main() -> Result<()> {
     let mut editor_opened_at: Option<std::time::Instant> = None;
     let mut running = true;
     while running {
-        pump_messages();
+        if !use_test_backend {
+            pump_messages();
+        }
         #[cfg(target_os = "macos")]
-        if let (Some(after), Some(at)) = (test_close_after, editor_opened_at)
+        if !use_test_backend
+            && let (Some(after), Some(at)) = (test_close_after, editor_opened_at)
             && at.elapsed() >= after
         {
             editor_opened_at = None;
@@ -311,6 +338,7 @@ fn main() -> Result<()> {
                 window.idle();
                 window.closed_by_user()
             }
+            Some(EditorWindow::Test(window)) => window.closed_by_user(),
             None => false,
         };
         if dismissed {
@@ -331,10 +359,12 @@ fn main() -> Result<()> {
                     match backend.open_editor() {
                         Ok(window) => {
                             #[cfg(target_os = "macos")]
-                            appkit::activate();
+                            if !use_test_backend {
+                                appkit::activate();
+                            }
                             editor = Some(window);
                             #[cfg(target_os = "macos")]
-                            {
+                            if !use_test_backend {
                                 editor_opened_at = Some(std::time::Instant::now());
                             }
                             reply(&mut out, id, &HelperEvent::EditorOpened)?;
@@ -380,28 +410,43 @@ fn main() -> Result<()> {
                     tail_secs,
                     controls,
                 } => {
-                    let state = backend.state().ok();
                     let result = match &backend {
-                        Backend::Vst3(_) => render_to_wav(
-                            &args.plugin,
-                            state.as_deref(),
-                            &notes,
-                            duration,
-                            &output,
-                            sample_rate,
-                            tail_secs,
-                            &controls,
-                        ),
-                        Backend::Vst2(_) => render_vst2_to_wav(
-                            &args.plugin,
-                            state.as_deref(),
-                            &notes,
-                            duration,
-                            &output,
-                            sample_rate,
-                            tail_secs,
-                            &controls,
-                        ),
+                        Backend::Vst3(_) => {
+                            let state = backend.state().ok();
+                            render_to_wav(
+                                &args.plugin,
+                                state.as_deref(),
+                                &notes,
+                                duration,
+                                &output,
+                                sample_rate,
+                                tail_secs,
+                                &controls,
+                            )
+                        }
+                        Backend::Vst2(_) => {
+                            let state = backend.state().ok();
+                            render_vst2_to_wav(
+                                &args.plugin,
+                                state.as_deref(),
+                                &notes,
+                                duration,
+                                &output,
+                                sample_rate,
+                                tail_secs,
+                                &controls,
+                            )
+                        }
+                        Backend::Test(plugin) => {
+                            let timeline = timeline_from_notes(&notes, duration);
+                            plugin.render_to_wav(
+                                &timeline,
+                                &output,
+                                sample_rate,
+                                tail_secs,
+                                &controls,
+                            )
+                        }
                     };
                     match result {
                         Ok((path, duration, peak)) => reply(
