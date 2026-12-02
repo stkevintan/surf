@@ -17,10 +17,10 @@ use gpui::{
 
 use surf_core::edit::Edit;
 use surf_core::project::{ControlEvent, Id, Project};
-use surf_core::song::CC_SUSTAIN;
+use surf_core::song::{CC_SUSTAIN, Hand, MAX_VOICE};
 use surf_midi::LiveEvent;
 
-use crate::editing::{self, Focus, RollLane, Snap, Tool};
+use crate::editing::{self, Focus, RollColorMode, RollLane, Snap, Tool};
 use crate::shell::{Drag, SurfApp, on_click};
 use crate::theme::{color, font, radius, size};
 use crate::views::{self, is_black, mix, note_name, tracks, velocity_color, with_alpha};
@@ -51,11 +51,12 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .child(grid(app, cx))
 }
 
-/// Bar above the roll: tool, grid and bottom automation lane.
+/// Bar above the roll: tool, grid, bottom automation lane, and note color mode.
 pub fn bar(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let tool = app.ui.edit.roll_tool;
     let grid = app.ui.edit.roll_snap;
     let lane = app.ui.edit.roll_lane;
+    let color_mode = app.ui.edit.roll_color;
     div()
         .flex()
         .flex_row()
@@ -93,6 +94,16 @@ pub fn bar(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 },
             )
         })))
+        .child(label("Color"))
+        .child(segmented().children(RollColorMode::ALL.iter().map(|m| {
+            let m = *m;
+            on_click(
+                segment(m.label(), color_mode == m)
+                    .id(SharedString::from(format!("rc-{}", m.label()))),
+                cx,
+                move |a| a.ui.edit.roll_color = m,
+            )
+        })))
 }
 
 fn local_inspector(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
@@ -102,23 +113,48 @@ fn local_inspector(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement
     let (tc, name) = region
         .map(|(t, r)| (views::track_color(t), format!("{} · {}", t.name, r.name)))
         .unwrap_or((color::TEXT_DISABLED, "No region".to_string()));
-    let selected: Vec<u8> = region
+    let selected_notes: Vec<(u8, Option<Hand>, u8)> = region
         .map(|(_, r)| {
             r.notes
                 .iter()
                 .filter(|n| e.notes.contains(&n.id))
-                .map(|n| n.velocity)
+                .map(|n| (n.velocity, n.hand, n.voice))
                 .collect()
         })
         .unwrap_or_default();
-    let velocity = match selected.len() {
+    let velocity = match selected_notes.len() {
         0 => "–".to_string(),
-        1 => selected[0].to_string(),
+        1 => selected_notes[0].0.to_string(),
         n => format!(
             "{} avg",
-            selected.iter().map(|v| *v as u32).sum::<u32>() / n as u32
+            selected_notes.iter().map(|v| v.0 as u32).sum::<u32>() / n as u32
         ),
     };
+    let active_hand: Option<Option<Hand>> = if selected_notes.is_empty() {
+        None
+    } else {
+        let first = selected_notes[0].1;
+        selected_notes.iter().all(|n| n.1 == first).then_some(first)
+    };
+    let hand_caption = match (selected_notes.is_empty(), active_hand) {
+        (true, _) => "Hand –".to_string(),
+        (false, Some(Some(h))) => format!("Hand · {}", h.label()),
+        (false, Some(None)) => "Hand · Auto".to_string(),
+        (false, None) => "Hand · Mixed".to_string(),
+    };
+    let active_voice: Option<u8> = if selected_notes.is_empty() {
+        None
+    } else {
+        let first = selected_notes[0].2;
+        selected_notes.iter().all(|n| n.2 == first).then_some(first)
+    };
+    let voice_caption = match (selected_notes.is_empty(), active_voice) {
+        (true, _) => "Voice –".to_string(),
+        (false, Some(0)) => "Voice · None".to_string(),
+        (false, Some(v)) => format!("Voice · V{v}"),
+        (false, None) => "Voice · Mixed".to_string(),
+    };
+    let split_name = note_name(e.hand_split_key);
     let selected_sustain: Vec<u8> = region
         .map(|(_, r)| {
             r.controls
@@ -146,6 +182,7 @@ fn local_inspector(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement
     let grid = e.quantize;
 
     div()
+        .id("roll-inspector")
         .flex()
         .flex_col()
         .flex_none()
@@ -155,6 +192,7 @@ fn local_inspector(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement
         .bg(color::PANEL)
         .border_r_1()
         .border_color(color::LINE)
+        .overflow_y_scroll()
         .child(
             div()
                 .flex()
@@ -226,6 +264,54 @@ fn local_inspector(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement
                     .child(sustain_preset(cx, "Half", 64))
                     .child(sustain_preset(cx, "On", 127)),
             ),
+        )
+        .child(
+            caption(hand_caption)
+                .child(
+                    segmented().children(
+                        [
+                            ("Auto", None, "roll-hand-auto"),
+                            ("LH", Some(Hand::Left), "roll-hand-lh"),
+                            ("RH", Some(Hand::Right), "roll-hand-rh"),
+                        ]
+                        .into_iter()
+                        .map(|(text, value, id)| {
+                            on_click(
+                                segment(text, active_hand == Some(value)).id(id).flex_1(),
+                                cx,
+                                move |a| editing::set_note_hand(&mut a.session, &a.ui.edit, value),
+                            )
+                        }),
+                    ),
+                )
+                .child(on_click(
+                    button(format!("Split at {split_name}")).id("roll-split-hand"),
+                    cx,
+                    |a| {
+                        editing::split_notes_by_hand(
+                            &mut a.session,
+                            &a.ui.edit,
+                            surf_core::song::DEFAULT_HAND_SPLIT_KEY,
+                        )
+                    },
+                )),
+        )
+        .child(
+            caption(voice_caption).child(segmented().children((0..=MAX_VOICE).map(|v| {
+                let text = if v == 0 {
+                    "–".to_string()
+                } else {
+                    v.to_string()
+                };
+                on_click(
+                    segment(text, active_voice == Some(v))
+                        .px(px(6.0))
+                        .id(SharedString::from(format!("roll-v{v}")))
+                        .flex_1(),
+                    cx,
+                    move |a| editing::set_note_voice(&mut a.session, &a.ui.edit, v),
+                )
+            }))),
         )
         .child(
             caption("Scale Quantize · planned")
@@ -473,10 +559,12 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let active = s.active_keys();
     let region = e
         .edit_region(p)
-        .map(|(t, r)| (views::track_color(t), r.clone()));
+        .map(|(t, r)| (views::track_color(t), t.hand, r.clone()));
     let selected = e.notes.clone();
     let selected_controls = e.controls.clone();
     let roll_lane = e.roll_lane;
+    let roll_color = e.roll_color;
+    let split_key = e.hand_split_key;
     let marquee = app
         .ui
         .marquee
@@ -499,7 +587,7 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         let grid_h = h - ruler - vel_h;
         let gx = o.x + px(keys_w);
         let gy = o.y + px(ruler);
-        let region_start = region.as_ref().map_or(0, |(_, r)| r.start);
+        let region_start = region.as_ref().map_or(0, |(_, _, r)| r.start);
         let x_abs = |tick: f32| gx + px(tick * tick_w - scroll_x);
         let x_of = |rt: u64| x_abs((region_start + rt) as f32);
         let y_of = |key: u8| gy + px((top_key as f32 - key as f32) * row);
@@ -531,9 +619,15 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                         color::GRID_OCTAVE,
                     ));
                 }
+                if roll_color == RollColorMode::Hand && key == split_key {
+                    window.paint_quad(fill(
+                        Bounds::new(point(gx, y + px(row - 1.5)), gsize(px(w), px(1.5))),
+                        with_alpha(color::ACCENT_FG, 0.5),
+                    ));
+                }
             }
             // Outside the region
-            if let Some((_, r)) = &region {
+            if let Some((_, _, r)) = &region {
                 let a = x_abs(r.start as f32);
                 let b = x_abs(r.end() as f32);
                 if a > gx {
@@ -567,7 +661,7 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 ));
             }
             // Notes
-            if let Some((_, r)) = &region {
+            if let Some((_, track_hand, r)) = &region {
                 for n in &r.notes {
                     let x = x_of(n.start);
                     let y = y_of(n.key);
@@ -575,7 +669,17 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                     if y < gy - px(row) || y > gy + px(grid_h) {
                         continue;
                     }
-                    let c = velocity_color(n.velocity);
+                    let c = match roll_color {
+                        RollColorMode::Velocity => velocity_color(n.velocity),
+                        RollColorMode::Hand => {
+                            let base = views::hand_color(
+                                n.effective_hand(*track_hand)
+                                    .unwrap_or_else(|| Hand::for_key_at(n.key, split_key)),
+                            );
+                            let v = (n.velocity.clamp(1, 127) as f32) / 127.0;
+                            mix(mix(base, BLACK, 0.35), base, v)
+                        }
+                    };
                     let sel = selected.contains(&n.id);
                     let out = n.start >= r.len;
                     let sounding = playhead >= (r.start + n.start) as f32
@@ -614,18 +718,44 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                         ),
                         with_alpha(BLACK, 0.35),
                     ));
-                    if nw > 30.0 && row >= 11.0 {
-                        tracks::text(
-                            window,
-                            cx,
-                            &note_name(n.key),
-                            x + px(4.0),
-                            y + px(0.5),
-                            8.5,
-                            with_alpha(BLACK, 0.7),
-                            font::MONO,
-                            false,
-                        );
+                    if row >= 11.0 {
+                        if nw > 48.0 && n.voice > 0 {
+                            tracks::text(
+                                window,
+                                cx,
+                                &format!("{} V{}", note_name(n.key), n.voice),
+                                x + px(4.0),
+                                y + px(0.5),
+                                8.5,
+                                with_alpha(BLACK, 0.75),
+                                font::MONO,
+                                false,
+                            );
+                        } else if nw > 30.0 {
+                            tracks::text(
+                                window,
+                                cx,
+                                &note_name(n.key),
+                                x + px(4.0),
+                                y + px(0.5),
+                                8.5,
+                                with_alpha(BLACK, 0.7),
+                                font::MONO,
+                                false,
+                            );
+                        } else if nw > 18.0 && n.voice > 0 {
+                            tracks::text(
+                                window,
+                                cx,
+                                &format!("V{}", n.voice),
+                                x + px(3.0),
+                                y + px(0.5),
+                                8.0,
+                                with_alpha(BLACK, 0.75),
+                                font::MONO,
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -679,7 +809,7 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                                 color::GRID_SUB,
                             ));
                         }
-                        if let Some((_, r)) = &region {
+                        if let Some((_, _, r)) = &region {
                             for n in &r.notes {
                                 let x = x_of(n.start);
                                 let stem = (vel_h - 12.0) * n.velocity as f32 / 127.0;
@@ -719,7 +849,7 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                                 line_color,
                             ));
                         }
-                        if let Some((_, r)) = &region {
+                        if let Some((_, _, r)) = &region {
                             let mut events: Vec<_> = r
                                 .controls
                                 .iter()
@@ -898,7 +1028,7 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                     None,
                     scroll_x,
                 );
-                if let Some((tc, r)) = &region {
+                if let Some((tc, _, r)) = &region {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(x_abs(r.start as f32), o.y + px(ruler - 3.0)),
@@ -913,7 +1043,7 @@ fn grid(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
             Bounds::new(point(o.x, o.y), gsize(px(keys_w), px(ruler))),
             color::CHROME,
         ));
-        if let Some((tc, _)) = &region {
+        if let Some((tc, _, _)) = &region {
             window.paint_quad(fill(
                 Bounds::new(point(o.x + px(6.0), o.y + px(8.0)), gsize(px(8.0), px(8.0))),
                 *tc,

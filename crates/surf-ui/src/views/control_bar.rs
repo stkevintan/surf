@@ -192,10 +192,12 @@ fn planned(
 /// The LCD: bar/beat/division/tick, time, tempo, signature and key.
 fn lcd(app: &SurfApp) -> impl IntoElement {
     let s = &app.session;
+    let p = &s.project;
     let pos = s.position();
-    let bpm = s.bpm().max(1.0);
+    let bpm = p.bpm_at_sec(pos).max(1.0);
     let (num, den) = s.time_signature();
-    let beats = pos * bpm / 60.0;
+    let tpb = p.ticks_per_beat() as f64;
+    let beats = (p.sec_to_tick_f64(pos) / tpb).max(0.0);
     let per_bar = num.max(1) as f64;
     let bar = (beats / per_bar).floor() as u64 + 1;
     let beat = (beats % per_bar).floor() as u64 + 1;
@@ -221,7 +223,7 @@ fn lcd(app: &SurfApp) -> impl IntoElement {
             "Bar · Beat · Div · Tick",
         ))
         .child(cell(format!("{h:02}:{m:02}:{secs:06.3}"), false, "Time"))
-        .child(cell(format!("{bpm:.0}"), true, "Tempo"))
+        .child(cell(crate::views::bpm_label(bpm), true, "Tempo"))
         .child(cell(format!("{num}/{den}"), false, "Signature"))
 }
 

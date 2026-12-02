@@ -14,8 +14,13 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::song::{
-    self, CC_SUSTAIN, ControlChange, Song, Tempo, TimedControl, TimedNote, Timeline,
+    self, CC_SUSTAIN, ControlChange, Hand, MAX_VOICE, Song, Tempo, TimedControl, TimedNote,
+    Timeline, normalize_tempos,
 };
+
+fn is_zero(v: &u8) -> bool {
+    *v == 0
+}
 
 /// Stable identity of a track, region, note or control event within a project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -30,11 +35,28 @@ pub struct Note {
     /// Ticks from the region start.
     pub start: u64,
     pub len: u64,
+    /// Optional piano hand override (`None` inherits the track's [`Track::hand`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<Hand>,
+    /// Polyphonic voice (`0` = unassigned, `1..=4` = Voice 1..4).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub voice: u8,
 }
 
 impl Note {
     pub fn end(&self) -> u64 {
         self.start + self.len
+    }
+
+    /// Resolve this note's effective hand given its track's default hand.
+    pub fn effective_hand(&self, track_hand: Option<Hand>) -> Option<Hand> {
+        self.hand.or(track_hand)
+    }
+
+    /// Resolve a concrete hand (`Left`/`Right`), falling back to Middle-C split.
+    pub fn resolved_hand(&self, track_hand: Option<Hand>) -> Hand {
+        self.effective_hand(track_hand)
+            .unwrap_or_else(|| Hand::for_key(self.key))
     }
 }
 
@@ -108,6 +130,9 @@ pub struct Track {
     /// are told apart by [`Track::channel`].
     #[serde(default)]
     pub instrument: Option<PathBuf>,
+    /// Optional default piano hand for notes on this track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<Hand>,
     pub regions: Vec<Region>,
 }
 
@@ -132,10 +157,7 @@ impl Project {
         Self {
             name: name.into(),
             ppq: song::DEFAULT_PPQ,
-            tempos: vec![Tempo {
-                tick: 0,
-                bpm: 120.0,
-            }],
+            tempos: vec![Tempo::step(0, 120.0)],
             time_signature: (4, 4),
             tracks: Vec::new(),
             next_id: 1,
@@ -155,6 +177,7 @@ impl Project {
             solo: false,
             volume: 1.0,
             instrument: None,
+            hand: None,
             regions: Vec::new(),
         });
         p
@@ -176,6 +199,7 @@ impl Project {
                     n.key = n.key.min(127);
                     n.velocity = n.velocity.clamp(1, 127);
                     n.len = n.len.max(1);
+                    n.voice = n.voice.min(MAX_VOICE);
                 }
                 r.sort_notes();
                 for c in &mut r.controls {
@@ -188,14 +212,7 @@ impl Project {
             t.regions.sort_by_key(|r| r.start);
         }
         self.next_id = self.next_id.max(max + 1);
-        // Tempo conversion walks the map in order; a hand-edited file may not be.
-        self.tempos.sort_by_key(|t| t.tick);
-        if self.tempos.is_empty() {
-            self.tempos.push(Tempo {
-                tick: 0,
-                bpm: 120.0,
-            });
-        }
+        normalize_tempos(&mut self.tempos);
         self.ppq = self.ppq.max(1);
     }
 
@@ -222,6 +239,7 @@ impl Project {
         let mut p = Project::new(song.name.clone());
         p.ppq = song.ppq;
         p.tempos = song.tempos.clone();
+        normalize_tempos(&mut p.tempos);
         p.time_signature = song.time_signature;
         let bar = p.ticks_per_bar().max(1);
         // Non-zero CC 64 events strictly at `r.len` are clipped out by
@@ -260,6 +278,8 @@ impl Project {
                     velocity: n.velocity,
                     start: n.start_tick,
                     len: n.duration_ticks.max(1),
+                    hand: None,
+                    voice: 0,
                 })
                 .collect();
             let controls = controls
@@ -296,6 +316,7 @@ impl Project {
                 solo: false,
                 volume: 1.0,
                 instrument: None,
+                hand: None,
                 regions: vec![region],
             });
         }
@@ -411,6 +432,8 @@ impl Project {
                             channel: t.channel,
                             track: i as u16,
                             track_id: t.id.0,
+                            hand: n.effective_hand(t.hand),
+                            voice: n.voice,
                             start: tempo.tick_to_sec(start),
                             end: tempo.tick_to_sec(end),
                         },
@@ -461,6 +484,18 @@ impl Project {
 
     pub fn sec_to_tick(&self, sec: f64) -> u64 {
         self.to_song_tempo().sec_to_tick(sec)
+    }
+
+    pub fn sec_to_tick_f64(&self, sec: f64) -> f64 {
+        self.to_song_tempo().sec_to_tick_f64(sec)
+    }
+
+    pub fn bpm_at_tick(&self, tick: u64) -> f64 {
+        self.to_song_tempo().bpm_at_tick(tick)
+    }
+
+    pub fn bpm_at_sec(&self, sec: f64) -> f64 {
+        self.to_song_tempo().bpm_at_sec(sec)
     }
 
     fn to_song_tempo(&self) -> Song {
@@ -616,16 +651,7 @@ mod tests {
     #[test]
     fn repair_sorts_an_out_of_order_tempo_map() {
         let mut p = Project::empty();
-        p.tempos = vec![
-            Tempo {
-                tick: 1920,
-                bpm: 60.0,
-            },
-            Tempo {
-                tick: 0,
-                bpm: 120.0,
-            },
-        ];
+        p.tempos = vec![Tempo::step(1920, 60.0), Tempo::step(0, 120.0)];
         // Before repair: must not panic. Past both entries, the second (tick 0)
         // came after 1920 and the subtraction underflowed in debug builds.
         let _ = p.tick_to_sec(3000);
@@ -995,6 +1021,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![
                 Region {
                     id: r1,

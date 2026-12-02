@@ -538,6 +538,8 @@ impl Session {
                 velocity: r.velocity,
                 start,
                 len: end.saturating_sub(start).max(1),
+                hand: None,
+                voice: 0,
             });
         }
         let mut controls: Vec<ControlEvent> = take
@@ -2917,6 +2919,7 @@ impl Session {
     pub fn seek(&mut self, secs: f64) {
         let target = secs.clamp(0.0, self.timeline.duration.max(0.0));
         self.audio.seek(target);
+        self.engine.position = target;
     }
 
     pub fn set_volume(&mut self, volume: f32) {
@@ -3919,6 +3922,8 @@ mod tests {
                         track_id: 0,
                         start: n.start,
                         end: n.end,
+                        hand: None,
+                        voice: 0,
                     })
                     .collect(),
                 controls: timed_controls
@@ -4966,6 +4971,8 @@ mod tests {
                     velocity: 100,
                     start: 0,
                     len: 96, // 0.1 s
+                    hand: None,
+                    voice: 0,
                 }],
                 controls,
             });
@@ -5099,6 +5106,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![],
         });
         s.set_project(p);
@@ -5194,6 +5202,7 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            hand: None,
             regions: vec![surf_core::project::Region {
                 id: rid,
                 name: "R".to_string(),
@@ -5205,6 +5214,8 @@ mod tests {
                     velocity: 100,
                     start: 0,
                     len: 96, // 0.1 s at 120 BPM
+                    hand: None,
+                    voice: 0,
                 }],
                 controls: vec![
                     surf_core::project::ControlEvent {
@@ -5399,6 +5410,7 @@ mod tests {
                 mute: false,
                 solo: false,
                 instrument: None,
+                hand: None,
                 regions: vec![surf_core::project::Region {
                     id: rid,
                     name: "Take".to_string(),
@@ -5410,6 +5422,8 @@ mod tests {
                         velocity: 110,
                         start: 0,
                         len: 96, // 0.1 s at 120 BPM
+                        hand: None,
+                        voice: 0,
                     }],
                     controls: vec![
                         surf_core::project::ControlEvent {

@@ -12,7 +12,9 @@ use anyhow::{Context, Result, bail};
 use surf_audio::Instrument;
 use surf_audio::render::{RenderOptions, render_with_instrument};
 use surf_audio::soundfont::{SoundFontBank, synthetic_test_sf2};
-use surf_core::song::{CC_SUSTAIN, TimedControl, TimedNote, Timeline};
+use surf_core::document::Document;
+use surf_core::project::{Note, Project, Region, Track};
+use surf_core::song::{CC_SUSTAIN, Hand, Tempo, TempoCurve, TimedControl, TimedNote, Timeline};
 use surf_plugin::client::{RenderNote, TEST_PLUGIN_EXTENSION, VstClient};
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -148,9 +150,11 @@ pub fn run() -> Result<()> {
 
     let (sf_live_peak, sf_render_peak) =
         verify_soundfont_engine(dir.path()).context("SoundFont 2 self-check failed")?;
+    let tempo_err_ms = verify_hands_and_tempo_curves(dir.path())
+        .context("hands & tempo curves self-check failed")?;
 
     println!(
-        "surf self-check passed (live_peak={live_peak:.3}, render_peak={render_peak:.3}, sf_peak={sf_live_peak:.3}, sf_render={sf_render_peak:.3}, wav={duration:.2}s, state={saved_bytes}B)"
+        "surf self-check passed (live_peak={live_peak:.3}, render_peak={render_peak:.3}, sf_peak={sf_live_peak:.3}, sf_render={sf_render_peak:.3}, tempo_err={tempo_err_ms:.2}ms, wav={duration:.2}s, state={saved_bytes}B)"
     );
     Ok(())
 }
@@ -215,6 +219,8 @@ fn verify_soundfont_engine(dir: &Path) -> Result<(f32, f32)> {
             track_id: 0,
             start: 0.0,
             end: 0.12,
+            hand: None,
+            voice: 0,
         }],
         controls: vec![
             TimedControl {
@@ -269,10 +275,117 @@ fn verify_soundfont_engine(dir: &Path) -> Result<(f32, f32)> {
     Ok((sf_live_peak, report.peak))
 }
 
+fn verify_hands_and_tempo_curves(dir: &Path) -> Result<f64> {
+    let mut project = Project::empty();
+    project.name = "SelfCheck Phase 4C".to_string();
+    project.tempos = vec![Tempo::ramp(0, 60.0), Tempo::step(1920, 120.0)];
+
+    let r_id = project.alloc();
+    let n1_id = project.alloc();
+    let n2_id = project.alloc();
+    let t_id = project.alloc();
+    project.tracks = vec![Track {
+        id: t_id,
+        name: "Grand Piano".to_string(),
+        channel: 0,
+        color: 0,
+        hand: Some(Hand::Right),
+        mute: false,
+        solo: false,
+        volume: 0.85,
+        instrument: Default::default(),
+        regions: vec![Region {
+            id: r_id,
+            name: "Rubato".to_string(),
+            start: 0,
+            len: 2880,
+            notes: vec![
+                Note {
+                    id: n1_id,
+                    key: 48,
+                    velocity: 96,
+                    start: 0,
+                    len: 480,
+                    hand: Some(Hand::Left),
+                    voice: 2,
+                },
+                Note {
+                    id: n2_id,
+                    key: 72,
+                    velocity: 108,
+                    start: 1920,
+                    len: 480,
+                    hand: None,
+                    voice: 1,
+                },
+            ],
+            controls: Vec::new(),
+        }],
+    }];
+
+    // 1. `.surf` v3 round-trip preserves track hand, note hand/voice, and ramp curve.
+    let surf_path = dir.join("phase4c.surf");
+    let doc = Document {
+        project: project.clone(),
+        plugin_states: Default::default(),
+    };
+    doc.save(&surf_path).context("failed to save v3 .surf")?;
+    let loaded = Document::load(&surf_path)
+        .context("failed to reload v3 .surf")?
+        .project;
+    if loaded.tracks[0].hand != Some(Hand::Right) {
+        bail!("track hand did not round-trip");
+    }
+    if loaded.tracks[0].regions[0].notes[0].hand != Some(Hand::Left)
+        || loaded.tracks[0].regions[0].notes[0].voice != 2
+        || loaded.tracks[0].regions[0].notes[1].voice != 1
+    {
+        bail!("note hand/voice did not round-trip");
+    }
+    if loaded.tempos.len() != 2 || loaded.tempos[0].curve != TempoCurve::Ramp {
+        bail!("tempo ramp curve did not round-trip");
+    }
+
+    // 2. Discretized SMF export matches analytic ramp timing within 5 ms.
+    let analytic = loaded.tick_to_sec(1920);
+    let smf_bytes =
+        surf_midi::smf::to_bytes(&loaded.to_song()).context("failed to encode ramp SMF")?;
+    let reloaded_song =
+        surf_midi::smf::from_bytes(&smf_bytes, "phase4c").context("failed to decode ramp SMF")?;
+    let smf_sec = reloaded_song.tick_to_sec(1920);
+    let err_ms = (smf_sec - analytic).abs() * 1000.0;
+    if err_ms > 5.0 {
+        bail!(
+            "SMF ramp discretization drifted by {err_ms:.2} ms (analytic={analytic:.4}s, smf={smf_sec:.4}s)"
+        );
+    }
+
+    // 3. Offline render under the ramp tempo curve produces a valid non-silent WAV.
+    let ramp_wav = dir.join("phase4c-ramp.wav");
+    let mut piano = surf_audio::synth::Synth::new(SAMPLE_RATE as f32);
+    let report = render_with_instrument(
+        &loaded.timeline(),
+        &mut piano,
+        &ramp_wav,
+        &RenderOptions {
+            sample_rate: SAMPLE_RATE,
+            tail_secs: 0.1,
+            gain: 1.0,
+        },
+    )
+    .context("ramp-tempo offline WAV render failed")?;
+    if report.peak < 0.01 {
+        bail!("ramp-tempo offline render produced silence");
+    }
+
+    Ok(err_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        TempDir, sibling_helper_name, verify_sibling_helper_in_dir, verify_soundfont_engine,
+        TempDir, sibling_helper_name, verify_hands_and_tempo_curves, verify_sibling_helper_in_dir,
+        verify_soundfont_engine,
     };
 
     #[test]
@@ -281,6 +394,13 @@ mod tests {
         let (live_peak, render_peak) = verify_soundfont_engine(dir.path()).unwrap();
         assert!(live_peak >= 0.01, "live_peak={live_peak}");
         assert!(render_peak >= 0.01, "render_peak={render_peak}");
+    }
+
+    #[test]
+    fn self_check_verifies_hands_and_tempo_curves() {
+        let dir = TempDir::create().unwrap();
+        let err_ms = verify_hands_and_tempo_curves(dir.path()).unwrap();
+        assert!(err_ms <= 5.0, "err_ms={err_ms}");
     }
 
     #[test]

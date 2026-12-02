@@ -446,6 +446,8 @@ mod tests {
                 track_id: 1,
                 start: 0.0,
                 end: 160.0 / sr, // frame 160
+                hand: None,
+                voice: 0,
             }],
             controls: vec![TimedControl {
                 controller: CC_SUSTAIN,
@@ -519,6 +521,8 @@ mod tests {
                 track_id: 1,
                 start: 0.0,
                 end: 16.0 / sr,
+                hand: None,
+                voice: 0,
             }],
             controls: vec![TimedControl {
                 controller: CC_SUSTAIN,

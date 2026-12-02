@@ -166,7 +166,10 @@ fn event_list(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         format!("{} · {}", t.name, r.name)
     });
     let channel = region.map_or(0, |(t, _)| t.channel);
-    let headers = ["Position", "Status", "Ch", "Num", "Val", "Length"];
+    let track_hand = region.and_then(|(t, _)| t.hand);
+    let headers = [
+        "Position", "Status", "Ch", "Num", "Val", "Hand", "V", "Length",
+    ];
     let rows: Vec<_> = region
         .map(|(_, r)| {
             r.notes
@@ -174,12 +177,24 @@ fn event_list(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 .map(|n| {
                     let id = n.id;
                     let selected = e.notes.contains(&id);
+                    let hand_label = match n.effective_hand(track_hand) {
+                        Some(h) if n.hand.is_some() => h.label().to_string(),
+                        Some(h) => format!("({})", h.label()),
+                        None => "·".to_string(),
+                    };
+                    let voice_label = if n.voice == 0 {
+                        "·".to_string()
+                    } else {
+                        n.voice.to_string()
+                    };
                     let cells = [
                         piano_roll::position_label(p, r.start + n.start),
                         "Note".to_string(),
                         (channel + 1).to_string(),
                         views::note_name(n.key),
                         n.velocity.to_string(),
+                        hand_label,
+                        voice_label,
                         length_label(p, n.len),
                     ];
                     div()

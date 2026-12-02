@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use surf_core::edit::{Edit, TrackField};
 use surf_core::project::{Id, Note, Project, Region, Track};
+use surf_core::song::{DEFAULT_HAND_SPLIT_KEY, Hand, MAX_VOICE, Tempo};
 
 use crate::session::Session;
 
@@ -93,6 +94,25 @@ impl RollLane {
     }
 }
 
+/// How notes are colored in the Piano Roll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RollColorMode {
+    #[default]
+    Velocity,
+    Hand,
+}
+
+impl RollColorMode {
+    pub const ALL: [RollColorMode; 2] = [RollColorMode::Velocity, RollColorMode::Hand];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RollColorMode::Velocity => "Vel",
+            RollColorMode::Hand => "Hand",
+        }
+    }
+}
+
 /// What the user has selected and where they are working.
 pub struct Editing {
     pub focus: Focus,
@@ -104,6 +124,8 @@ pub struct Editing {
     /// Selected control events in the Piano Roll automation lane.
     pub controls: BTreeSet<Id>,
     pub roll_lane: RollLane,
+    pub roll_color: RollColorMode,
+    pub hand_split_key: u8,
     pub tracks_tool: Tool,
     pub roll_tool: Tool,
     pub tracks_snap: Snap,
@@ -137,6 +159,8 @@ impl Default for Editing {
             notes: BTreeSet::new(),
             controls: BTreeSet::new(),
             roll_lane: RollLane::Velocity,
+            roll_color: RollColorMode::Velocity,
+            hand_split_key: DEFAULT_HAND_SPLIT_KEY,
             tracks_tool: Tool::Pointer,
             roll_tool: Tool::Pointer,
             tracks_snap: Snap::Beat,
@@ -654,6 +678,7 @@ pub fn new_track(s: &mut Session, e: &mut Editing) {
             .track
             .and_then(|t| p.track(t))
             .and_then(|t| t.instrument.clone()),
+        hand: None,
         regions: Vec::new(),
     };
     s.apply("New Track", Edit::AddTrack { index, track });
@@ -687,8 +712,72 @@ pub fn set_track(s: &mut Session, track: Id, field: TrackField) {
         TrackField::Volume(_) => "Volume",
         TrackField::Channel(_) => "MIDI Channel",
         TrackField::Instrument(_) => "Change Instrument",
+        TrackField::Hand(_) => "Track Hand",
     };
     s.apply(label, Edit::SetTrack { track, field });
+}
+
+pub fn set_note_hand(s: &mut Session, e: &Editing, hand: Option<Hand>) {
+    let Some(region) = e.edit_region else { return };
+    let ids = e.target_notes(&s.project);
+    if ids.is_empty() {
+        s.status = "Select notes or open a region to assign hand".to_string();
+        return;
+    }
+    let hands = ids.iter().map(|id| (*id, hand)).collect();
+    let label = match hand {
+        Some(Hand::Left) => "Assign Left Hand",
+        Some(Hand::Right) => "Assign Right Hand",
+        None => "Clear Note Hand",
+    };
+    s.apply(label, Edit::SetNoteHand { region, hands });
+}
+
+pub fn split_notes_by_hand(s: &mut Session, e: &Editing, split_key: u8) {
+    let Some(region) = e.edit_region else { return };
+    let ids = e.target_notes(&s.project);
+    let Some((_, r)) = e.edit_region(&s.project) else {
+        return;
+    };
+    let hands: Vec<(Id, Option<Hand>)> = ids
+        .into_iter()
+        .filter_map(|id| {
+            r.note(id)
+                .map(|n| (id, Some(Hand::for_key_at(n.key, split_key))))
+        })
+        .collect();
+    if hands.is_empty() {
+        s.status = "No notes to split by hand".to_string();
+        return;
+    }
+    let count = hands.len();
+    s.apply("Split Hands", Edit::SetNoteHand { region, hands });
+    s.status = format!(
+        "Split {count} note{} at {}",
+        if count == 1 { "" } else { "s" },
+        crate::views::note_name(split_key)
+    );
+}
+
+pub fn set_note_voice(s: &mut Session, e: &Editing, voice: u8) {
+    let Some(region) = e.edit_region else { return };
+    let ids = e.target_notes(&s.project);
+    if ids.is_empty() {
+        s.status = "Select notes or open a region to assign voice".to_string();
+        return;
+    }
+    let voice = voice.min(MAX_VOICE);
+    let voices = ids.iter().map(|id| (*id, voice)).collect();
+    let label = if voice == 0 {
+        "Clear Note Voice"
+    } else {
+        "Assign Note Voice"
+    };
+    s.apply(label, Edit::SetNoteVoice { region, voices });
+}
+
+pub fn set_tempos(s: &mut Session, label: &str, tempos: Vec<Tempo>) {
+    s.apply(label, Edit::SetTempos { tempos });
 }
 
 /// An empty one-bar region at `tick` (snapped to bars) on `track`.
@@ -730,6 +819,8 @@ pub fn create_note(s: &mut Session, e: &mut Editing, start: u64, key: u8, len: u
         velocity: e.new_velocity,
         start,
         len: len.max(1),
+        hand: None,
+        voice: 0,
     };
     s.apply(
         "Create Note",

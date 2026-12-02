@@ -1094,3 +1094,241 @@ fn sustain_drag_off_center_keeps_value_and_slop_reverts(cx: &mut TestAppContext)
         "returning within slop must cancel the drag preview without adding an undo entry"
     );
 }
+
+#[gpui::test]
+fn global_tempo_lane_add_drag_ramp_delete_and_undo(cx: &mut TestAppContext) {
+    use surf_core::song::{MAX_BPM, MIN_BPM, TempoCurve};
+
+    let mut app = app(cx);
+    app.ui.show_global_tracks = true;
+    app.ui.edit.tracks_tool = Tool::Pointer;
+    app.ui.tracks_beat_w = 24.0; // 480 ticks = 24 px, 1920 ticks = 96 px
+
+    let tick_w = app.ui.tracks_beat_w / app.session.project.ticks_per_beat() as f32;
+    let lane_top = TRACKS_ORIGIN.1 + sz::RULER_TRACKS_H;
+    let tempo_y = |bpm: f64| {
+        let pad = 8.0;
+        let inner = (sz::TEMPO_LANE_H - pad * 2.0).max(1.0);
+        let frac = ((bpm - MIN_BPM) / (MAX_BPM - MIN_BPM)).clamp(0.0, 1.0) as f32;
+        lane_top + pad + (1.0 - frac) * inner
+    };
+    let tempo_x = |tick: u64| TRACKS_ORIGIN.0 + tick as f32 * tick_w;
+
+    // 1. Click empty tempo lane at bar 2 (tick 1920) and drag up to ~160 BPM:
+    //    inserts a new point and dragging commits as a single undo step.
+    let p0 = point(px(tempo_x(1920)), px(tempo_y(100.0)));
+    let p1 = point(px(tempo_x(1920)), px(tempo_y(160.0)));
+    tracks::pointer_down(&mut app, &down(p0, Modifiers::default(), 1));
+    tracks::pointer_move(&mut app, &drag(p1));
+    tracks::pointer_up(&mut app, p1);
+
+    assert_eq!(app.session.project.tempos.len(), 2);
+    let added = app.session.project.tempos[1];
+    assert_eq!(added.tick, 1920);
+    assert!((added.bpm - 160.0).abs() <= 2.0, "got {}", added.bpm);
+    assert_eq!(app.ui.selected_tempo, Some(1920));
+    assert_eq!(app.session.history.undo_label(), Some("Add Tempo Point"));
+
+    // A single undo removes the added-and-dragged point completely.
+    app.session.undo();
+    assert_eq!(app.session.project.tempos.len(), 1);
+    app.session.redo();
+    assert_eq!(app.session.project.tempos.len(), 2);
+
+    // 2. Clicking slightly off-center and jiggling within DRAG_SLOP must not
+    //    jump the point's BPM or push an undo entry.
+    let before_bpm = app.session.project.tempos[1].bpm;
+    let off = point(px(tempo_x(1920) + 2.0), px(tempo_y(before_bpm) + 4.0));
+    let jiggle = point(px(tempo_x(1920) + 3.0), px(tempo_y(before_bpm) + 5.0));
+    tracks::pointer_down(&mut app, &down(off, Modifiers::default(), 1));
+    tracks::pointer_move(&mut app, &drag(jiggle));
+    tracks::pointer_up(&mut app, jiggle);
+    assert_eq!(app.session.project.tempos[1].bpm, before_bpm);
+    assert_eq!(app.session.history.undo_label(), Some("Add Tempo Point"));
+
+    // 3. Double-clicking a tempo point toggles Step <-> Ramp.
+    let hit_pt = point(px(tempo_x(1920)), px(tempo_y(before_bpm)));
+    tracks::pointer_down(&mut app, &down(hit_pt, Modifiers::default(), 2));
+    tracks::pointer_up(&mut app, hit_pt);
+    assert_eq!(app.session.project.tempos[1].curve, TempoCurve::Ramp);
+    app.session.undo();
+    assert_eq!(app.session.project.tempos[1].curve, TempoCurve::Step);
+
+    // 4. Dragging tick 0 horizontally keeps it anchored at tick 0 while
+    //    updating its BPM.
+    let bpm0 = app.session.project.tempos[0].bpm;
+    let t0_start = point(px(tempo_x(0)), px(tempo_y(bpm0)));
+    let t0_end = point(px(tempo_x(960)), px(tempo_y(90.0)));
+    tracks::pointer_down(&mut app, &down(t0_start, Modifiers::default(), 1));
+    tracks::pointer_move(&mut app, &drag(t0_end));
+    tracks::pointer_up(&mut app, t0_end);
+    assert_eq!(app.session.project.tempos[0].tick, 0);
+    assert!((app.session.project.tempos[0].bpm - 90.0).abs() <= 2.0);
+
+    // 5. Dragging the second point left past tick 0 clamps strictly at >= 1 so
+    //    it never collides with or overwrites tick 0.
+    let p2_start = point(px(tempo_x(1920)), px(tempo_y(before_bpm)));
+    let p2_left = point(px(tempo_x(0)), px(tempo_y(before_bpm)));
+    tracks::pointer_down(&mut app, &down(p2_start, Modifiers::default(), 1));
+    tracks::pointer_move(&mut app, &drag(p2_left));
+    tracks::pointer_up(&mut app, p2_left);
+    assert_eq!(app.session.project.tempos.len(), 2);
+    assert_eq!(app.session.project.tempos[0].tick, 0);
+    assert!(app.session.project.tempos[1].tick >= 1);
+    app.session.undo();
+
+    // 6. Eraser deletes the non-zero tempo point, refuses to delete tick 0,
+    //    and undo restores it.
+    app.ui.edit.tracks_tool = Tool::Eraser;
+    let erase_pt = point(px(tempo_x(1920)), px(tempo_y(before_bpm)));
+    tracks::pointer_down(&mut app, &down(erase_pt, Modifiers::default(), 1));
+    tracks::pointer_up(&mut app, erase_pt);
+    assert_eq!(app.session.project.tempos.len(), 1);
+    let erase_zero = point(
+        px(tempo_x(0)),
+        px(tempo_y(app.session.project.tempos[0].bpm)),
+    );
+    tracks::pointer_down(&mut app, &down(erase_zero, Modifiers::default(), 1));
+    tracks::pointer_up(&mut app, erase_zero);
+    assert_eq!(app.session.project.tempos.len(), 1);
+    app.session.undo();
+    assert_eq!(app.session.project.tempos.len(), 2);
+
+    // 7. Clicking a region below the expanded Global Tempo lane still hits it
+    //    at the shifted lane offset (RULER_TRACKS_H + TEMPO_LANE_H).
+    app.ui.edit.tracks_tool = Tool::Pointer;
+    let r = app.session.project.tracks[0].regions[0].clone();
+    let region_pt = point(
+        px(TRACKS_ORIGIN.0 + (r.start + 100) as f32 * tick_w),
+        px(TRACKS_ORIGIN.1 + sz::RULER_TRACKS_H + sz::TEMPO_LANE_H + sz::LANE_H * 0.5),
+    );
+    tracks::pointer_down(&mut app, &down(region_pt, Modifiers::default(), 1));
+    tracks::pointer_up(&mut app, region_pt);
+    assert!(app.ui.edit.regions.contains(&r.id));
+    assert_eq!(app.ui.selected_tempo, None);
+}
+
+#[gpui::test]
+fn delete_key_never_removes_hidden_tempo_point(cx: &mut TestAppContext) {
+    use surf_core::song::Tempo;
+
+    let (view, vcx) = window(cx);
+    view.update(vcx, |a, _| {
+        editing::set_tempos(
+            &mut a.session,
+            "Add Tempo Point",
+            vec![Tempo::step(0, 120.0), Tempo::step(1920, 96.0)],
+        );
+        a.ui.edit.focus = Focus::Tracks;
+        a.ui.edit.regions.clear();
+        a.ui.selected_tempo = Some(1920);
+        a.ui.show_global_tracks = false;
+    });
+    vcx.simulate_keystrokes("backspace");
+    assert_eq!(
+        view.read_with(vcx, |a, _| a.session.project.tempos.len()),
+        2,
+        "collapsed Global Tempo lane must not delete hidden tempo points"
+    );
+
+    // Once expanded, Delete removes the selected non-zero tempo point.
+    view.update(vcx, |a, _| a.ui.show_global_tracks = true);
+    vcx.simulate_keystrokes("backspace");
+    assert_eq!(
+        view.read_with(vcx, |a, _| a.session.project.tempos.len()),
+        1
+    );
+}
+
+#[gpui::test]
+fn variable_tempo_seek_bars_follows_steps_and_ramps(cx: &mut TestAppContext) {
+    use surf_core::song::Tempo;
+
+    let mut app = app(cx);
+    // Bar 1 (0..1920): 60 -> 120 BPM Ramp; Bar 2+ (1920..): 120 BPM Step.
+    editing::set_tempos(
+        &mut app.session,
+        "Set Ramp",
+        vec![Tempo::ramp(0, 60.0), Tempo::step(1920, 120.0)],
+    );
+    let bar2 = app.session.project.tick_to_sec(1920);
+    let bar3 = app.session.project.tick_to_sec(3840);
+    // Analytic integral for 4 beats ramping 60 -> 120 BPM is 4 * ln(2) ~= 2.7726 s.
+    assert!((bar2 - 4.0 * 2.0f64.ln()).abs() < 1e-4, "bar2={bar2}");
+    assert!((bar3 - (bar2 + 2.0)).abs() < 1e-4, "bar3={bar3}");
+
+    set_playhead(&mut app, 0.0);
+    app.seek_bars(1.0);
+    assert!((app.session.position() - bar2).abs() < 1e-4);
+
+    app.seek_bars(1.0);
+    assert!((app.session.position() - bar3).abs() < 1e-4);
+
+    // Rewind within 50 ms of bar 2 jumps back to bar 1; past 50 ms snaps to bar 2.
+    set_playhead(&mut app, bar2 + 0.02);
+    app.seek_bars(-1.0);
+    assert!(app.session.position().abs() < 1e-4);
+
+    set_playhead(&mut app, bar2 + 0.25);
+    app.seek_bars(-1.0);
+    assert!((app.session.position() - bar2).abs() < 1e-4);
+}
+
+#[gpui::test]
+fn hand_voice_and_tempo_views_render_without_panicking(cx: &mut TestAppContext) {
+    use crate::editing::RollColorMode;
+    use crate::shell::{EditorTab, MainView, PerformColorMode};
+    use surf_core::edit::TrackField;
+    use surf_core::song::{DEFAULT_HAND_SPLIT_KEY, Hand, Tempo};
+
+    let (view, vcx) = window(cx);
+    view.update(vcx, |a, cx| {
+        let tid = a.session.project.tracks[0].id;
+        editing::set_track(&mut a.session, tid, TrackField::Hand(Some(Hand::Right)));
+        editing::split_notes_by_hand(&mut a.session, &a.ui.edit, DEFAULT_HAND_SPLIT_KEY);
+        editing::set_note_voice(&mut a.session, &a.ui.edit, 2);
+        editing::set_tempos(
+            &mut a.session,
+            "Set Ramp",
+            vec![
+                Tempo::ramp(0, 88.0),
+                Tempo::step(1920, 128.0),
+                Tempo::ramp(3840, 128.0),
+                Tempo::step(5760, 76.0),
+            ],
+        );
+        a.ui.show_global_tracks = true;
+        a.ui.selected_tempo = Some(1920);
+        a.ui.edit.roll_color = RollColorMode::Hand;
+        a.ui.track_open = true;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    // Verify track hand, note split hands, and voices were applied cleanly.
+    view.read_with(vcx, |a, _| {
+        assert_eq!(a.session.project.tracks[0].hand, Some(Hand::Right));
+        let r = &a.session.project.tracks[0].regions[0];
+        assert!(r.notes.iter().all(|n| n.voice == 2));
+        assert!(
+            r.notes
+                .iter()
+                .all(|n| { n.hand == Some(Hand::for_key_at(n.key, DEFAULT_HAND_SPLIT_KEY)) })
+        );
+    });
+
+    // Event List tab with Hand + V columns renders cleanly.
+    view.update(vcx, |a, cx| {
+        a.open_tab(EditorTab::EventList, false);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    // Perform view with Hand color mode and variable-tempo grid renders cleanly.
+    view.update(vcx, |a, cx| {
+        a.ui.main = MainView::Perform;
+        a.ui.perform_color = PerformColorMode::Hand;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+}

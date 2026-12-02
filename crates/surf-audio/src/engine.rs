@@ -2188,6 +2188,8 @@ mod tests {
             track_id: 100 + track as u64,
             start,
             end: start + 0.01,
+            hand: None,
+            voice: 0,
         }
     }
 
@@ -2312,6 +2314,8 @@ mod tests {
             track_id: 100 + track as u64,
             start,
             end,
+            hand: None,
+            voice: 0,
         }
     }
 
@@ -3917,6 +3921,8 @@ mod tests {
             track_id: 20,
             start: 0.0,
             end: 0.2,
+            hand: None,
+            voice: 0,
         };
         let pedal_on_track1 = surf_core::song::TimedControl {
             controller: CC_SUSTAIN,

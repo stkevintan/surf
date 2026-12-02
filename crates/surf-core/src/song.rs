@@ -16,11 +16,117 @@ pub const DRUM_CHANNEL: u8 = 9;
 /// MIDI CC 64: damper / sustain pedal (`>= 64` down, `1..=63` half-pedal, `0` up).
 pub const CC_SUSTAIN: u8 = 64;
 
+/// Lowest BPM accepted by tempo-curve editing controls.
+pub const MIN_BPM: f64 = 20.0;
+/// Highest BPM accepted by tempo-curve editing controls.
+pub const MAX_BPM: f64 = 300.0;
+/// Default MIDI pitch dividing left hand (`key < DEFAULT_HAND_SPLIT_KEY`) from
+/// right hand (`key >= DEFAULT_HAND_SPLIT_KEY`): Middle C (C4 in scientific
+/// pitch, C3 in DAW octave numbering).
+pub const DEFAULT_HAND_SPLIT_KEY: u8 = 60;
+/// Highest polyphonic voice number (`0` = unassigned, `1..=4` = Voice 1..4).
+pub const MAX_VOICE: u8 = 4;
+
+/// Which hand plays a piano track or note. Shared by Piano Roll coloring,
+/// Perform falling notes, and future visual/score engines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Hand {
+    Left,
+    Right,
+}
+
+impl Hand {
+    pub fn label(self) -> &'static str {
+        match self {
+            Hand::Left => "LH",
+            Hand::Right => "RH",
+        }
+    }
+
+    /// Default split at Middle C (`DEFAULT_HAND_SPLIT_KEY`, MIDI 60).
+    pub fn for_key(key: u8) -> Self {
+        Self::for_key_at(key, DEFAULT_HAND_SPLIT_KEY)
+    }
+
+    pub fn for_key_at(key: u8, split_key: u8) -> Self {
+        if key < split_key {
+            Hand::Left
+        } else {
+            Hand::Right
+        }
+    }
+}
+
+/// How tempo transitions from a [`Tempo`] point to the next point.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum TempoCurve {
+    /// Hold this BPM until the next tempo point.
+    #[default]
+    Step,
+    /// Smoothly ramp BPM linearly in tick space to the next tempo point.
+    Ramp,
+}
+
+impl TempoCurve {
+    pub fn is_step(&self) -> bool {
+        *self == TempoCurve::Step
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Tempo {
     pub tick: u64,
     /// Quarter notes per minute.
     pub bpm: f64,
+    /// Transition to the following tempo point (`Step` by default).
+    #[serde(default, skip_serializing_if = "TempoCurve::is_step")]
+    pub curve: TempoCurve,
+}
+
+impl Tempo {
+    pub fn step(tick: u64, bpm: f64) -> Self {
+        Self {
+            tick,
+            bpm,
+            curve: TempoCurve::Step,
+        }
+    }
+
+    pub fn ramp(tick: u64, bpm: f64) -> Self {
+        Self {
+            tick,
+            bpm,
+            curve: TempoCurve::Ramp,
+        }
+    }
+}
+
+/// Sort, deduplicate (keeping the last event at each tick), sanitize BPMs, and
+/// ensure a tempo point exists at tick 0.
+pub fn normalize_tempos(tempos: &mut Vec<Tempo>) {
+    for t in tempos.iter_mut() {
+        if !t.bpm.is_finite() {
+            t.bpm = 120.0;
+        } else {
+            t.bpm = t.bpm.clamp(1.0, 1000.0);
+        }
+    }
+    tempos.sort_by_key(|t| t.tick);
+    let mut deduped: Vec<Tempo> = Vec::with_capacity(tempos.len().max(1));
+    for t in tempos.drain(..) {
+        match deduped.last_mut() {
+            Some(last) if last.tick == t.tick => *last = t,
+            _ => deduped.push(t),
+        }
+    }
+    if deduped.first().is_none_or(|t| t.tick != 0) {
+        deduped.insert(0, Tempo::step(0, 120.0));
+    }
+    *tempos = deduped;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +157,10 @@ pub struct TimedNote {
     /// added or removed around it. The engine matches sounding notes across
     /// an edit by this, not by `track`. 0 for a plain song.
     pub track_id: u64,
+    /// Resolved piano hand (`note.hand.or(track.hand)`), or `None` if untagged.
+    pub hand: Option<Hand>,
+    /// Polyphonic voice (`0` = unassigned, `1..=4` = Voice 1..4).
+    pub voice: u8,
     pub start: f64,
     pub end: f64,
 }
@@ -207,10 +317,7 @@ impl Song {
         Self {
             name: "Untitled".to_string(),
             ppq: DEFAULT_PPQ,
-            tempos: vec![Tempo {
-                tick: 0,
-                bpm: 120.0,
-            }],
+            tempos: vec![Tempo::step(0, 120.0)],
             time_signature: (4, 4),
             notes: Vec::new(),
             controls: Vec::new(),
@@ -265,10 +372,7 @@ impl Song {
     pub fn from_timeline(name: impl Into<String>, timeline: &Timeline, bpm: f64) -> Self {
         let mut song = Self::empty();
         song.name = name.into();
-        song.tempos = vec![Tempo {
-            tick: 0,
-            bpm: bpm.max(1.0),
-        }];
+        song.tempos = vec![Tempo::step(0, bpm.max(1.0))];
         song.notes = timeline
             .notes
             .iter()
@@ -300,7 +404,7 @@ impl Song {
     pub fn demo() -> Self {
         let mut song = Self::empty();
         song.name = "Surf Demo".to_string();
-        song.tempos = vec![Tempo { tick: 0, bpm: 92.0 }];
+        song.tempos = vec![Tempo::step(0, 92.0)];
         let beat = 480u64;
         // Am – F – C – G, one bar each.
         let chords: [[u8; 3]; 4] = [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]];
@@ -366,46 +470,103 @@ impl Song {
         self.tick_to_sec(self.duration_ticks())
     }
 
-    /// Convert a tick to wall-clock seconds, integrating every tempo change.
+    /// Instantaneous tempo (BPM) at `tick`, interpolating linear ramps.
+    pub fn bpm_at_tick(&self, tick: u64) -> f64 {
+        let mut prev_tick = 0u64;
+        let mut prev_bpm = 120.0;
+        let mut prev_curve = TempoCurve::Step;
+        for tempo in &self.tempos {
+            let next_bpm = sanitize_bpm(tempo.bpm);
+            if tempo.tick > tick {
+                if prev_curve == TempoCurve::Ramp && tempo.tick > prev_tick {
+                    let frac =
+                        (tick.saturating_sub(prev_tick)) as f64 / (tempo.tick - prev_tick) as f64;
+                    return prev_bpm + (next_bpm - prev_bpm) * frac;
+                }
+                return prev_bpm;
+            }
+            prev_tick = tempo.tick;
+            prev_bpm = next_bpm;
+            prev_curve = tempo.curve;
+        }
+        prev_bpm
+    }
+
+    /// Instantaneous tempo (BPM) at wall-clock time `sec`.
+    pub fn bpm_at_sec(&self, sec: f64) -> f64 {
+        self.bpm_at_tick(self.sec_to_tick(sec))
+    }
+
+    /// Convert a tick to wall-clock seconds, integrating every step and ramp
+    /// tempo segment analytically.
     pub fn tick_to_sec(&self, tick: u64) -> f64 {
         let mut secs = 0.0;
         let mut prev_tick = 0u64;
-        let mut bpm = 120.0;
+        let mut prev_bpm = 120.0;
+        let mut prev_curve = TempoCurve::Step;
         for tempo in &self.tempos {
+            let next_bpm = sanitize_bpm(tempo.bpm);
             if tempo.tick > tick {
-                break;
+                let total = tempo.tick.saturating_sub(prev_tick);
+                let dt = tick.saturating_sub(prev_tick);
+                if prev_curve == TempoCurve::Ramp && total > 0 && dt > 0 {
+                    let bpm_end = prev_bpm + (next_bpm - prev_bpm) * (dt as f64 / total as f64);
+                    return secs + segment_secs(dt, self.ppq, prev_bpm, bpm_end, TempoCurve::Ramp);
+                }
+                return secs + segment_secs(dt, self.ppq, prev_bpm, prev_bpm, TempoCurve::Step);
             }
-            // Saturating: an out-of-order map must not underflow (`repair` sorts it).
-            secs += ticks_to_secs(
-                tick.min(tempo.tick).saturating_sub(prev_tick),
-                self.ppq,
-                bpm,
-            );
+            let seg_ticks = tempo.tick.saturating_sub(prev_tick);
+            secs += segment_secs(seg_ticks, self.ppq, prev_bpm, next_bpm, prev_curve);
             prev_tick = tempo.tick;
-            bpm = tempo.bpm.max(1.0);
+            prev_bpm = next_bpm;
+            prev_curve = tempo.curve;
         }
-        secs + ticks_to_secs(tick.saturating_sub(prev_tick), self.ppq, bpm)
+        secs + segment_secs(
+            tick.saturating_sub(prev_tick),
+            self.ppq,
+            prev_bpm,
+            prev_bpm,
+            TempoCurve::Step,
+        )
+    }
+
+    /// Continuous inverse of [`Self::tick_to_sec`], returning fractional ticks.
+    pub fn sec_to_tick_f64(&self, sec: f64) -> f64 {
+        if !sec.is_finite() || sec <= 0.0 {
+            return 0.0;
+        }
+        let mut remaining = sec;
+        let mut prev_tick = 0u64;
+        let mut prev_bpm = 120.0;
+        let mut prev_curve = TempoCurve::Step;
+        for tempo in &self.tempos {
+            let next_bpm = sanitize_bpm(tempo.bpm);
+            let seg_ticks = tempo.tick.saturating_sub(prev_tick);
+            let seg_secs = segment_secs(seg_ticks, self.ppq, prev_bpm, next_bpm, prev_curve);
+            if remaining < seg_secs {
+                let dt = secs_to_ticks_in_segment(
+                    remaining, seg_ticks, self.ppq, prev_bpm, next_bpm, prev_curve,
+                );
+                return prev_tick as f64 + dt;
+            }
+            remaining -= seg_secs;
+            prev_tick = tempo.tick;
+            prev_bpm = next_bpm;
+            prev_curve = tempo.curve;
+        }
+        prev_tick as f64 + secs_to_ticks_const(remaining, self.ppq, prev_bpm)
     }
 
     /// Inverse of [`Self::tick_to_sec`].
     pub fn sec_to_tick(&self, sec: f64) -> u64 {
-        if sec <= 0.0 {
-            return 0;
+        let t = self.sec_to_tick_f64(sec);
+        if !t.is_finite() || t <= 0.0 {
+            0
+        } else if t >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            t.round() as u64
         }
-        let mut remaining = sec;
-        let mut prev_tick = 0u64;
-        let mut bpm = 120.0;
-        for tempo in &self.tempos {
-            let seg_secs = ticks_to_secs(tempo.tick.saturating_sub(prev_tick), self.ppq, bpm);
-            if remaining < seg_secs {
-                return prev_tick
-                    + secs_to_ticks(remaining, self.ppq, bpm).min(u64::MAX - prev_tick);
-            }
-            remaining -= seg_secs;
-            prev_tick = tempo.tick;
-            bpm = tempo.bpm.max(1.0);
-        }
-        prev_tick + secs_to_ticks(remaining, self.ppq, bpm)
     }
 
     pub fn timeline(&self) -> Timeline {
@@ -418,6 +579,8 @@ impl Song {
                 channel: n.channel,
                 track: 0,
                 track_id: 0,
+                hand: None,
+                voice: 0,
                 start: self.tick_to_sec(n.start_tick),
                 end: self.tick_to_sec(n.end_tick()),
             })
@@ -449,14 +612,50 @@ impl Song {
     }
 }
 
-fn ticks_to_secs(ticks: u64, ppq: u16, bpm: f64) -> f64 {
-    ticks as f64 / ppq.max(1) as f64 * 60.0 / bpm.max(1.0)
+fn sanitize_bpm(bpm: f64) -> f64 {
+    if bpm.is_finite() { bpm.max(1.0) } else { 120.0 }
 }
 
-fn secs_to_ticks(secs: f64, ppq: u16, bpm: f64) -> u64 {
-    (secs * bpm.max(1.0) / 60.0 * ppq.max(1) as f64)
-        .round()
-        .max(0.0) as u64
+fn segment_secs(ticks: u64, ppq: u16, bpm0: f64, bpm1: f64, curve: TempoCurve) -> f64 {
+    if ticks == 0 {
+        return 0.0;
+    }
+    let ppq = ppq.max(1) as f64;
+    let b0 = sanitize_bpm(bpm0);
+    let b1 = sanitize_bpm(bpm1);
+    if curve == TempoCurve::Step || (b1 - b0).abs() < 1e-6 {
+        ticks as f64 / ppq * 60.0 / b0
+    } else {
+        // Exact integral of dt / bpm(t) for linear bpm(t) from b0 to b1 over `ticks`.
+        (60.0 / ppq) * (ticks as f64 / (b1 - b0)) * (b1 / b0).ln()
+    }
+}
+
+fn secs_to_ticks_const(secs: f64, ppq: u16, bpm: f64) -> f64 {
+    (secs * sanitize_bpm(bpm) / 60.0 * ppq.max(1) as f64).max(0.0)
+}
+
+fn secs_to_ticks_in_segment(
+    secs: f64,
+    total_ticks: u64,
+    ppq: u16,
+    bpm0: f64,
+    bpm1: f64,
+    curve: TempoCurve,
+) -> f64 {
+    if secs <= 0.0 || total_ticks == 0 {
+        return 0.0;
+    }
+    let ppq_f = ppq.max(1) as f64;
+    let b0 = sanitize_bpm(bpm0);
+    let b1 = sanitize_bpm(bpm1);
+    if curve == TempoCurve::Step || (b1 - b0).abs() < 1e-6 {
+        secs_to_ticks_const(secs, ppq, b0).min(total_ticks as f64)
+    } else {
+        let total = total_ticks as f64;
+        let x = secs * ppq_f * (b1 - b0) / (60.0 * total);
+        (total * b0 * x.exp_m1() / (b1 - b0)).clamp(0.0, total)
+    }
 }
 
 pub fn key_name(key: u8) -> String {
@@ -475,16 +674,7 @@ mod tests {
     #[test]
     fn tempo_map_roundtrips() {
         let mut song = Song::empty();
-        song.tempos = vec![
-            Tempo {
-                tick: 0,
-                bpm: 120.0,
-            },
-            Tempo {
-                tick: 960,
-                bpm: 60.0,
-            },
-        ];
+        song.tempos = vec![Tempo::step(0, 120.0), Tempo::step(960, 60.0)];
         // First beat at 120 BPM is 0.5s, second beat also 0.5s.
         assert!((song.tick_to_sec(480) - 0.5).abs() < 1e-9);
         assert!((song.tick_to_sec(960) - 1.0).abs() < 1e-9);
@@ -494,6 +684,59 @@ mod tests {
             let tick = song.sec_to_tick(sec);
             assert!((song.tick_to_sec(tick) - sec).abs() < 0.01, "sec={sec}");
         }
+    }
+
+    #[test]
+    fn tempo_ramp_integrates_and_inverts_accurately() {
+        let mut song = Song::empty();
+        // Ritardando from 120 -> 60 BPM over 2 beats (960 ticks), then
+        // accelerando 60 -> 180 BPM over 2 beats, then step at 180 BPM.
+        song.tempos = vec![
+            Tempo::ramp(0, 120.0),
+            Tempo::ramp(960, 60.0),
+            Tempo::step(1920, 180.0),
+        ];
+        // Analytic duration of 120 -> 60 over 2 beats:
+        // (60/480) * (960 / -60) * ln(0.5) = 2 * ln(2) ≈ 1.3862943611 s
+        let t_960 = song.tick_to_sec(960);
+        let expected_960 = 2.0 * 2.0_f64.ln();
+        assert!((t_960 - expected_960).abs() < 1e-9, "got {t_960}");
+        // Midpoint of first ramp has BPM = 90.
+        assert!((song.bpm_at_tick(480) - 90.0).abs() < 1e-9);
+        assert!((song.bpm_at_tick(1440) - 120.0).abs() < 1e-9);
+        assert!((song.bpm_at_tick(2400) - 180.0).abs() < 1e-9);
+        // Continuous inverse matches across both ramps and trailing step.
+        for tick in [0u64, 120, 480, 960, 1200, 1440, 1920, 2400] {
+            let sec = song.tick_to_sec(tick);
+            let back = song.sec_to_tick_f64(sec);
+            assert!(
+                (back - tick as f64).abs() < 1e-6,
+                "tick={tick} sec={sec} back={back}"
+            );
+            assert_eq!(song.sec_to_tick(sec), tick);
+        }
+    }
+
+    #[test]
+    fn normalize_tempos_sorts_dedups_and_inserts_zero() {
+        let mut tempos = vec![
+            Tempo::step(960, 80.0),
+            Tempo::ramp(480, f64::NAN),
+            Tempo::step(960, 5000.0),
+        ];
+        normalize_tempos(&mut tempos);
+        assert_eq!(tempos.len(), 3);
+        assert_eq!(tempos[0], Tempo::step(0, 120.0));
+        assert_eq!(tempos[1], Tempo::ramp(480, 120.0));
+        assert_eq!(tempos[2], Tempo::step(960, 1000.0));
+    }
+
+    #[test]
+    fn hand_default_split_is_middle_c() {
+        assert_eq!(Hand::for_key(59), Hand::Left);
+        assert_eq!(Hand::for_key(60), Hand::Right);
+        assert_eq!(Hand::Left.label(), "LH");
+        assert_eq!(Hand::Right.label(), "RH");
     }
 
     #[test]
@@ -565,6 +808,8 @@ mod tests {
                     channel: 0,
                     track: 0,
                     track_id: 1,
+                    hand: None,
+                    voice: 0,
                     start: 0.0,
                     end: 0.1,
                 },
@@ -574,6 +819,8 @@ mod tests {
                     channel: 0,
                     track: 0,
                     track_id: 1,
+                    hand: None,
+                    voice: 0,
                     start: 0.5,
                     end: 0.6,
                 },
@@ -584,6 +831,8 @@ mod tests {
                     channel: 0,
                     track: 1,
                     track_id: 2,
+                    hand: None,
+                    voice: 0,
                     start: 0.0,
                     end: 0.1,
                 },
