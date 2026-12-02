@@ -435,19 +435,24 @@ fn soundfont_download_banner(
                 ))
                 .into_any_element(),
         ),
-        SoundFontDownloadState::Idle => Some(
-            div()
-                .mx(px(8.0))
-                .my(px(4.0))
-                .child(on_click(
-                    button("Download A320U GM (9.3 MB)")
-                        .id("lib-sf-download")
-                        .w_full(),
-                    cx,
-                    |a| a.session.start_default_soundfont_download(),
-                ))
-                .into_any_element(),
-        ),
+        SoundFontDownloadState::Idle => {
+            let label = if s.default_soundfont_name().is_some() {
+                "Switch to A320U GM (9.3 MB)"
+            } else {
+                "Download A320U GM (9.3 MB)"
+            };
+            Some(
+                div()
+                    .mx(px(8.0))
+                    .my(px(4.0))
+                    .child(on_click(
+                        button(label).id("lib-sf-download").w_full(),
+                        cx,
+                        |a| a.session.start_default_soundfont_download(),
+                    ))
+                    .into_any_element(),
+            )
+        }
     }
 }
 

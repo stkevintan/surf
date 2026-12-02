@@ -230,13 +230,6 @@ pub struct Session {
     /// Whether startup and `SCAN` automatically upgrade the default piano when
     /// a SoundFont is discovered (disabled in isolated test sessions).
     auto_discover_soundfonts: bool,
-    /// Whether startup may automatically download `A320U.sf2` when no GM
-    /// SoundFont is installed (enabled only in production sessions when
-    /// `soundfont::auto_download_enabled()` is true).
-    auto_download_gm_soundfont: bool,
-    /// Prevents repeating automatic background `A320U.sf2` download attempts
-    /// within the same session if an earlier attempt was cancelled or failed.
-    auto_download_attempted: bool,
     /// Queued and in-flight background `.sf2` loads (both per-track and
     /// default piano), keyed by absolute path so the same file is never parsed
     /// twice and concurrency stays bounded by `MAX_CONCURRENT_SOUNDFONT_LOADS`.
@@ -393,9 +386,6 @@ impl Session {
             default_soundfont: None,
             pending_default_soundfont: None,
             auto_discover_soundfonts,
-            auto_download_gm_soundfont: auto_discover_soundfonts
-                && soundfont::auto_download_enabled(),
-            auto_download_attempted: false,
             loading_soundfonts: BTreeMap::new(),
             sf_load_seq: 0,
             sf_load_tx,
@@ -437,8 +427,7 @@ impl Session {
         if auto_discover_soundfonts {
             if let Some(default_sf2) = soundfont::default_soundfont_path(&session.soundfont_scan) {
                 session.spawn_default_soundfont_load(default_sf2);
-            } else if session.auto_download_gm_soundfont {
-                session.auto_download_attempted = true;
+            } else if soundfont::auto_download_enabled() {
                 session.start_default_soundfont_download();
             }
         }
@@ -1535,19 +1524,11 @@ impl Session {
                     self.soundfonts.insert(done.path.clone(), bank.clone());
 
                     if pending.set_as_default {
-                        let loaded_is_gm = bank.is_gm_bank();
+                        // Do not auto-download A320U.sf2 when the user already
+                        // has a dedicated piano SoundFont installed; keep their
+                        // bank intact and let them opt in via the Library
+                        // upgrade banner if they want full GM instruments.
                         self.apply_default_soundfont_when_idle(bank);
-                        // Existing users who already had a piano-only SoundFont
-                        // (e.g. UprightPianoKW) still need A320U.sf2 for full
-                        // GM instruments and drums; start downloading it in the
-                        // background while keeping their piano bank playable.
-                        if self.auto_download_gm_soundfont
-                            && !loaded_is_gm
-                            && !self.auto_download_attempted
-                        {
-                            self.auto_download_attempted = true;
-                            self.start_default_soundfont_download();
-                        }
                     }
 
                     let assign_tracks: Vec<Id> = pending
@@ -6598,11 +6579,14 @@ mod tests {
         s.set_input_track(Some(t0));
         s.auto_discover_soundfonts = true;
 
-        // Load a solo piano SoundFont as the default bank.
+        // Load a solo piano SoundFont as the default bank. It must NOT start an
+        // automatic background download that would silently replace the user's
+        // existing piano bank.
         s.spawn_default_soundfont_load(piano_sf2.clone());
         tick_until(&mut s, |s| s.loading_soundfonts.is_empty());
         assert_eq!(s.default_soundfont_name(), Some("UprightPianoKW"));
         assert!(!s.has_gm_default_soundfont());
+        assert_eq!(s.default_sf_download, SoundFontDownloadState::Idle);
 
         // Picking GM Violin or Drums on a solo piano bank must not report a
         // bogus GM preset label from the bank, and should prompt for A320U.
