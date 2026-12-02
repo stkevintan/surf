@@ -532,7 +532,7 @@ pub(crate) fn clipped_region_controls(r: &Region) -> Vec<&ControlEvent> {
 /// synthetic CC 64 = 0 is emitted at `T` unless track sustain is already 0,
 /// another still-active overlapping region holds sustain, or a real CC 64
 /// event occurs at `T`.
-fn track_controls(t: &Track) -> Vec<(u64, u8, u8)> {
+pub(crate) fn track_controls(t: &Track) -> Vec<(u64, u8, u8)> {
     let mut regions: Vec<&Region> = t.regions.iter().collect();
     regions.sort_by_key(|r| (r.start, r.end()));
     let n = regions.len();

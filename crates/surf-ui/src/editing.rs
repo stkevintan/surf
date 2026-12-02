@@ -526,7 +526,7 @@ pub fn split_at_playhead(s: &mut Session, e: &mut Editing) {
         e.regions.iter().copied().collect()
     };
     for id in candidates {
-        let Some((_, r)) = s.project.find_region(id) else {
+        let Some((t, r)) = s.project.find_region(id) else {
             continue;
         };
         if at <= r.start || at >= r.end() {
@@ -534,7 +534,7 @@ pub fn split_at_playhead(s: &mut Session, e: &mut Editing) {
         }
         let cut = at - r.start;
         let moving = r.notes.iter().filter(|n| n.start >= cut).count();
-        let moving_controls = surf_core::edit::split_control_count(r, cut);
+        let moving_controls = surf_core::edit::split_control_count(t, r, cut);
         let new_region = s.project.alloc();
         let new_notes = (0..moving).map(|_| s.project.alloc()).collect();
         let new_controls = (0..moving_controls).map(|_| s.project.alloc()).collect();
@@ -554,7 +554,7 @@ pub fn split_at_playhead(s: &mut Session, e: &mut Editing) {
 }
 
 pub fn split_region_at(s: &mut Session, e: &mut Editing, region: Id, at: u64) {
-    let Some((_, r)) = s.project.find_region(region) else {
+    let Some((t, r)) = s.project.find_region(region) else {
         return;
     };
     if at <= r.start || at >= r.end() {
@@ -562,7 +562,7 @@ pub fn split_region_at(s: &mut Session, e: &mut Editing, region: Id, at: u64) {
     }
     let cut = at - r.start;
     let moving = r.notes.iter().filter(|n| n.start >= cut).count();
-    let moving_controls = surf_core::edit::split_control_count(r, cut);
+    let moving_controls = surf_core::edit::split_control_count(t, r, cut);
     let new_region = s.project.alloc();
     let new_notes = (0..moving).map(|_| s.project.alloc()).collect();
     let new_controls = (0..moving_controls).map(|_| s.project.alloc()).collect();
@@ -588,6 +588,12 @@ pub fn join(s: &mut Session, e: &mut Editing) {
         .collect();
     if ids.len() < 2 || tracks.len() != 1 {
         s.status = "Select two or more regions on one track to join".to_string();
+        return;
+    }
+    if !surf_core::edit::can_join_regions(&s.project, &ids) {
+        s.status =
+            "Cannot join regions: an unselected overlapping region shares control events at the same tick"
+                .to_string();
         return;
     }
     let first = ids
