@@ -160,8 +160,13 @@ pub enum TrackField {
     Solo(bool),
     Volume(f32),
     Channel(u8),
-    /// The plugin the track plays; None is the built-in piano.
+    /// The plugin or SoundFont the track plays; None is the default GM SoundFont / piano.
     Instrument(Option<std::path::PathBuf>),
+    /// General MIDI / SoundFont `(bank, program)` preset (`0..=127` each).
+    Program {
+        bank: u8,
+        program: u8,
+    },
     /// Optional default piano hand for notes on this track.
     Hand(Option<Hand>),
 }
@@ -637,6 +642,14 @@ impl Edit {
                     }
                     TrackField::Instrument(v) => {
                         TrackField::Instrument(std::mem::replace(&mut t.instrument, v.clone()))
+                    }
+                    TrackField::Program { bank, program } => {
+                        let old_bank = std::mem::replace(&mut t.bank, *bank & 127);
+                        let old_program = std::mem::replace(&mut t.program, *program & 127);
+                        TrackField::Program {
+                            bank: old_bank,
+                            program: old_program,
+                        }
                     }
                     TrackField::Hand(v) => TrackField::Hand(std::mem::replace(&mut t.hand, *v)),
                 };
@@ -1397,6 +1410,13 @@ mod tests {
         });
         round_trips(Edit::SetTrack {
             track: p.tracks[0].id,
+            field: TrackField::Program {
+                bank: 1,
+                program: 40,
+            },
+        });
+        round_trips(Edit::SetTrack {
+            track: p.tracks[0].id,
             field: TrackField::Hand(Some(Hand::Left)),
         });
         round_trips(Edit::SetTempos {
@@ -1792,6 +1812,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {
@@ -1866,6 +1888,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {
@@ -1940,6 +1964,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {
@@ -2012,6 +2038,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {
@@ -2100,6 +2128,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {
@@ -2180,6 +2210,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {
@@ -2262,6 +2294,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {
@@ -2336,6 +2370,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {
@@ -2413,6 +2449,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {

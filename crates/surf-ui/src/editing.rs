@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use surf_core::edit::{Edit, TrackField};
 use surf_core::project::{Id, Note, Project, Region, Track};
-use surf_core::song::{DEFAULT_HAND_SPLIT_KEY, Hand, MAX_VOICE, Tempo};
+use surf_core::song::{DEFAULT_HAND_SPLIT_KEY, DRUM_CHANNEL, Hand, MAX_VOICE, Tempo};
 
 use crate::session::Session;
 
@@ -664,6 +664,14 @@ pub fn new_track(s: &mut Session, e: &mut Editing) {
         .find(|c| !used.contains(c) && *c != 9)
         .unwrap_or(0);
     let id = p.alloc();
+    // A new track plays what the selected one plays; on a shared plugin
+    // it gets the next free channel. Drum-channel tracks don't carry their
+    // kit program onto a newly allocated melodic channel.
+    let selected = e.track.and_then(|t| p.track(t));
+    let instrument = selected.and_then(|t| t.instrument.clone());
+    let (bank, program) = selected
+        .filter(|t| t.channel != DRUM_CHANNEL)
+        .map_or((0, 0), |t| (t.bank, t.program));
     let track = Track {
         id,
         name: format!("Inst {}", p.tracks.len() + 1),
@@ -672,12 +680,9 @@ pub fn new_track(s: &mut Session, e: &mut Editing) {
         mute: false,
         solo: false,
         volume: 1.0,
-        // A new track plays what the selected one plays; on a shared plugin
-        // it gets the next free channel.
-        instrument: e
-            .track
-            .and_then(|t| p.track(t))
-            .and_then(|t| t.instrument.clone()),
+        instrument,
+        bank,
+        program,
         hand: None,
         regions: Vec::new(),
     };
@@ -713,6 +718,7 @@ pub fn set_track(s: &mut Session, track: Id, field: TrackField) {
         TrackField::Channel(_) => "MIDI Channel",
         TrackField::Instrument(_) => "Change Instrument",
         TrackField::Hand(_) => "Track Hand",
+        TrackField::Program { .. } => "Change Program",
     };
     s.apply(label, Edit::SetTrack { track, field });
 }

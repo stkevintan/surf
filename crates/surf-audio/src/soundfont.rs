@@ -7,14 +7,17 @@
 //! `Instrument::process` never allocates on the real-time audio thread.
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{BufReader, Cursor};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
-use surf_core::song::CC_SUSTAIN;
+use sha2::{Digest, Sha256};
+use surf_core::song::{CC_SUSTAIN, DRUM_CHANNEL};
 
 use crate::Instrument;
 
@@ -27,6 +30,47 @@ pub const EXTRA_DIRS_ENV: &str = "SURF_SOUNDFONT_DIRS";
 /// Explicit default sampled piano `.sf2` path, or `"builtin"` / `"synth"` /
 /// `"none"` / `"off"` to force the built-in additive synthesizer.
 pub const DEFAULT_SOUNDFONT_ENV: &str = "SURF_DEFAULT_SOUNDFONT";
+
+/// Set to `"0"` / `"false"` / `"off"` / `"no"` to disable automatic on-demand
+/// download of [`DEFAULT_GM_SOUNDFONT`] when no local SoundFont is installed.
+pub const AUTO_DOWNLOAD_ENV: &str = "SURF_AUTO_DOWNLOAD_SOUNDFONT";
+
+/// Metadata for Surf's default on-demand General MIDI SoundFont (`A320U.sf2`),
+/// the same SoundFont used by [ryohey/signal](https://github.com/ryohey/signal).
+///
+/// `A320U.sf2` is licensed under GNU GPL v2 (Copyright 2005 Milton Paredes), so
+/// Surf never bundles or commits the binary into the MIT/Apache-2.0 repository;
+/// instead it downloads the file on demand into the user's local SoundFonts
+/// directory and verifies its SHA-256 digest before use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefaultSoundFontSpec {
+    pub filename: &'static str,
+    pub display_name: &'static str,
+    pub url: &'static str,
+    pub license_url: &'static str,
+    pub license_name: &'static str,
+    pub sha256: &'static str,
+    pub expected_bytes: u64,
+}
+
+/// Default General MIDI SoundFont specification (`A320U.sf2`, 9.25 MiB,
+/// 128 GM instruments + drum kits).
+pub const DEFAULT_GM_SOUNDFONT: DefaultSoundFontSpec = DefaultSoundFontSpec {
+    filename: "A320U.sf2",
+    display_name: "A320U (General MIDI)",
+    url: "https://cdn.jsdelivr.net/gh/ryohey/signal@4569a31/public/A320U.sf2",
+    license_url: "https://cdn.jsdelivr.net/gh/ryohey/signal@4569a31/public/A320U-license.txt",
+    license_name: "GNU GPL v2 (Milton Paredes, via ryohey/signal)",
+    sha256: "c3455f5ce7425e5ec737b4c6e8dd2ea2bd4ad407908853413ce7c44480bf89c8",
+    expected_bytes: 9_698_968,
+};
+
+/// Streaming download progress reported by [`download_default_soundfont`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
 
 /// Maximum depth when scanning directories for `.sf2` files.
 const MAX_SCAN_DEPTH: usize = 3;
@@ -175,6 +219,71 @@ impl SoundFontBank {
         &self.presets
     }
 
+    /// Whether this SoundFont includes a GM percussion bank (bank >= 128).
+    pub fn has_percussion_bank(&self) -> bool {
+        self.has_percussion_bank
+    }
+
+    /// Whether this SoundFont provides a General MIDI instrument set (at least
+    /// 100 distinct Bank-0 melodic programs plus at least one Bank-128
+    /// percussion kit), as opposed to a single-instrument bank such as a solo
+    /// piano SoundFont.
+    pub fn is_gm_bank(&self) -> bool {
+        if !self.has_percussion_bank {
+            return false;
+        }
+        let mut seen = [false; 128];
+        let mut count = 0usize;
+        for p in &self.presets {
+            if p.bank == 0 && (0..128).contains(&p.program) && !seen[p.program as usize] {
+                seen[p.program as usize] = true;
+                count += 1;
+            }
+        }
+        count >= 100
+    }
+
+    /// Look up the preset name that `rustysynth` selects for `(channel, bank, program)`.
+    ///
+    /// On MIDI drum channel 9 (0-based), returns `None` if the SoundFont has no
+    /// percussion bank; otherwise `rustysynth` offsets the bank by +128 with
+    /// fallback to `(128, program)` and `(128, 0)`. On melodic channels it
+    /// matches `(bank, program)` with fallback to `(0, program)`.
+    pub fn preset_name(&self, channel: u8, bank: u8, program: u8) -> Option<&str> {
+        let bank = (bank & 127) as i32;
+        let program = (program & 127) as i32;
+        let found = if channel == DRUM_CHANNEL {
+            if !self.has_percussion_bank {
+                return None;
+            }
+            self.presets
+                .iter()
+                .find(|p| p.bank == 128 + bank && p.program == program)
+                .or_else(|| {
+                    self.presets
+                        .iter()
+                        .find(|p| p.bank == 128 && p.program == program)
+                })
+                .or_else(|| {
+                    self.presets
+                        .iter()
+                        .find(|p| p.bank == 128 && p.program == 0)
+                })
+        } else {
+            self.presets
+                .iter()
+                .find(|p| p.bank == bank && p.program == program)
+                .or_else(|| {
+                    self.presets
+                        .iter()
+                        .find(|p| p.bank == 0 && p.program == program)
+                })
+        };
+        found
+            .map(|p| p.name.as_str())
+            .filter(|name| !name.is_empty())
+    }
+
     /// Whether `self` and `other` share the exact same parsed SoundFont buffer.
     pub fn shares_font_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.font, &other.font)
@@ -227,14 +336,27 @@ impl SoundFontInstrument {
         let sr = validate_sample_rate(sample_rate as f32)?;
         let default_bank = bank.default_preset.bank.clamp(0, 127) as u8;
         let default_program = bank.default_preset.program.clamp(0, 127) as u8;
+        let mut channel_bank = [default_bank; 16];
+        let mut channel_program = [default_program; 16];
+        if bank.has_percussion_bank {
+            let perc_program = bank
+                .presets
+                .iter()
+                .find(|p| p.bank == 128 && p.program == 0)
+                .or_else(|| bank.presets.iter().find(|p| p.bank == 128))
+                .map(|p| p.program.clamp(0, 127) as u8)
+                .unwrap_or(0);
+            channel_bank[Synthesizer::PERCUSSION_CHANNEL] = 0;
+            channel_program[Synthesizer::PERCUSSION_CHANNEL] = perc_program;
+        }
         let mut inst = Self {
             synth: build_synth(&bank.font, sr, 1.0)?,
             bank,
             sample_rate: sr,
             sample_rate_supported: true,
             master_gain: 1.0,
-            channel_bank: [default_bank; 16],
-            channel_program: [default_program; 16],
+            channel_bank,
+            channel_program,
             channel_volume: [100; 16],
             sustain: [false; 16],
             left: vec![0.0; SCRATCH_FRAMES],
@@ -273,24 +395,19 @@ impl SoundFontInstrument {
         self.synth
             .set_master_volume(BASE_MASTER_VOLUME * self.master_gain);
         for ch in 0..16 {
-            // Preserve GM drums on channel 9 only when the SoundFont actually
-            // contains a percussion bank (bank >= 128).
-            let select_default =
-                ch != Synthesizer::PERCUSSION_CHANNEL || !self.bank.has_percussion_bank;
-            if select_default {
-                self.synth.process_midi_message(
-                    ch as i32,
-                    0xB0,
-                    CC_BANK_SELECT_MSB as i32,
-                    self.channel_bank[ch] as i32,
-                );
-                self.synth.process_midi_message(
-                    ch as i32,
-                    0xC0,
-                    self.channel_program[ch] as i32,
-                    0,
-                );
-            }
+            // On channel 9 (`PERCUSSION_CHANNEL`), `rustysynth` internally adds
+            // 128 to `CC_BANK_SELECT_MSB`, so sending `(channel_bank[9], channel_program[9])`
+            // selects bank 128 + bank, drum kit `program` when a percussion bank
+            // exists, and gracefully falls back to the default melodic preset when
+            // the SoundFont has no bank 128.
+            self.synth.process_midi_message(
+                ch as i32,
+                0xB0,
+                CC_BANK_SELECT_MSB as i32,
+                self.channel_bank[ch] as i32,
+            );
+            self.synth
+                .process_midi_message(ch as i32, 0xC0, self.channel_program[ch] as i32, 0);
             self.synth.process_midi_message(
                 ch as i32,
                 0xB0,
@@ -348,6 +465,10 @@ impl Instrument for SoundFontInstrument {
         }
         self.synth
             .process_midi_message(ch as i32, 0xB0, cc as i32, val as i32);
+    }
+
+    fn program_change(&mut self, channel: u8, bank: u8, program: u8) {
+        self.select_preset(channel, bank, program);
     }
 
     fn process(&mut self, out: &mut [f32], frames: usize) {
@@ -609,6 +730,259 @@ pub fn default_soundfont_path(scanned: &[SoundFontEntry]) -> Option<PathBuf> {
     default_soundfont_path_in_roots(&dedicated, &platform, scanned, env_override.as_deref())
 }
 
+/// Target local path where Surf caches [`DEFAULT_GM_SOUNDFONT`] (`A320U.sf2`).
+pub fn default_gm_soundfont_target_path() -> PathBuf {
+    surf_platform::soundfonts_dir().join(DEFAULT_GM_SOUNDFONT.filename)
+}
+
+/// Whether Surf may automatically download [`DEFAULT_GM_SOUNDFONT`] when no
+/// local SoundFont is installed.
+///
+/// Disabled when `SURF_DEFAULT_SOUNDFONT` is set (whether to `"builtin"` or a
+/// custom path) or when `SURF_AUTO_DOWNLOAD_SOUNDFONT` is `"0"` / `"false"` /
+/// `"off"` / `"no"`.
+pub fn auto_download_enabled() -> bool {
+    if std::env::var_os(DEFAULT_SOUNDFONT_ENV).is_some() {
+        return false;
+    }
+    if let Ok(raw) = std::env::var(AUTO_DOWNLOAD_ENV) {
+        let v = raw.trim();
+        if v == "0"
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("no")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Download [`DEFAULT_GM_SOUNDFONT`] (`A320U.sf2`) into Surf's local SoundFonts
+/// directory, verifying its SHA-256 digest before installing atomically.
+///
+/// If the target file already exists and matches the expected SHA-256 digest,
+/// returns immediately without making a network request.
+pub fn download_default_soundfont<F>(cancel: Option<&AtomicBool>, on_progress: F) -> Result<PathBuf>
+where
+    F: FnMut(DownloadProgress),
+{
+    let dest = default_gm_soundfont_target_path();
+    download_soundfont_verified(
+        DEFAULT_GM_SOUNDFONT.url,
+        &dest,
+        DEFAULT_GM_SOUNDFONT.sha256,
+        Some(DEFAULT_GM_SOUNDFONT.expected_bytes),
+        cancel,
+        on_progress,
+    )?;
+    Ok(dest)
+}
+
+/// Download a SoundFont from `url` to `dest`, streaming to a sibling temp file,
+/// verifying `expected_sha256` (hex, case-insensitive), and atomically renaming
+/// into place.
+pub fn download_soundfont_verified<F>(
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+    expected_bytes_hint: Option<u64>,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(DownloadProgress),
+{
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!("SoundFont download cancelled");
+    }
+
+    if dest.is_file()
+        && let Ok((actual_hash, file_len)) = file_sha256_hex(dest)
+        && actual_hash.eq_ignore_ascii_case(expected_sha256)
+    {
+        on_progress(DownloadProgress {
+            downloaded_bytes: file_len,
+            total_bytes: Some(file_len),
+        });
+        return Ok(());
+    }
+
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("could not create SoundFont directory {}", parent.display()))?;
+
+    // Avoid a short global or total-body timeout so slow links can finish
+    // downloading the 9.25 MiB SoundFont; use per-phase timeouts and a
+    // per-read stall timeout to catch dead connections instead.
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+
+    let response = agent
+        .get(url)
+        .call()
+        .with_context(|| format!("failed to download SoundFont from {url}"))?;
+    let total_bytes = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(expected_bytes_hint);
+    let max_bytes = expected_bytes_hint
+        .map(|n| n.saturating_add(1024 * 1024))
+        .unwrap_or(64 * 1024 * 1024);
+
+    let (part_path, mut part_file) = create_download_part_beside(dest)?;
+    struct TempPartGuard(Option<PathBuf>);
+    impl Drop for TempPartGuard {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let mut guard = TempPartGuard(Some(part_path.clone()));
+
+    let mut reader = response.into_body().into_reader();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_reported = 0u64;
+
+    on_progress(DownloadProgress {
+        downloaded_bytes: 0,
+        total_bytes,
+    });
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            bail!("SoundFont download cancelled");
+        }
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("error reading SoundFont stream from {url}"))?;
+        if n == 0 {
+            break;
+        }
+        downloaded = downloaded.saturating_add(n as u64);
+        if downloaded > max_bytes {
+            bail!("SoundFont download exceeded safety limit ({downloaded} > {max_bytes} bytes)");
+        }
+        hasher.update(&buf[..n]);
+        part_file
+            .write_all(&buf[..n])
+            .with_context(|| format!("could not write {}", part_path.display()))?;
+        if downloaded.saturating_sub(last_reported) >= 64 * 1024 {
+            last_reported = downloaded;
+            on_progress(DownloadProgress {
+                downloaded_bytes: downloaded,
+                total_bytes,
+            });
+        }
+    }
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!("SoundFont download cancelled");
+    }
+
+    let actual_hash = format_hex_lower(&hasher.finalize());
+    if !actual_hash.eq_ignore_ascii_case(expected_sha256) {
+        bail!(
+            "SoundFont SHA-256 mismatch for {}: expected {}, got {}",
+            dest.display(),
+            expected_sha256,
+            actual_hash
+        );
+    }
+
+    part_file
+        .sync_all()
+        .with_context(|| format!("could not flush {}", part_path.display()))?;
+    drop(part_file);
+
+    std::fs::rename(&part_path, dest)
+        .with_context(|| format!("could not install SoundFont to {}", dest.display()))?;
+    guard.0 = None;
+
+    on_progress(DownloadProgress {
+        downloaded_bytes: downloaded,
+        total_bytes: Some(downloaded),
+    });
+    Ok(())
+}
+
+fn create_download_part_beside(dest: &Path) -> Result<(PathBuf, File)> {
+    static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("soundfont.sf2");
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let nonce = NEXT_PART.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.download-{pid}-{nonce}.part"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("could not create {}", candidate.display()));
+            }
+        }
+    }
+    bail!(
+        "could not allocate temporary download file beside {}",
+        dest.display()
+    )
+}
+
+fn file_sha256_hex(path: &Path) -> Result<(String, u64)> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    Ok((format_hex_lower(&hasher.finalize()), total))
+}
+
+fn format_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn is_default_gm_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(DEFAULT_GM_SOUNDFONT.filename))
+}
+
 fn is_piano_hint_name(name: &str) -> bool {
     const PIANO_HINTS: &[&str] = &[
         "piano",
@@ -657,7 +1031,17 @@ fn default_soundfont_path_in_roots(
         return Some(PathBuf::from(trimmed));
     }
 
-    // 1. Piano-named bank in Surf's dedicated dirs (in priority order).
+    // 1. Default General MIDI bank (`A320U.sf2`) in Surf's dedicated dirs.
+    for root in dedicated_roots {
+        if let Some(entry) = scanned
+            .iter()
+            .find(|e| entry_in_root(&e.path, root) && is_default_gm_filename(&e.path))
+        {
+            return Some(entry.path.clone());
+        }
+    }
+
+    // 2. Piano-named bank in Surf's dedicated dirs (in priority order).
     for root in dedicated_roots {
         if let Some(entry) = scanned
             .iter()
@@ -667,14 +1051,23 @@ fn default_soundfont_path_in_roots(
         }
     }
 
-    // 2. Any bank explicitly placed in Surf's dedicated dirs (in priority order).
+    // 3. Any bank explicitly placed in Surf's dedicated dirs (in priority order).
     for root in dedicated_roots {
         if let Some(entry) = scanned.iter().find(|e| entry_in_root(&e.path, root)) {
             return Some(entry.path.clone());
         }
     }
 
-    // 3. Piano-named bank in OS shared/system SoundFont dirs (in priority order).
+    // 4. Default GM bank in OS shared/system SoundFont dirs, then piano-named
+    //    banks there.
+    for root in platform_roots {
+        if let Some(entry) = scanned
+            .iter()
+            .find(|e| entry_in_root(&e.path, root) && is_default_gm_filename(&e.path))
+        {
+            return Some(entry.path.clone());
+        }
+    }
     for root in platform_roots {
         if let Some(entry) = scanned
             .iter()
@@ -684,8 +1077,11 @@ fn default_soundfont_path_in_roots(
         }
     }
 
-    // 4. Piano-named bank from any other scanned location (never adopt an
-    //    arbitrary non-piano bank such as a drum kit or GM bank).
+    // 5. Default GM bank from any other scanned location, then piano-named
+    //    banks (never adopt an arbitrary non-piano bank such as a drum kit).
+    if let Some(entry) = scanned.iter().find(|e| is_default_gm_filename(&e.path)) {
+        return Some(entry.path.clone());
+    }
     scanned
         .iter()
         .find(|e| is_piano_hint_name(&e.name))
@@ -708,6 +1104,26 @@ fn display_name_for_path(path: &Path) -> String {
 /// without committing multi-megabyte binary SoundFonts to Git.
 #[doc(hidden)]
 pub fn synthetic_test_sf2() -> Vec<u8> {
+    synthetic_sf2_with_presets("Surf Test Piano", &[(0, 0, "Test Piano")])
+}
+
+/// Construct a multi-preset SoundFont 2.01 file in memory with melodic GM
+/// presets (`0:0 Test Piano`, `0:40 Test Violin`) and percussion presets
+/// (`128:0 Test Standard Kit`, `128:32 Test Jazz Kit`).
+#[doc(hidden)]
+pub fn synthetic_gm_test_sf2() -> Vec<u8> {
+    synthetic_sf2_with_presets(
+        "Surf Test GM",
+        &[
+            (0, 0, "Test Piano"),
+            (0, 40, "Test Violin"),
+            (128, 0, "Test Standard Kit"),
+            (128, 32, "Test Jazz Kit"),
+        ],
+    )
+}
+
+fn synthetic_sf2_with_presets(bank_name: &str, preset_specs: &[(u16, u16, &str)]) -> Vec<u8> {
     fn push_chunk(dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
         dst.extend_from_slice(id);
         dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -741,7 +1157,12 @@ pub fn synthetic_test_sf2() -> Vec<u8> {
     let mut info = Vec::new();
     push_chunk(&mut info, b"ifil", &[2, 0, 1, 0]); // SF2 version 2.01
     push_chunk(&mut info, b"isng", b"EMU8000\0");
-    push_chunk(&mut info, b"INAM", b"Surf Test Piano\0");
+    let mut inam = bank_name.as_bytes().to_vec();
+    inam.push(0);
+    if inam.len() % 2 == 1 {
+        inam.push(0);
+    }
+    push_chunk(&mut info, b"INAM", &inam);
 
     // 2. sdta list: 109-sample single cycle (~440.37 Hz at 48 kHz) repeated for
     // clean interpolation plus 46 trailing zero samples per SF2 spec.
@@ -768,39 +1189,44 @@ pub fn synthetic_test_sf2() -> Vec<u8> {
     // 3. pdta list
     let mut pdta = Vec::new();
 
-    // phdr: 1 preset + terminal EOP (38 bytes each)
-    let mut phdr = Vec::with_capacity(38 * 2);
-    phdr.extend_from_slice(&fixed20("Test Piano"));
-    phdr.extend_from_slice(&0u16.to_le_bytes()); // preset = 0
-    phdr.extend_from_slice(&0u16.to_le_bytes()); // bank = 0
-    phdr.extend_from_slice(&0u16.to_le_bytes()); // preset_bag_ndx = 0
-    phdr.extend_from_slice(&0u32.to_le_bytes()); // library
-    phdr.extend_from_slice(&0u32.to_le_bytes()); // genre
-    phdr.extend_from_slice(&0u32.to_le_bytes()); // morphology
+    // phdr: N presets + terminal EOP (38 bytes each)
+    let count = preset_specs.len() as u16;
+    let mut phdr = Vec::with_capacity(38 * (preset_specs.len() + 1));
+    for (idx, &(bank, program, name)) in preset_specs.iter().enumerate() {
+        phdr.extend_from_slice(&fixed20(name));
+        phdr.extend_from_slice(&program.to_le_bytes());
+        phdr.extend_from_slice(&bank.to_le_bytes());
+        phdr.extend_from_slice(&(idx as u16).to_le_bytes()); // preset_bag_ndx
+        phdr.extend_from_slice(&0u32.to_le_bytes()); // library
+        phdr.extend_from_slice(&0u32.to_le_bytes()); // genre
+        phdr.extend_from_slice(&0u32.to_le_bytes()); // morphology
+    }
     // Terminal EOP
     phdr.extend_from_slice(&fixed20("EOP"));
     phdr.extend_from_slice(&0u16.to_le_bytes());
     phdr.extend_from_slice(&0u16.to_le_bytes());
-    phdr.extend_from_slice(&1u16.to_le_bytes()); // preset_bag_ndx = 1
+    phdr.extend_from_slice(&count.to_le_bytes()); // preset_bag_ndx
     phdr.extend_from_slice(&0u32.to_le_bytes());
     phdr.extend_from_slice(&0u32.to_le_bytes());
     phdr.extend_from_slice(&0u32.to_le_bytes());
     push_chunk(&mut pdta, b"phdr", &phdr);
 
-    // pbag: 1 zone + terminal (4 bytes each)
-    let mut pbag = Vec::with_capacity(8);
-    pbag.extend_from_slice(&0u16.to_le_bytes()); // gen_ndx = 0
-    pbag.extend_from_slice(&0u16.to_le_bytes()); // mod_ndx = 0
-    pbag.extend_from_slice(&1u16.to_le_bytes()); // terminal gen_ndx = 1
-    pbag.extend_from_slice(&0u16.to_le_bytes());
+    // pbag: N zones + terminal (4 bytes each)
+    let mut pbag = Vec::with_capacity(4 * (preset_specs.len() + 1));
+    for idx in 0..=preset_specs.len() {
+        pbag.extend_from_slice(&(idx as u16).to_le_bytes()); // gen_ndx
+        pbag.extend_from_slice(&0u16.to_le_bytes()); // mod_ndx
+    }
     push_chunk(&mut pdta, b"pbag", &pbag);
 
     // pmod: terminal only (10 zero bytes)
     push_chunk(&mut pdta, b"pmod", &[0u8; 10]);
 
-    // pgen: 1 generator (instrument = 0) + terminal (4 bytes each)
-    let mut pgen = Vec::with_capacity(8);
-    push_gen(&mut pgen, 41, 0); // oper 41 = instrument
+    // pgen: N instrument-0 generators + terminal (4 bytes each)
+    let mut pgen = Vec::with_capacity(4 * (preset_specs.len() + 1));
+    for _ in 0..preset_specs.len() {
+        push_gen(&mut pgen, 41, 0); // oper 41 = instrument 0
+    }
     push_gen(&mut pgen, 0, 0); // terminal
     push_chunk(&mut pdta, b"pgen", &pgen);
 
@@ -1223,5 +1649,178 @@ mod tests {
         assert!(dirs.contains(&PathBuf::from("/usr/share/sounds/sf2")));
         #[cfg(windows)]
         assert!(dirs.contains(&PathBuf::from(r"C:\SoundFonts")));
+    }
+
+    #[test]
+    fn gm_bank_resolves_melodic_and_drum_presets_and_survives_sample_rate_change() {
+        let bank = SoundFontBank::from_bytes("Test GM", &synthetic_gm_test_sf2()).unwrap();
+        assert!(bank.has_percussion_bank());
+        assert_eq!(bank.presets().len(), 4);
+        assert_eq!(bank.preset_name(0, 0, 0), Some("Test Piano"));
+        assert_eq!(bank.preset_name(0, 0, 40), Some("Test Violin"));
+        assert_eq!(
+            bank.preset_name(DRUM_CHANNEL, 0, 0),
+            Some("Test Standard Kit")
+        );
+        assert_eq!(bank.preset_name(DRUM_CHANNEL, 0, 32), Some("Test Jazz Kit"));
+        // Missing kit on drum channel falls back to bank 128 program 0.
+        assert_eq!(
+            bank.preset_name(DRUM_CHANNEL, 0, 99),
+            Some("Test Standard Kit")
+        );
+
+        let mut inst = bank.instantiate(48_000).unwrap();
+        inst.program_change(1, 0, 40);
+        inst.program_change(DRUM_CHANNEL, 0, 32);
+        assert_eq!(inst.channel_program[1], 40);
+        assert_eq!(inst.channel_program[DRUM_CHANNEL as usize], 32);
+
+        inst.set_sample_rate(44_100.0);
+        assert_eq!(inst.channel_program[1], 40);
+        assert_eq!(inst.channel_program[DRUM_CHANNEL as usize], 32);
+
+        inst.note_on(1, 69, 100);
+        inst.note_on(DRUM_CHANNEL, 36, 100);
+        let mut buf = vec![0.0f32; 4410 * 2];
+        inst.process(&mut buf, 4410);
+        assert!(rms(&buf) > 1e-3);
+    }
+
+    #[test]
+    fn default_selection_prefers_a320u_over_other_dedicated_banks() {
+        let root = std::env::temp_dir().join(format!("surf-sf2-a320u-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dedicated = root.join("soundfonts");
+        std::fs::create_dir_all(&dedicated).unwrap();
+        let bytes = synthetic_test_sf2();
+        let piano = dedicated.join("AcousticPiano.sf2");
+        let a320u = dedicated.join("A320U.sf2");
+        std::fs::write(&piano, &bytes).unwrap();
+        std::fs::write(&a320u, &bytes).unwrap();
+
+        let scanned = scan_dirs(std::slice::from_ref(&dedicated));
+        let chosen =
+            default_soundfont_path_in_roots(std::slice::from_ref(&dedicated), &[], &scanned, None);
+        assert_eq!(chosen, Some(a320u));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_soundfont_verified_succeeds_caches_rejects_bad_hash_and_cancels() {
+        use std::net::TcpListener;
+
+        let payload = synthetic_gm_test_sf2();
+        let expected_hash = format_hex_lower(&Sha256::digest(&payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&server_payload);
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("surf-sf2-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("A320U.sf2");
+        let url = format!("http://{addr}/A320U.sf2");
+
+        // 1. Pre-cancelled download fails without creating the file.
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            download_soundfont_verified(
+                &url,
+                &dest,
+                &expected_hash,
+                Some(payload.len() as u64),
+                Some(&cancelled),
+                |_| {},
+            )
+            .is_err()
+        );
+        assert!(!dest.exists());
+
+        // 2. Bad SHA-256 fails and cleans up its temp `.part` file.
+        let err = download_soundfont_verified(
+            &url,
+            &dest,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            Some(payload.len() as u64),
+            None,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+        assert!(!dest.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(leftovers.is_empty(), "temp .part file should be cleaned up");
+
+        // 3. Valid SHA-256 succeeds and installs a parseable SF2.
+        let mut last = DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: None,
+        };
+        download_soundfont_verified(
+            &url,
+            &dest,
+            &expected_hash,
+            Some(payload.len() as u64),
+            None,
+            |p| last = p,
+        )
+        .unwrap();
+        assert_eq!(last.downloaded_bytes, payload.len() as u64);
+        assert_eq!(last.total_bytes, Some(payload.len() as u64));
+        let loaded = SoundFontBank::load(&dest).unwrap();
+        assert_eq!(loaded.presets().len(), 4);
+
+        // 4. Subsequent call hits the verified local cache (no 3rd request needed).
+        download_soundfont_verified(
+            "http://127.0.0.1:1/unreachable",
+            &dest,
+            &expected_hash,
+            Some(payload.len() as u64),
+            None,
+            |_| {},
+        )
+        .unwrap();
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_gm_bank_distinguishes_solo_piano_from_full_gm_bank() {
+        let solo = test_bank();
+        assert!(!solo.has_percussion_bank());
+        assert!(!solo.is_gm_bank());
+        // A solo piano bank must not report its piano preset for MIDI channel 10.
+        assert_eq!(solo.preset_name(DRUM_CHANNEL, 0, 0), None);
+        assert_eq!(solo.preset_name(0, 0, 40), None);
+
+        let partial_gm = SoundFontBank::from_bytes("Partial GM", &synthetic_gm_test_sf2()).unwrap();
+        assert!(partial_gm.has_percussion_bank());
+        assert!(
+            !partial_gm.is_gm_bank(),
+            "a 4-preset bank should not be mistaken for a full GM bank"
+        );
+
+        let mut specs: Vec<(u16, u16, &str)> = (0..128).map(|p| (0, p, "GM Voice")).collect();
+        specs.push((128, 0, "Standard Kit"));
+        let full_bytes = synthetic_sf2_with_presets("Full GM", &specs);
+        let full_gm = SoundFontBank::from_bytes("Full GM", &full_bytes).unwrap();
+        assert!(full_gm.is_gm_bank());
     }
 }

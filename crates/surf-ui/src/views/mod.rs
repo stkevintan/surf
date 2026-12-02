@@ -40,12 +40,26 @@ pub fn bpm_label(bpm: f64) -> String {
     }
 }
 
-/// What a track plays: its plugin or SoundFont name, or Surf Piano. An
-/// instrument that would not load says so, since its track falls back to the
-/// piano.
+/// What a track plays: its plugin or SoundFont name, or its GM instrument /
+/// Surf Piano. An instrument that would not load says so, since its track falls
+/// back to the default instrument.
 pub fn instrument_name(s: &Session, track: &surf_core::project::Track) -> String {
     match &track.instrument {
-        None => "Surf Piano".to_string(),
+        None => {
+            if let Some(preset) = s.track_preset_name(track) {
+                preset
+            } else if let Some(bank) = s.default_soundfont() {
+                if track.channel == surf_core::song::DRUM_CHANNEL {
+                    format!("{} (no drums)", bank.name())
+                } else if track.program != 0 || track.bank != 0 {
+                    format!("{} (no GM #{:03})", bank.name(), track.program + 1)
+                } else {
+                    bank.name().to_string()
+                }
+            } else {
+                "Surf Piano".to_string()
+            }
+        }
         Some(path) => {
             let name = s
                 .rack
@@ -61,6 +75,11 @@ pub fn instrument_name(s: &Session, track: &surf_core::project::Track) -> String
                 format!("{name} (offline)")
             } else if s.is_loading_instrument(path) {
                 format!("{name} (loading…)")
+            } else if let Some(bank) = s.soundfont_bank(path)
+                && bank.presets().len() > 1
+                && let Some(preset) = s.track_preset_name(track)
+            {
+                format!("{name} · {preset}")
             } else {
                 name
             }

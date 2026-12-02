@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::gm;
 use crate::song::{
     self, CC_SUSTAIN, ControlChange, Hand, MAX_VOICE, Song, Tempo, TimedControl, TimedNote,
     Timeline, normalize_tempos,
@@ -125,11 +126,17 @@ pub struct Track {
     pub solo: bool,
     /// Linear gain, 0.0..=1.5.
     pub volume: f32,
-    /// The plugin the track plays (a `.vst3` / VST2 path), or None for the
-    /// built-in piano. Tracks naming the same plugin share one instance and
-    /// are told apart by [`Track::channel`].
+    /// The plugin or SoundFont the track plays (`.vst3`, VST2, or `.sf2` path),
+    /// or `None` for the default GM SoundFont / built-in piano. Tracks naming
+    /// the same plugin share one instance and are told apart by [`Track::channel`].
     #[serde(default)]
     pub instrument: Option<PathBuf>,
+    /// General MIDI / SoundFont bank MSB (`0..=127`, default `0`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bank: u8,
+    /// General MIDI / SoundFont program number (`0..=127`, default `0` = Acoustic Grand Piano).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub program: u8,
     /// Optional default piano hand for notes on this track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hand: Option<Hand>,
@@ -177,6 +184,8 @@ impl Project {
             solo: false,
             volume: 1.0,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: Vec::new(),
         });
@@ -190,6 +199,8 @@ impl Project {
         for t in &mut self.tracks {
             max = max.max(t.id.0);
             t.channel = t.channel.min(15);
+            t.bank &= 127;
+            t.program &= 127;
             t.volume = t.volume.clamp(0.0, 1.5);
             for r in &mut t.regions {
                 max = max.max(r.id.0);
@@ -307,15 +318,21 @@ impl Project {
             region.sort_notes();
             region.sort_controls();
             let id = p.alloc();
+            let explicit_program = song.channel_programs.get(&channel).copied();
+            let (bank, program) = explicit_program
+                .map(|(b, prog)| (b & 127, prog & 127))
+                .unwrap_or((0, 0));
             p.tracks.push(Track {
                 id,
-                name: track_name(channel, several),
+                name: track_name(channel, explicit_program.map(|(_, prog)| prog), several),
                 color: index,
                 channel,
                 mute: false,
                 solo: false,
                 volume: 1.0,
                 instrument: None,
+                bank,
+                program,
                 hand: None,
                 regions: vec![region],
             });
@@ -327,13 +344,97 @@ impl Project {
     /// tick, on its track's channel. Notes past their region's end are not
     /// part of it; control events up to and including the region end are kept
     /// so a pedal-up on the boundary fires cleanly.
+    ///
+    /// When multiple active tracks target the same MIDI channel with different
+    /// `(bank, program)` patches, melodic tracks are automatically remapped to
+    /// an unused (or matching-patch) melodic channel so instrument assignments
+    /// are preserved across export.
     pub fn to_song(&self) -> Song {
+        self.to_song_with_warnings().0
+    }
+
+    /// Like [`Project::to_song`], also returning descriptions of any track
+    /// patch conflicts that MIDI's 16-channel model cannot resolve (for example
+    /// two distinct drum kits on channel 10 or more than 15 distinct melodic
+    /// patches).
+    pub fn to_song_with_warnings(&self) -> (Song, Vec<String>) {
         let mut s = Song::empty();
         s.name = self.name.clone();
         s.ppq = self.ppq;
         s.tempos = self.tempos.clone();
         s.time_signature = self.time_signature;
-        for t in &self.tracks {
+
+        let active_tracks: Vec<(usize, u8, (u8, u8))> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, t)| {
+                let has_note = t
+                    .regions
+                    .iter()
+                    .any(|r| r.notes.iter().any(|n| n.start < r.len));
+                let has_ctrl = !track_controls(t).is_empty();
+                (has_note || has_ctrl).then_some((
+                    idx,
+                    t.channel.min(15),
+                    (t.bank & 127, t.program & 127),
+                ))
+            })
+            .collect();
+
+        let mut assigned: [Option<(u8, u8)>; 16] = [None; 16];
+        let mut export_channel: Vec<Option<u8>> = vec![None; self.tracks.len()];
+        let mut warnings: Vec<String> = Vec::new();
+
+        // Pass 1: preserve each active track's preferred channel whenever it is
+        // free or already assigned the exact same `(bank, program)` patch.
+        for &(idx, preferred, patch) in &active_tracks {
+            match assigned[preferred as usize] {
+                None => {
+                    assigned[preferred as usize] = Some(patch);
+                    export_channel[idx] = Some(preferred);
+                }
+                Some(existing) if existing == patch => {
+                    export_channel[idx] = Some(preferred);
+                }
+                Some(_) => {}
+            }
+        }
+
+        // Pass 2: remap colliding melodic tracks to a matching or unused
+        // melodic channel; report conflicts that MIDI cannot represent.
+        for &(idx, preferred, patch) in &active_tracks {
+            if export_channel[idx].is_some() {
+                continue;
+            }
+            if preferred == song::DRUM_CHANNEL {
+                warnings.push(format!(
+                    "{} (Ch 10 drum kit conflict)",
+                    self.tracks[idx].name
+                ));
+                export_channel[idx] = Some(song::DRUM_CHANNEL);
+                continue;
+            }
+            let target = (0..16u8)
+                .find(|&c| c != song::DRUM_CHANNEL && assigned[c as usize] == Some(patch))
+                .or_else(|| {
+                    (0..16u8).find(|&c| c != song::DRUM_CHANNEL && assigned[c as usize].is_none())
+                });
+            if let Some(ch) = target {
+                assigned[ch as usize] = Some(patch);
+                export_channel[idx] = Some(ch);
+            } else {
+                warnings.push(format!(
+                    "{} (no free melodic MIDI channel)",
+                    self.tracks[idx].name
+                ));
+                export_channel[idx] = Some(preferred);
+            }
+        }
+
+        for &(idx, _, _) in &active_tracks {
+            let t = &self.tracks[idx];
+            let ch = export_channel[idx].unwrap_or_else(|| t.channel.min(15));
             for r in &t.regions {
                 for n in &r.notes {
                     if n.start >= r.len {
@@ -342,7 +443,7 @@ impl Project {
                     s.notes.push(song::Note {
                         key: n.key,
                         velocity: n.velocity,
-                        channel: t.channel,
+                        channel: ch,
                         start_tick: r.start + n.start,
                         duration_ticks: n.len.min(r.len - n.start).max(1),
                     });
@@ -352,14 +453,20 @@ impl Project {
                 s.controls.push(ControlChange {
                     controller,
                     value,
-                    channel: t.channel,
+                    channel: ch,
                     tick,
                 });
             }
         }
+
+        for (ch, patch) in assigned.iter().enumerate() {
+            if let Some(patch) = *patch {
+                s.channel_programs.insert(ch as u8, patch);
+            }
+        }
         s.notes.sort_by_key(|n| (n.start_tick, n.key));
         s.controls.sort_by_key(|c| c.tick);
-        s
+        (s, warnings)
     }
 
     /// Whether a track should sound, given mute and solo across tracks.
@@ -535,9 +642,14 @@ impl Project {
     }
 }
 
-fn track_name(channel: u8, several: bool) -> String {
+fn track_name(channel: u8, explicit_program: Option<u8>, several: bool) -> String {
     if channel == song::DRUM_CHANNEL {
-        "Drums".to_string()
+        match explicit_program {
+            Some(prog) if prog != 0 => gm::drum_kit_name(prog).to_string(),
+            _ => "Drums".to_string(),
+        }
+    } else if let Some(prog) = explicit_program {
+        gm::instrument_name(prog).to_string()
     } else if several {
         format!("Channel {}", channel + 1)
     } else {
@@ -1021,6 +1133,8 @@ mod tests {
             mute: false,
             solo: false,
             instrument: None,
+            bank: 0,
+            program: 0,
             hand: None,
             regions: vec![
                 Region {
@@ -1083,5 +1197,147 @@ mod tests {
             .map(|c| (c.tick, c.value))
             .collect();
         assert_eq!(cc_none, vec![(0, 127), (960, 0)]);
+    }
+
+    #[test]
+    fn to_song_remaps_conflicting_melodic_patches_and_reports_drum_conflict() {
+        let mut p = Project::empty();
+        // Track 0: Piano (0, 0) on channel 0.
+        p.tracks[0].name = "Piano".to_string();
+        p.tracks[0].channel = 0;
+        p.tracks[0].bank = 0;
+        p.tracks[0].program = 0;
+        let r0 = p.alloc();
+        let n0 = p.alloc();
+        p.tracks[0].regions.push(Region {
+            id: r0,
+            name: "Piano".to_string(),
+            start: 0,
+            len: 960,
+            notes: vec![Note {
+                id: n0,
+                key: 60,
+                velocity: 90,
+                start: 0,
+                len: 480,
+                hand: None,
+                voice: 0,
+            }],
+            controls: Vec::new(),
+        });
+
+        // Track 1: Violin (0, 40) ALSO on channel 0 — must remap instead of
+        // overwriting Piano (0, 0).
+        let t1 = p.alloc();
+        let r1 = p.alloc();
+        let n1 = p.alloc();
+        p.tracks.push(Track {
+            id: t1,
+            name: "Violin".to_string(),
+            color: 1,
+            channel: 0,
+            mute: false,
+            solo: false,
+            volume: 1.0,
+            instrument: None,
+            bank: 0,
+            program: 40,
+            hand: None,
+            regions: vec![Region {
+                id: r1,
+                name: "Violin".to_string(),
+                start: 0,
+                len: 960,
+                notes: vec![Note {
+                    id: n1,
+                    key: 67,
+                    velocity: 85,
+                    start: 0,
+                    len: 480,
+                    hand: None,
+                    voice: 0,
+                }],
+                controls: Vec::new(),
+            }],
+        });
+
+        let (song, warnings) = p.to_song_with_warnings();
+        assert!(warnings.is_empty(), "melodic conflict should remap cleanly");
+        assert_eq!(song.channel_programs.get(&0), Some(&(0, 0)));
+        assert_eq!(song.channel_programs.get(&1), Some(&(0, 40)));
+        let piano_ch = song.notes.iter().find(|n| n.key == 60).unwrap().channel;
+        let violin_ch = song.notes.iter().find(|n| n.key == 67).unwrap().channel;
+        assert_eq!(piano_ch, 0);
+        assert_eq!(violin_ch, 1);
+
+        // Two distinct drum kits on channel 9 cannot be remapped off channel 9;
+        // export must surface a conflict warning.
+        let t2 = p.alloc();
+        let r2 = p.alloc();
+        let n2 = p.alloc();
+        p.tracks.push(Track {
+            id: t2,
+            name: "Standard Drums".to_string(),
+            color: 2,
+            channel: song::DRUM_CHANNEL,
+            mute: false,
+            solo: false,
+            volume: 1.0,
+            instrument: None,
+            bank: 0,
+            program: 0,
+            hand: None,
+            regions: vec![Region {
+                id: r2,
+                name: "D1".to_string(),
+                start: 0,
+                len: 960,
+                notes: vec![Note {
+                    id: n2,
+                    key: 36,
+                    velocity: 100,
+                    start: 0,
+                    len: 240,
+                    hand: None,
+                    voice: 0,
+                }],
+                controls: Vec::new(),
+            }],
+        });
+        let t3 = p.alloc();
+        let r3 = p.alloc();
+        let n3 = p.alloc();
+        p.tracks.push(Track {
+            id: t3,
+            name: "Jazz Drums".to_string(),
+            color: 3,
+            channel: song::DRUM_CHANNEL,
+            mute: false,
+            solo: false,
+            volume: 1.0,
+            instrument: None,
+            bank: 0,
+            program: 32,
+            hand: None,
+            regions: vec![Region {
+                id: r3,
+                name: "D2".to_string(),
+                start: 0,
+                len: 960,
+                notes: vec![Note {
+                    id: n3,
+                    key: 38,
+                    velocity: 100,
+                    start: 0,
+                    len: 240,
+                    hand: None,
+                    voice: 0,
+                }],
+                controls: Vec::new(),
+            }],
+        });
+        let (_, drum_warnings) = p.to_song_with_warnings();
+        assert_eq!(drum_warnings.len(), 1);
+        assert!(drum_warnings[0].contains("Jazz Drums"));
     }
 }

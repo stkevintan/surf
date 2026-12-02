@@ -11,10 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use surf_audio::Instrument;
 use surf_audio::render::{RenderOptions, render_with_instrument};
-use surf_audio::soundfont::{SoundFontBank, synthetic_test_sf2};
+use surf_audio::soundfont::{SoundFontBank, synthetic_gm_test_sf2, synthetic_test_sf2};
 use surf_core::document::Document;
 use surf_core::project::{Note, Project, Region, Track};
-use surf_core::song::{CC_SUSTAIN, Hand, Tempo, TempoCurve, TimedControl, TimedNote, Timeline};
+use surf_core::song::{
+    CC_SUSTAIN, DRUM_CHANNEL, Hand, Tempo, TempoCurve, TimedControl, TimedNote, Timeline,
+};
 use surf_plugin::client::{RenderNote, TEST_PLUGIN_EXTENSION, VstClient};
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -272,6 +274,77 @@ fn verify_soundfont_engine(dir: &Path) -> Result<(f32, f32)> {
         );
     }
 
+    // Exercise multi-preset GM SoundFont program selection (melodic + channel 10 drums)
+    // and SMF Bank Select + Program Change round-trip.
+    let gm_sf2 = synthetic_gm_test_sf2();
+    let gm_bank = SoundFontBank::from_bytes("SelfCheck GM", &gm_sf2)
+        .context("failed to parse synthetic GM SoundFont 2 bank")?;
+    if !gm_bank.has_percussion_bank() {
+        bail!("synthetic GM SoundFont missing bank 128 percussion preset");
+    }
+    let mut gm_inst = gm_bank
+        .instantiate(SAMPLE_RATE)
+        .context("failed to instantiate GM SoundFont instrument")?;
+    gm_inst.program_change(0, 0, 40);
+    gm_inst.note_on(0, 60, 100);
+    let mut violin_peak = 0.0f32;
+    for _ in 0..4 {
+        gm_inst.process(&mut buf, 256);
+        for &s in &buf {
+            violin_peak = violin_peak.max(s.abs());
+        }
+    }
+    gm_inst.all_notes_off();
+    if violin_peak < 0.01 {
+        bail!("GM SoundFont melodic program 40 produced silence (peak {violin_peak:.4})");
+    }
+
+    gm_inst.program_change(DRUM_CHANNEL, 0, 0);
+    gm_inst.note_on(DRUM_CHANNEL, 36, 110);
+    let mut drum_peak = 0.0f32;
+    for _ in 0..4 {
+        gm_inst.process(&mut buf, 256);
+        for &s in &buf {
+            drum_peak = drum_peak.max(s.abs());
+        }
+    }
+    gm_inst.all_notes_off();
+    if drum_peak < 0.01 {
+        bail!("GM SoundFont channel 10 drum kit produced silence (peak {drum_peak:.4})");
+    }
+
+    let mut gm_proj = Project::empty();
+    gm_proj.tracks[0].program = 40;
+    gm_proj.tracks[0].bank = 0;
+    let gm_reg = gm_proj.alloc();
+    let gm_note = gm_proj.alloc();
+    gm_proj.tracks[0].regions.push(Region {
+        id: gm_reg,
+        name: "Violin".to_string(),
+        start: 0,
+        len: 480,
+        notes: vec![Note {
+            id: gm_note,
+            key: 64,
+            velocity: 96,
+            start: 0,
+            len: 480,
+            hand: None,
+            voice: 0,
+        }],
+        controls: Vec::new(),
+    });
+    let smf_bytes =
+        surf_midi::smf::to_bytes(&gm_proj.to_song()).context("failed to encode GM SMF")?;
+    let reloaded =
+        surf_midi::smf::from_bytes(&smf_bytes, "gm-check").context("failed to decode GM SMF")?;
+    if reloaded.channel_programs.get(&0) != Some(&(0, 40)) {
+        bail!(
+            "GM Program Change did not round-trip through SMF: {:?}",
+            reloaded.channel_programs
+        );
+    }
+
     Ok((sf_live_peak, report.peak))
 }
 
@@ -294,6 +367,8 @@ fn verify_hands_and_tempo_curves(dir: &Path) -> Result<f64> {
         solo: false,
         volume: 0.85,
         instrument: Default::default(),
+        bank: 0,
+        program: 0,
         regions: vec![Region {
             id: r_id,
             name: "Rubato".to_string(),

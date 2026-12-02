@@ -111,6 +111,11 @@ pub struct Ui {
     pub roll_top_key: u8,
     pub roll_scroll_x: f32,
     pub library_query: String,
+    /// Expanded General MIDI family in the Library (`0..16` for GM melodic
+    /// families, `16` for Drum Kits).
+    pub expanded_gm_family: Option<usize>,
+    /// Custom SoundFont path whose preset list is expanded in the Library.
+    pub expanded_sf2_presets: Option<std::path::PathBuf>,
     pub musical_typing: bool,
     pub typing_octave: i8,
     pub metronome: bool,
@@ -227,6 +232,8 @@ impl Default for Ui {
             roll_top_key: 86,
             roll_scroll_x: 0.0,
             library_query: String::new(),
+            expanded_gm_family: Some(0),
+            expanded_sf2_presets: None,
             musical_typing: false,
             typing_octave: 0,
             metronome: false,

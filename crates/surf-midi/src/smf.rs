@@ -1,19 +1,19 @@
 //! Standard MIDI File import and export.
 //!
 //! Import pairs note-on/off per `(channel, key)`, keeps the tempo map, time
-//! signature, and CC 64 sustain pedal events as first-class controls, and drops
-//! the drum channel. Export writes a type-1 file: a conductor track, then one
-//! note/control track.
+//! signature, CC 64 sustain pedal events, drum channel tracks, and initial
+//! Bank Select (CC 0) + Program Change patches per channel. Export writes a
+//! type-1 file: a conductor track, then one note/control/program track.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use midly::num::{u4, u7, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
-use surf_core::song::{
-    CC_SUSTAIN, ControlChange, DRUM_CHANNEL, Note, Song, Tempo, TempoCurve, normalize_tempos,
-};
+use surf_core::song::{CC_SUSTAIN, ControlChange, Note, Song, Tempo, TempoCurve, normalize_tempos};
+
+const CC_BANK_SELECT_MSB: u8 = 0;
 
 pub fn load(path: impl AsRef<Path>) -> Result<Song> {
     let path = path.as_ref();
@@ -44,17 +44,26 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
         }
     };
 
+    enum PatchEvent {
+        BankMsb { ch: u8, value: u8 },
+        Program { ch: u8, program: u8 },
+        NoteOn { ch: u8 },
+    }
+
     let mut tempos = Vec::new();
     let mut time_signature = (4u8, 4u8);
     let mut notes: Vec<Note> = Vec::new();
     let mut controls: Vec<ControlChange> = Vec::new();
+    // (tick, order, track_idx, event_idx, event)
+    // Order at the same tick: Bank Select MSB (0) -> Program Change (1) -> NoteOn (2).
+    let mut patch_events: Vec<(u64, u8, usize, usize, PatchEvent)> = Vec::new();
 
-    for track in smf.tracks.iter() {
+    for (track_idx, track) in smf.tracks.iter().enumerate() {
         let mut tick = 0u64;
         // (channel, key) -> stack of (start_tick, velocity)
         let mut open: HashMap<(u8, u8), Vec<(u64, u8)>> = HashMap::new();
 
-        for event in track {
+        for (event_idx, event) in track.iter().enumerate() {
             tick += event.delta.as_int() as u64;
             match event.kind {
                 TrackEventKind::Meta(MetaMessage::Tempo(_)) if smpte_bpm.is_some() => {}
@@ -78,6 +87,13 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
                             if vel == 0 {
                                 close_note(&mut open, &mut notes, ch, key.as_int(), tick);
                             } else {
+                                patch_events.push((
+                                    tick,
+                                    2,
+                                    track_idx,
+                                    event_idx,
+                                    PatchEvent::NoteOn { ch },
+                                ));
                                 open.entry((ch, key.as_int()))
                                     .or_default()
                                     .push((tick, vel));
@@ -85,6 +101,20 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
                         }
                         MidiMessage::NoteOff { key, .. } => {
                             close_note(&mut open, &mut notes, ch, key.as_int(), tick);
+                        }
+                        MidiMessage::Controller { controller, value }
+                            if controller.as_int() == CC_BANK_SELECT_MSB =>
+                        {
+                            patch_events.push((
+                                tick,
+                                0,
+                                track_idx,
+                                event_idx,
+                                PatchEvent::BankMsb {
+                                    ch,
+                                    value: value.as_int(),
+                                },
+                            ));
                         }
                         MidiMessage::Controller { controller, value }
                             if controller.as_int() == CC_SUSTAIN =>
@@ -95,6 +125,18 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
                                 channel: ch,
                                 tick,
                             });
+                        }
+                        MidiMessage::ProgramChange { program } => {
+                            patch_events.push((
+                                tick,
+                                1,
+                                track_idx,
+                                event_idx,
+                                PatchEvent::Program {
+                                    ch,
+                                    program: program.as_int(),
+                                },
+                            ));
                         }
                         _ => {}
                     }
@@ -122,15 +164,59 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
     }
     normalize_tempos(&mut tempos);
 
-    // Drum tracks are not useful in a piano roll.
-    notes.retain(|n| n.channel != DRUM_CHANNEL && n.key <= 127);
+    notes.retain(|n| n.key <= 127);
     notes.sort_by(|a, b| {
         a.start_tick
             .cmp(&b.start_tick)
             .then_with(|| a.key.cmp(&b.key))
     });
-    controls.retain(|c| c.channel != DRUM_CHANNEL);
     controls.sort_by_key(|c| c.tick);
+    let active_channels: HashSet<u8> = notes
+        .iter()
+        .map(|n| n.channel)
+        .chain(controls.iter().map(|c| c.channel))
+        .collect();
+
+    // Resolve initial per-channel patches in musical time order across all
+    // tracks so cross-track Bank Select / Program Change events combine
+    // accurately and program changes after a channel's first note do not
+    // retroactively alter its initial patch.
+    patch_events.sort_by_key(|(tick, order, track_idx, event_idx, _)| {
+        (*tick, *order, *track_idx, *event_idx)
+    });
+    let mut bank_msb = [0u8; 16];
+    let mut current_patch: [Option<(u8, u8)>; 16] = [None; 16];
+    let mut first_note_seen = [false; 16];
+    let mut channel_programs: BTreeMap<u8, (u8, u8)> = BTreeMap::new();
+    for (_, _, _, _, ev) in patch_events {
+        match ev {
+            PatchEvent::BankMsb { ch, value } => {
+                bank_msb[ch as usize] = value;
+            }
+            PatchEvent::Program { ch, program } => {
+                current_patch[ch as usize] = Some((bank_msb[ch as usize], program));
+            }
+            PatchEvent::NoteOn { ch } => {
+                let idx = ch as usize;
+                if !first_note_seen[idx] {
+                    first_note_seen[idx] = true;
+                    if let Some(patch) = current_patch[idx] {
+                        channel_programs.insert(ch, patch);
+                    }
+                }
+            }
+        }
+    }
+    for (idx, patch) in current_patch.iter().enumerate() {
+        let ch = idx as u8;
+        if !first_note_seen[idx]
+            && active_channels.contains(&ch)
+            && let Some(patch) = *patch
+        {
+            channel_programs.insert(ch, patch);
+        }
+    }
+    channel_programs.retain(|ch, _| active_channels.contains(ch));
 
     Ok(Song {
         name: name.to_string(),
@@ -139,6 +225,7 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Song> {
         time_signature,
         notes,
         controls,
+        channel_programs,
         source_path: None,
     })
 }
@@ -254,14 +341,46 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
             value: u8,
             channel: u8,
         },
+        Program {
+            program: u8,
+            channel: u8,
+        },
     }
 
-    let mut events: Vec<(u64, u8, u8, Ev)> =
-        Vec::with_capacity(song.notes.len() * 2 + song.controls.len());
+    let mut events: Vec<(u64, u8, u8, Ev)> = Vec::with_capacity(
+        song.notes.len() * 2 + song.controls.len() + song.channel_programs.len() * 2,
+    );
+    // Emit initial Bank Select MSB (order 1, including bank 0 so receivers
+    // reset any previously selected bank) before Program Change (order 2)
+    // at tick 0 so both land before tick-0 controls (order 3) and note-ons (order 4).
+    for (&channel, &(bank, program)) in &song.channel_programs {
+        let ch = channel.min(15);
+        let bank = bank & 127;
+        let program = program & 127;
+        events.push((
+            0,
+            1,
+            ch,
+            Ev::Control {
+                controller: CC_BANK_SELECT_MSB,
+                value: bank,
+                channel: ch,
+            },
+        ));
+        events.push((
+            0,
+            2,
+            ch,
+            Ev::Program {
+                program,
+                channel: ch,
+            },
+        ));
+    }
     for note in &song.notes {
         events.push((
             note.start_tick,
-            2,
+            4,
             note.key,
             Ev::On {
                 key: note.key,
@@ -283,7 +402,7 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
         let value = control.value.min(127);
         events.push((
             control.tick,
-            1,
+            3,
             0,
             Ev::Control {
                 controller: control.controller.min(127),
@@ -331,6 +450,12 @@ pub fn to_bytes(song: &Song) -> Result<Vec<u8>> {
                 message: MidiMessage::Controller {
                     controller: u7::new(controller),
                     value: u7::new(value),
+                },
+            },
+            Ev::Program { program, channel } => TrackEventKind::Midi {
+                channel: u4::new(channel),
+                message: MidiMessage::ProgramChange {
+                    program: u7::new(program),
                 },
             },
         };
@@ -649,5 +774,234 @@ mod tests {
                 "tick {tick}: exported {act:.6}s vs analytic {exp:.6}s (err {err_ms:.3}ms)"
             );
         }
+    }
+
+    #[test]
+    fn midi_roundtrip_preserves_program_change_bank_and_drums() {
+        let mut song = Song::empty();
+        song.notes = vec![
+            Note {
+                key: 60,
+                velocity: 100,
+                channel: 0,
+                start_tick: 0,
+                duration_ticks: 480,
+            },
+            Note {
+                key: 67,
+                velocity: 92,
+                channel: 1,
+                start_tick: 0,
+                duration_ticks: 480,
+            },
+            Note {
+                key: 36,
+                velocity: 110,
+                channel: 9,
+                start_tick: 0,
+                duration_ticks: 240,
+            },
+        ];
+        song.channel_programs.insert(0, (0, 0));
+        song.channel_programs.insert(1, (2, 40)); // Bank 2, Violin
+        song.channel_programs.insert(9, (0, 32)); // Jazz Kit on drum channel
+
+        let bytes = to_bytes(&song).unwrap();
+        let parsed = from_bytes(&bytes, "gm-ensemble").unwrap();
+        assert_eq!(parsed.notes.len(), 3);
+        assert_eq!(parsed.channel_programs.get(&0), Some(&(0, 0)));
+        assert_eq!(parsed.channel_programs.get(&1), Some(&(2, 40)));
+        assert_eq!(parsed.channel_programs.get(&9), Some(&(0, 32)));
+
+        let project = surf_core::project::Project::from_song(&parsed);
+        assert_eq!(project.tracks.len(), 3);
+        assert_eq!(project.tracks[1].bank, 2);
+        assert_eq!(project.tracks[1].program, 40);
+        assert_eq!(project.tracks[1].name, "Violin");
+        assert_eq!(project.tracks[2].channel, 9);
+        assert_eq!(project.tracks[2].program, 32);
+        assert_eq!(project.tracks[2].name, "Jazz Kit");
+
+        // Verify Bank Select MSB (CC 0) is emitted unconditionally, including
+        // for bank 0 patches.
+        let raw_smf = Smf::parse(&bytes).unwrap();
+        let bank0_ccs: Vec<(u8, u8)> = raw_smf
+            .tracks
+            .iter()
+            .flatten()
+            .filter_map(|e| match e.kind {
+                TrackEventKind::Midi {
+                    channel,
+                    message: MidiMessage::Controller { controller, value },
+                } if controller.as_int() == CC_BANK_SELECT_MSB => {
+                    Some((channel.as_int(), value.as_int()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(bank0_ccs.contains(&(0, 0)));
+        assert!(bank0_ccs.contains(&(1, 2)));
+        assert!(bank0_ccs.contains(&(9, 0)));
+    }
+
+    #[test]
+    fn initial_patch_uses_musical_time_order_across_tracks() {
+        use midly::num::{u4, u7, u15, u28};
+        use midly::{Format, Header, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
+
+        // Track 0:
+        // - Ch 0 NoteOn at tick 0 (before any Program Change on Ch 0) followed
+        //   by a late Program Change 40 at tick 480 — must NOT overwrite Ch 0's
+        //   initial patch.
+        // - Ch 1 Bank Select MSB = 2 at tick 0 (in a different track from Ch 1's
+        //   Program Change & NoteOn).
+        let track0 = vec![
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message: MidiMessage::NoteOn {
+                        key: u7::new(60),
+                        vel: u7::new(90),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(1),
+                    message: MidiMessage::Controller {
+                        controller: u7::new(CC_BANK_SELECT_MSB),
+                        value: u7::new(2),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(480),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message: MidiMessage::NoteOff {
+                        key: u7::new(60),
+                        vel: u7::new(0),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message: MidiMessage::ProgramChange {
+                        program: u7::new(40),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ];
+
+        // Track 1:
+        // - Ch 1 Program Change 40 at tick 0 (must pick up Bank 2 from Track 0)
+        //   and NoteOn at tick 0.
+        // - Ch 2 NoteOn at tick 480 (preceded in musical time by Track 2's
+        //   Program Change 73 at tick 0).
+        let track1 = vec![
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(1),
+                    message: MidiMessage::ProgramChange {
+                        program: u7::new(40),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(1),
+                    message: MidiMessage::NoteOn {
+                        key: u7::new(64),
+                        vel: u7::new(90),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(480),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(1),
+                    message: MidiMessage::NoteOff {
+                        key: u7::new(64),
+                        vel: u7::new(0),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(2),
+                    message: MidiMessage::NoteOn {
+                        key: u7::new(72),
+                        vel: u7::new(80),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(480),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(2),
+                    message: MidiMessage::NoteOff {
+                        key: u7::new(72),
+                        vel: u7::new(0),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ];
+
+        // Track 2: Ch 2 Program Change 73 at tick 0 (later in track order than
+        // Track 1, but earlier in musical time than Track 1's tick-480 note).
+        let track2 = vec![
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(2),
+                    message: MidiMessage::ProgramChange {
+                        program: u7::new(73),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ];
+
+        let smf = Smf {
+            header: Header::new(Format::Parallel, Timing::Metrical(u15::new(480))),
+            tracks: vec![track0, track1, track2],
+        };
+        let mut buf = Vec::new();
+        smf.write(&mut buf).unwrap();
+
+        let parsed = from_bytes(&buf, "cross-track").unwrap();
+        assert_eq!(
+            parsed.channel_programs.get(&0),
+            None,
+            "program change after first note must not retroactively apply to earlier notes"
+        );
+        assert_eq!(
+            parsed.channel_programs.get(&1),
+            Some(&(2, 40)),
+            "Bank Select from Track 0 must apply to Track 1 Program Change at the same tick"
+        );
+        assert_eq!(
+            parsed.channel_programs.get(&2),
+            Some(&(0, 73)),
+            "tick-0 Program Change in a later track must apply to tick-480 notes in an earlier track"
+        );
     }
 }
