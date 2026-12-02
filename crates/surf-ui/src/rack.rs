@@ -35,6 +35,14 @@ pub struct Host {
     pub slot: u8,
 }
 
+impl Host {
+    /// OS process ID of the backing `surf-vst-host` helper, when running
+    /// out-of-process.
+    pub fn pid(&self) -> Option<u32> {
+        self.handle.pid()
+    }
+}
+
 #[derive(Default)]
 pub struct Rack {
     /// Slot contents, by slot index. Slot 0 is the spare piano.

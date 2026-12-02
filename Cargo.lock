@@ -5622,6 +5622,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "surf-accept"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cpal",
+ "hound",
+ "libc",
+ "png 0.17.16",
+ "serde",
+ "serde_json",
+ "surf-audio",
+ "surf-core",
+ "surf-midi",
+ "surf-plugin",
+ "surf-ui",
+ "windows 0.61.3",
+]
+
+[[package]]
 name = "surf-audio"
 version = "0.1.0"
 dependencies = [

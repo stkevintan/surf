@@ -90,10 +90,12 @@ fn full_roundtrip_with_stdout_noise_isolation() {
 
     let mut client = VstClient::load_test(&plugin, SAMPLE_RATE, None).expect("load test helper");
     assert_eq!(client.name, "Noisy Synth");
+    assert!(!client.state_restored());
     assert!(client.is_alive());
     client.ping().expect("ping alive helper");
 
-    // 1. Live MIDI -> SHM -> audio ring produces non-silent audio.
+    // 1. Live MIDI -> SHM -> audio ring produces non-silent audio and advances heartbeat.
+    let beats_before = client.heartbeat_count();
     let mut instrument = client.instrument();
     let live_peak = measure_live_peak(&mut instrument, 60, Duration::from_secs(5));
     assert!(
@@ -101,6 +103,10 @@ fn full_roundtrip_with_stdout_noise_isolation() {
         "expected non-silent SHM audio, got peak {live_peak}"
     );
     drop(instrument);
+    assert!(
+        client.heartbeat_count() > beats_before,
+        "expected helper audio heartbeat to advance during live playback"
+    );
 
     // 2. Save default state, render baseline WAV, then load reduced-gain state
     //    and verify the state change is reflected in subsequent renders.
@@ -159,6 +165,10 @@ fn initial_state_loaded_at_startup() {
 
     let mut client = VstClient::load_test(&plugin, SAMPLE_RATE, Some(&init_state))
         .expect("load helper with initial state");
+    assert!(
+        client.state_restored(),
+        "helper Ready event should report state_restored=true when startup state succeeded"
+    );
     let out_state = dir.path().join("roundtripped.state");
     client.save_state(&out_state).expect("save state back out");
     assert_eq!(
@@ -169,6 +179,10 @@ fn initial_state_loaded_at_startup() {
     // Compare render peak against a default-gain instance.
     let mut loud_client =
         VstClient::load_test(&plugin, SAMPLE_RATE, None).expect("load default helper");
+    assert!(
+        !loud_client.state_restored(),
+        "helper Ready event should report state_restored=false when no startup state was supplied"
+    );
     let notes = vec![RenderNote {
         key: 64,
         velocity: 110,

@@ -24,6 +24,9 @@ const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// unit tests.
 pub(crate) trait PluginClient: Send + 'static {
     fn name(&self) -> &str;
+    fn pid(&self) -> Option<u32> {
+        None
+    }
     fn instrument(&self) -> Box<dyn Instrument>;
     fn open_editor(&mut self) -> anyhow::Result<()>;
     fn editor_open(&mut self) -> bool;
@@ -88,6 +91,10 @@ impl PluginBackend for VstBackend {
 impl PluginClient for VstClient {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(VstClient::pid(self))
     }
 
     fn instrument(&self) -> Box<dyn Instrument> {
@@ -275,6 +282,7 @@ impl HostSender {
 /// or helper teardown.
 pub(crate) struct HostHandle {
     tx: Option<mpsc::Sender<HostJob>>,
+    pid: Option<u32>,
     alive: Arc<AtomicBool>,
     editor_open: Arc<AtomicBool>,
 }
@@ -282,6 +290,7 @@ pub(crate) struct HostHandle {
 impl HostHandle {
     pub fn spawn(client: Box<dyn PluginClient>) -> (Self, String, Box<dyn Instrument>) {
         let name = client.name().to_string();
+        let pid = client.pid();
         let instrument = client.instrument();
         let (tx, rx) = mpsc::channel();
         let alive = Arc::new(AtomicBool::new(true));
@@ -294,12 +303,17 @@ impl HostHandle {
         (
             Self {
                 tx: Some(tx),
+                pid,
                 alive,
                 editor_open,
             },
             name,
             instrument,
         )
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
     pub fn is_alive(&self) -> bool {

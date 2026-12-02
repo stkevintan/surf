@@ -68,6 +68,7 @@ impl TestEditorWindow {
 
 pub(crate) struct TestPlugin {
     pub(crate) name: String,
+    pub(crate) state_restored: bool,
     sample_rate: u32,
     spec: TestSpec,
     state_bytes: Mutex<Vec<u8>>,
@@ -109,16 +110,17 @@ impl TestPlugin {
                 .to_string()
         });
 
-        let (gain, bytes) = match initial_state {
+        let (gain, bytes, state_restored) = match initial_state {
             Some(bytes) if !bytes.is_empty() => {
                 let parsed = parse_gain(bytes, default_gain)?;
-                (parsed, bytes.to_vec())
+                (parsed, bytes.to_vec(), true)
             }
-            _ => (default_gain, encode_gain(default_gain)),
+            _ => (default_gain, encode_gain(default_gain), false),
         };
 
         Ok(Self {
             name,
+            state_restored,
             sample_rate,
             spec,
             state_bytes: Mutex::new(bytes),

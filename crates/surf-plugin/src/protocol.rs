@@ -62,6 +62,8 @@ pub enum HelperEvent {
     Ready {
         name: String,
         sample_rate: u32,
+        #[serde(default)]
+        state_restored: bool,
     },
     Error {
         message: String,
@@ -125,7 +127,7 @@ mod tests {
             serde_json::from_str(r#"{"event":"Ready","name":"Kontakt 8","sample_rate":48000}"#)
                 .unwrap();
         assert!(
-            matches!(ev, HelperEvent::Ready { ref name, sample_rate: 48000 } if name == "Kontakt 8")
+            matches!(ev, HelperEvent::Ready { ref name, sample_rate: 48000, .. } if name == "Kontakt 8")
         );
         let closed = serde_json::to_string(&HelperEvent::EditorClosed).unwrap();
         assert_eq!(closed, r#"{"event":"EditorClosed"}"#);

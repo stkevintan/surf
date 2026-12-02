@@ -40,6 +40,8 @@ pub struct VstClient {
     /// The helper's stdout closed. Kept, since `editor_open` may take the
     /// `Exited` event off the channel before a request waits for it.
     exited: bool,
+    /// Whether startup `--state` restoration succeeded before activation.
+    state_restored: bool,
     /// This helper's private `%TEMP%`, removed once the helper has exited.
     temp_dir: Option<PathBuf>,
 }
@@ -191,18 +193,26 @@ impl VstClient {
             heartbeat: Heartbeat::default(),
             editor_open: false,
             exited: false,
+            state_restored: false,
             temp_dir,
         };
 
         // Kontakt 8.14 takes ~80s to instantiate on a cold cache on this machine
         // (it scans libraries and talks to NTKDaemon before the factory returns),
         // so 30s was timing out on a load that would have succeeded. Allow a wide
-        // margin: a plugin that is merely slow should load, not be killed.
-        match client.wait_event(Duration::from_secs(240), None, |ev| {
+        // margin by default (240s), while allowing `surf-accept` to tighten the
+        // deadline via `set_load_timeout_override` so timed-out helpers are
+        // killed and reaped right away instead of remaining orphaned.
+        match client.wait_event(effective_load_timeout(), None, |ev| {
             matches!(ev, HelperEvent::Ready { .. })
         }) {
-            Ok(HelperEvent::Ready { name, .. }) => {
+            Ok(HelperEvent::Ready {
+                name,
+                state_restored,
+                ..
+            }) => {
                 client.name = name;
+                client.state_restored = state_restored;
                 Ok(client)
             }
             Ok(_) => anyhow::bail!("unexpected helper handshake"),
@@ -307,6 +317,7 @@ impl VstClient {
     }
 
     pub fn save_state(&mut self, path: &Path) -> Result<usize> {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let id = self.request(&HelperRequest::SaveState {
             path: path.display().to_string(),
         })?;
@@ -319,6 +330,7 @@ impl VstClient {
     }
 
     pub fn load_state(&mut self, path: &Path) -> Result<()> {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let id = self.request(&HelperRequest::LoadState {
             path: path.display().to_string(),
         })?;
@@ -356,6 +368,22 @@ impl VstClient {
             } => Ok((path, duration, peak)),
             _ => anyhow::bail!("unexpected render response"),
         }
+    }
+
+    /// OS process ID of the out-of-process `surf-vst-host` helper.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Whether the helper reported that startup `--state` was restored before
+    /// audio activation.
+    pub fn state_restored(&self) -> bool {
+        self.state_restored
+    }
+
+    /// Monotonic heartbeat counter incremented by the helper's audio thread.
+    pub fn heartbeat_count(&self) -> u64 {
+        self.map.beats()
     }
 
     /// Whether the helper is still playing: its process is running and its
@@ -683,7 +711,44 @@ pub fn helper_log_path() -> PathBuf {
         .unwrap_or_else(|| surf_platform::data_dir().join("surf-vst-host.log"))
 }
 
+static HELPER_PATH_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+static LOAD_TIMEOUT_OVERRIDE: std::sync::RwLock<Option<Duration>> = std::sync::RwLock::new(None);
+
+/// Override the `surf-vst-host` binary path used by subsequent [`VstClient`]
+/// loads in this process (used by `surf-accept` to pin Stage 3 to the helper
+/// beside `--surf-bin`). Passing `None` clears the override.
+pub fn set_helper_path_override(path: Option<PathBuf>) {
+    if let Ok(mut slot) = HELPER_PATH_OVERRIDE.write() {
+        *slot = path;
+    }
+}
+
+/// Override the startup handshake timeout used by subsequent [`VstClient`]
+/// loads in this process (default: 240 seconds). When a load exceeds this
+/// deadline, [`VstClient::load`] kills and reaps the helper before returning.
+pub fn set_load_timeout_override(timeout: Option<Duration>) {
+    if let Ok(mut slot) = LOAD_TIMEOUT_OVERRIDE.write() {
+        *slot = timeout;
+    }
+}
+
+fn effective_load_timeout() -> Duration {
+    LOAD_TIMEOUT_OVERRIDE
+        .read()
+        .ok()
+        .and_then(|guard| *guard)
+        .unwrap_or(Duration::from_secs(240))
+}
+
 fn helper_path() -> Result<PathBuf> {
+    if let Ok(guard) = HELPER_PATH_OVERRIDE.read()
+        && let Some(explicit) = guard.as_ref()
+    {
+        if explicit.exists() {
+            return Ok(explicit.clone());
+        }
+        anyhow::bail!("configured VST helper not found at {}", explicit.display());
+    }
     let exe = std::env::current_exe().context("could not locate current exe")?;
     let dir = exe
         .parent()
@@ -764,6 +829,19 @@ fn spawn_reader(stdout: ChildStdout) -> Receiver<(Option<u64>, HelperEvent)> {
 #[cfg(test)]
 mod tests {
     use super::{HELPER_PID_FILE, helper_dir_owner, new_helper_temp_dir, process_is_alive};
+
+    #[test]
+    fn load_timeout_override_is_applied_and_reset() {
+        use super::{effective_load_timeout, set_load_timeout_override};
+        use std::time::Duration;
+
+        set_load_timeout_override(None);
+        assert_eq!(effective_load_timeout(), Duration::from_secs(240));
+        set_load_timeout_override(Some(Duration::from_secs(45)));
+        assert_eq!(effective_load_timeout(), Duration::from_secs(45));
+        set_load_timeout_override(None);
+        assert_eq!(effective_load_timeout(), Duration::from_secs(240));
+    }
 
     /// Review M13: a helper whose audio thread stops making progress for STALL
     /// counts as dead; one still loading (no beat yet) or beating does not, and a
