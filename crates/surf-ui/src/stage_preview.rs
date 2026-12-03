@@ -63,14 +63,17 @@ pub fn preview_render_size(
     };
     let raw_w = (stage_w.max(1.0) * scale).max(MIN_PREVIEW_DIM as f32);
     let raw_h = (stage_h.max(1.0) * scale).max(MIN_PREVIEW_DIM as f32);
-    let (w_f, h_f) = if raw_w >= raw_h {
-        let w = raw_w.min(max_edge);
-        let h = (w / ratio).max(MIN_PREVIEW_DIM as f32);
-        (w, h)
-    } else {
-        let h = raw_h.min(max_edge);
-        let w = (h * ratio).max(MIN_PREVIEW_DIM as f32);
-        (w, h)
+    let (w_f, h_f) = match aspect {
+        AspectPreset::Landscape16x9 => {
+            let w = raw_w.min(max_edge);
+            let h = (w / ratio).max(MIN_PREVIEW_DIM as f32);
+            (w, h)
+        }
+        AspectPreset::Portrait9x16 => {
+            let h = raw_h.min(max_edge);
+            let w = (h * ratio).max(MIN_PREVIEW_DIM as f32);
+            (w, h)
+        }
     };
     let snap_even = |v: f32| -> u32 {
         let rounded = (v.round() as u32).max(MIN_PREVIEW_DIM);
@@ -606,6 +609,12 @@ mod tests {
         assert_eq!(pw, 720);
         assert_eq!(pw % 2, 0);
         assert_eq!(ph % 2, 0);
+
+        // Switching aspect with stale opposite-orientation bounds must still cap the long edge.
+        let (sw, sh) = preview_render_size(960.0, 540.0, 2.0, AspectPreset::Portrait9x16, 1280);
+        assert!(sw <= 1280 && sh <= 1280);
+        assert_eq!(sh, 1080);
+        assert_eq!(sw, 608);
     }
 
     #[test]

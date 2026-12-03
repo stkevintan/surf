@@ -163,6 +163,9 @@ pub struct Ui {
     pub perform_stage_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Key held down with the mouse on an on-screen keyboard.
     pub mouse_key: Option<u8>,
+    /// True while a left-button pointer gesture started on the Perform keyboard
+    /// is still held, allowing glissando re-entry after sliding off the keys.
+    pub mouse_keyboard_active: bool,
     /// Selection, focus, tools and snap for the editors.
     pub edit: Editing,
     /// Pointer drag in the Tracks area or Piano Roll.
@@ -287,6 +290,7 @@ impl Default for Ui {
             perform_bounds: Rc::default(),
             perform_stage_bounds: Rc::default(),
             mouse_key: None,
+            mouse_keyboard_active: false,
             edit: Editing::default(),
             menus: menu::owned_menus(),
             menu_open: None,
@@ -425,6 +429,23 @@ impl SurfApp {
         self.ui.default_hand_split_key = key;
         self.ui.edit.hand_split_key = key;
         self.session.set_visual_config(|v| v.hand_split_key = key);
+    }
+
+    /// Open a `.surf` project or MIDI file, applying the user's saved hand-split
+    /// default when importing a MIDI file (which has no persisted split key).
+    pub fn open_path_with_defaults(&mut self, path: &std::path::Path) {
+        let prev_rev = self.session.project_rev;
+        self.session.open_path(path);
+        if self.session.project_rev != prev_rev {
+            let is_project = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(surf_core::document::EXTENSION));
+            if !is_project {
+                self.session.project.visual.hand_split_key = self.ui.default_hand_split_key;
+            }
+            self.after_project_replaced();
+        }
     }
 
     /// The project's name for titles and prompts.
@@ -986,13 +1007,8 @@ impl Render for SurfApp {
                         this.session.commit();
                     }
                     // An on-screen keyboard press released outside the Perform
-                    // canvas still stops sounding.
-                    if this.ui.main == MainView::Perform
-                        && let Some(key) = this.ui.mouse_key.take()
-                    {
-                        this.session
-                            .handle_live(LiveEvent::NoteOff { key }, Instant::now(), true);
-                    }
+                    // canvas still ends the gesture and stops sounding.
+                    let _ = views::perform::pointer_up(this);
                 }),
             )
             .when(!menu::native_menu_bar(), |this| {
@@ -1207,8 +1223,7 @@ pub fn load_demo(app: &mut SurfApp, window: &mut Window, cx: &mut Context<SurfAp
 pub fn open_file(app: &mut SurfApp, window: &mut Window, cx: &mut Context<SurfApp>) {
     app.leave(window, cx, |_, cx| {
         crate::dialogs::open(cx, "Open", false, |app, path| {
-            app.session.open_path(&path);
-            app.after_project_replaced();
+            app.open_path_with_defaults(&path);
         });
     });
 }

@@ -629,44 +629,48 @@ pub(crate) fn pointer_down(app: &mut SurfApp, p: gpui::Point<Pixels>) {
             .handle_live(LiveEvent::NoteOff { key: prev }, Instant::now(), true);
     }
     if let Some(key) = key_at(app, p) {
+        app.ui.mouse_keyboard_active = true;
         app.ui.mouse_key = Some(key);
         app.session.handle_live(
             LiveEvent::NoteOn { key, velocity: 96 },
             Instant::now(),
             true,
         );
+    } else {
+        app.ui.mouse_keyboard_active = false;
     }
 }
 
 /// Glissando across keys while holding the left mouse button.
 pub(crate) fn pointer_drag(app: &mut SurfApp, p: gpui::Point<Pixels>) -> bool {
-    let Some(prev) = app.ui.mouse_key else {
+    if !app.ui.mouse_keyboard_active {
         return false;
-    };
+    }
     let next = key_at(app, p);
-    if next == Some(prev) {
+    if next == app.ui.mouse_key {
         return false;
     }
     let now = Instant::now();
-    app.session
-        .handle_live(LiveEvent::NoteOff { key: prev }, now, true);
+    if let Some(prev) = app.ui.mouse_key.take() {
+        app.session
+            .handle_live(LiveEvent::NoteOff { key: prev }, now, true);
+    }
     if let Some(key) = next {
         app.ui.mouse_key = Some(key);
         app.session
             .handle_live(LiveEvent::NoteOn { key, velocity: 96 }, now, true);
-    } else {
-        app.ui.mouse_key = None;
     }
     true
 }
 
 pub(crate) fn pointer_up(app: &mut SurfApp) -> bool {
+    let was_active = std::mem::take(&mut app.ui.mouse_keyboard_active);
     if let Some(key) = app.ui.mouse_key.take() {
         app.session
             .handle_live(LiveEvent::NoteOff { key }, Instant::now(), true);
         true
     } else {
-        false
+        was_active
     }
 }
 

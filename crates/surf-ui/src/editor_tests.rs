@@ -1743,6 +1743,52 @@ fn ui_settings_apply_and_snapshot_round_trip(cx: &mut TestAppContext) {
     app.set_hand_split_key(67);
     assert_eq!(app.session.project.visual.hand_split_key, 67);
     assert_eq!(app.ui_settings().hand_split_key, 67);
+
+    // Importing a MIDI file inherits the user's saved default hand split key.
+    let dir = std::env::temp_dir().join(format!("surf-midi-split-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let midi_path = dir.join("song.mid");
+    surf_midi::smf::save(&Song::demo(), &midi_path).unwrap();
+    app.open_path_with_defaults(&midi_path);
+    assert_eq!(app.session.project.visual.hand_split_key, 67);
+    assert_eq!(app.ui.edit.hand_split_key, 67);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn perform_keyboard_glissando_allows_reentry_after_dragging_off_keys(cx: &mut TestAppContext) {
+    use crate::views::perform;
+
+    let mut app = app(cx);
+    app.ui.perform_live_stage = true;
+    app.ui.perform_stage_bounds.set(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(960.0), px(540.0)),
+    ));
+
+    // Press a key near the bottom of the stage, drag above the keyboard, then re-enter.
+    let on_key_1 = point(px(300.0), px(500.0));
+    let above_keys = point(px(300.0), px(120.0));
+    let on_key_2 = point(px(520.0), px(500.0));
+
+    perform::pointer_down(&mut app, on_key_1);
+    let k1 = app.ui.mouse_key.expect("initial press should hit a key");
+    assert!(app.ui.mouse_keyboard_active);
+
+    assert!(perform::pointer_drag(&mut app, above_keys));
+    assert_eq!(app.ui.mouse_key, None);
+    assert!(app.ui.mouse_keyboard_active);
+
+    assert!(perform::pointer_drag(&mut app, on_key_2));
+    let k2 = app
+        .ui
+        .mouse_key
+        .expect("re-entering keyboard while held should play a note");
+    assert_ne!(k1, k2);
+
+    assert!(perform::pointer_up(&mut app));
+    assert!(!app.ui.mouse_keyboard_active);
+    assert_eq!(app.ui.mouse_key, None);
 }
 
 #[gpui::test]
