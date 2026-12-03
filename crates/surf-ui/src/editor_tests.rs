@@ -1532,3 +1532,293 @@ fn hand_voice_and_tempo_views_render_without_panicking(cx: &mut TestAppContext) 
     });
     vcx.run_until_parked();
 }
+
+#[gpui::test]
+fn perform_stage_and_flat_keyboard_click_and_glissando(cx: &mut TestAppContext) {
+    use crate::shell::MainView;
+    use crate::stage_preview::fit_aspect_rect;
+    use crate::views::perform;
+    use surf_visual::{AspectPreset, keyboard_layout, stage_metrics};
+
+    let (view, vcx) = window(cx);
+    view.update(vcx, |a, cx| {
+        a.ui.main = MainView::Perform;
+        a.ui.perform_live_stage = true;
+        a.ui.show_editor = false;
+        a.session
+            .set_visual_config(|v| v.aspect = AspectPreset::Landscape16x9);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    let stage_bounds = view.read_with(vcx, |a, _| a.ui.perform_stage_bounds.get());
+    assert!(
+        f32::from(stage_bounds.size.width) > 100.0 && f32::from(stage_bounds.size.height) > 100.0,
+        "Perform stage bounds should be populated on render: {stage_bounds:?}"
+    );
+
+    // Pick C4 (60) and D4 (62) inside the aspect-fitted stage keyboard band.
+    let fit = fit_aspect_rect(stage_bounds, AspectPreset::Landscape16x9);
+    let fw = f32::from(fit.size.width);
+    let fh = f32::from(fit.size.height);
+    let (hit_y, key_h) = stage_metrics(
+        fw.round() as u32,
+        fh.round() as u32,
+        AspectPreset::Landscape16x9,
+    );
+    let keys = keyboard_layout(fw);
+    let c4 = &keys[60 - 21];
+    let d4 = &keys[62 - 21];
+    let y_lower = f32::from(fit.origin.y) + hit_y + key_h * 0.85;
+    let p_c4 = point(px(f32::from(fit.origin.x) + c4.x + c4.w * 0.5), px(y_lower));
+    let p_d4 = point(px(f32::from(fit.origin.x) + d4.x + d4.w * 0.5), px(y_lower));
+
+    view.update(vcx, |a, _| {
+        assert_eq!(perform::key_at(a, p_c4), Some(60));
+        assert_eq!(perform::key_at(a, p_d4), Some(62));
+
+        perform::pointer_down(a, p_c4);
+        assert_eq!(a.ui.mouse_key, Some(60));
+        assert!(
+            a.session
+                .live_notes
+                .iter()
+                .any(|n| n.key == 60 && n.end.is_none())
+        );
+
+        // Dragging to D4 stops C4 and triggers D4 (glissando).
+        assert!(perform::pointer_drag(a, p_d4));
+        assert_eq!(a.ui.mouse_key, Some(62));
+        assert!(
+            !a.session
+                .live_notes
+                .iter()
+                .any(|n| n.key == 60 && n.end.is_none())
+        );
+        assert!(
+            a.session
+                .live_notes
+                .iter()
+                .any(|n| n.key == 62 && n.end.is_none())
+        );
+
+        assert!(perform::pointer_up(a));
+        assert_eq!(a.ui.mouse_key, None);
+        assert!(!a.session.live_notes.iter().any(|n| n.end.is_none()));
+    });
+
+    // Switch to Flat mode: stage atlas presentation clears and Flat keyboard click/drag works.
+    view.update(vcx, |a, cx| {
+        a.ui.perform_live_stage = false;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    view.update(vcx, |a, _| {
+        assert!(
+            a.ui.stage_preview.current().is_none(),
+            "switching to Flat mode must release live stage presentation"
+        );
+        let bounds = a.ui.perform_stage_bounds.get();
+        let flat_y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 18.0;
+        let flat_keys = keyboard_layout(f32::from(bounds.size.width));
+        let fc4 = &flat_keys[60 - 21];
+        let fe4 = &flat_keys[64 - 21];
+        let fp_c4 = point(
+            px(f32::from(bounds.origin.x) + fc4.x + fc4.w * 0.5),
+            px(flat_y),
+        );
+        let fp_e4 = point(
+            px(f32::from(bounds.origin.x) + fe4.x + fe4.w * 0.5),
+            px(flat_y),
+        );
+
+        perform::pointer_down(a, fp_c4);
+        assert_eq!(a.ui.mouse_key, Some(60));
+        assert!(perform::pointer_drag(a, fp_e4));
+        assert_eq!(a.ui.mouse_key, Some(64));
+        assert!(perform::pointer_up(a));
+        assert_eq!(a.ui.mouse_key, None);
+    });
+}
+
+#[gpui::test]
+fn perform_inspector_stage_fx_and_synced_hand_split(cx: &mut TestAppContext) {
+    use crate::shell::MainView;
+    use surf_core::project::Note;
+    use surf_core::song::Hand;
+
+    let (view, vcx) = window(cx);
+    view.update(vcx, |a, cx| {
+        a.ui.main = MainView::Perform;
+        a.ui.show_inspector = true;
+        a.ui.stage_open = true;
+        // Put two notes straddling key 64: D4 (62) and E4 (64).
+        let tid = a.session.project.tracks[0].id;
+        let rid = a.session.project.tracks[0].regions[0].id;
+        a.session.project.tracks[0].regions[0].notes.clear();
+        a.session.project.tracks[0].regions[0].notes.push(Note {
+            id: surf_core::project::Id(1),
+            key: 62,
+            velocity: 100,
+            start: 0,
+            len: 480,
+            hand: None,
+            voice: 0,
+        });
+        a.session.project.tracks[0].regions[0].notes.push(Note {
+            id: surf_core::project::Id(2),
+            key: 64,
+            velocity: 100,
+            start: 480,
+            len: 480,
+            hand: None,
+            voice: 0,
+        });
+        a.session.project_changed();
+        a.ui.edit.select_region(&a.session.project, rid, false);
+        a.ui.edit.track = Some(tid);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    view.update(vcx, |a, cx| {
+        a.set_hand_split_key(64);
+        assert_eq!(a.ui.edit.hand_split_key, 64);
+        assert_eq!(a.session.project.visual.hand_split_key, 64);
+
+        // Piano Roll Split honors the synced hand_split_key (64), placing D4 (62) in LH.
+        crate::views::piano_roll::apply_inspector_split_hand(a);
+        let notes = &a.session.project.tracks[0].regions[0].notes;
+        assert_eq!(notes[0].hand, Some(Hand::Left));
+        assert_eq!(notes[1].hand, Some(Hand::Right));
+
+        // Undo Split, then Undo Hand Split key change; render re-syncs ui.edit.hand_split_key.
+        a.session.undo();
+        a.session.undo();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    view.read_with(vcx, |a, _| {
+        assert_eq!(a.session.project.visual.hand_split_key, 60);
+        assert_eq!(a.ui.edit.hand_split_key, 60);
+    });
+}
+
+#[gpui::test]
+fn ui_settings_apply_and_snapshot_round_trip(cx: &mut TestAppContext) {
+    use crate::settings::UiSettings;
+
+    let mut app = app(cx);
+    let custom = UiSettings {
+        show_library: true,
+        show_inspector: false,
+        show_toolbar: true,
+        show_editor: false,
+        editor_h: 340.0,
+        show_global_tracks: true,
+        perform_live_stage: false,
+        metronome: true,
+        count_in: true,
+        typing_octave: -1,
+        hand_split_key: 65,
+        ..UiSettings::default()
+    };
+
+    app.apply_ui_settings(custom.clone());
+    assert_eq!(app.session.project.visual.hand_split_key, 65);
+    assert_eq!(app.ui_settings(), custom);
+
+    // Replacing the project with another file's split key updates the editor
+    // without clobbering the user's persisted default in settings.json.
+    let mut opened = Project::empty();
+    opened.visual.hand_split_key = 52;
+    app.session.set_project(opened);
+    app.after_project_replaced();
+    assert_eq!(app.ui.edit.hand_split_key, 52);
+    assert_eq!(app.ui_settings().hand_split_key, 65);
+
+    // Explicitly changing the split key updates both current project and default.
+    app.set_hand_split_key(67);
+    assert_eq!(app.session.project.visual.hand_split_key, 67);
+    assert_eq!(app.ui_settings().hand_split_key, 67);
+
+    // Importing a MIDI file inherits the user's saved default hand split key.
+    let dir = std::env::temp_dir().join(format!("surf-midi-split-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let midi_path = dir.join("song.mid");
+    surf_midi::smf::save(&Song::demo(), &midi_path).unwrap();
+    app.open_path_with_defaults(&midi_path);
+    assert_eq!(app.session.project.visual.hand_split_key, 67);
+    assert_eq!(app.ui.edit.hand_split_key, 67);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn perform_keyboard_glissando_allows_reentry_after_dragging_off_keys(cx: &mut TestAppContext) {
+    use crate::views::perform;
+
+    let mut app = app(cx);
+    app.ui.perform_live_stage = true;
+    app.ui.perform_stage_bounds.set(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(960.0), px(540.0)),
+    ));
+
+    // Press a key near the bottom of the stage, drag above the keyboard, then re-enter.
+    let on_key_1 = point(px(300.0), px(500.0));
+    let above_keys = point(px(300.0), px(120.0));
+    let on_key_2 = point(px(520.0), px(500.0));
+
+    perform::pointer_down(&mut app, on_key_1);
+    let k1 = app.ui.mouse_key.expect("initial press should hit a key");
+    assert!(app.ui.mouse_keyboard_active);
+
+    assert!(perform::pointer_drag(&mut app, above_keys));
+    assert_eq!(app.ui.mouse_key, None);
+    assert!(app.ui.mouse_keyboard_active);
+
+    assert!(perform::pointer_drag(&mut app, on_key_2));
+    let k2 = app
+        .ui
+        .mouse_key
+        .expect("re-entering keyboard while held should play a note");
+    assert_ne!(k1, k2);
+
+    assert!(perform::pointer_up(&mut app));
+    assert!(!app.ui.mouse_keyboard_active);
+    assert_eq!(app.ui.mouse_key, None);
+}
+
+#[gpui::test]
+fn session_preview_bumps_project_rev_and_live_notes_honor_look_ahead(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    let rev0 = app.session.project_rev;
+    let rid = app.session.project.tracks[0].regions[0].id;
+    let nid = app.session.project.tracks[0].regions[0].notes[0].id;
+    app.session.preview(
+        "Move Note",
+        surf_core::edit::Edit::MoveNotes {
+            region: rid,
+            notes: vec![nid],
+            ticks: 120,
+            keys: 0,
+        },
+    );
+    assert!(app.session.project_rev > rev0);
+
+    // Released live notes survive beyond 4s when look_ahead_secs is larger.
+    app.session.set_visual_config(|v| v.look_ahead_secs = 6.0);
+    let now = std::time::Instant::now();
+    app.session.live_notes.push(crate::session::LiveNote {
+        id: 1,
+        key: 60,
+        velocity: 100,
+        start: now - std::time::Duration::from_secs(6),
+        end: Some(now - std::time::Duration::from_secs(5)),
+    });
+    app.session.tick();
+    assert_eq!(app.session.live_notes.len(), 1);
+    assert_eq!(app.session.live_notes[0].key, 60);
+}

@@ -21,8 +21,11 @@ pub use surf_core::visual::{
 
 use crate::cpu::CpuRenderer;
 use crate::gpu::GpuRenderer;
-use crate::particles::ParticleSystem;
-use crate::scene::{SceneFrame, VisualTimeline, keyboard_layout, stage_metrics};
+pub use crate::particles::{LiveParticleSystem, ParticleSystem};
+pub use crate::scene::{
+    LiveOverlay, LiveStageNote, SceneFrame, VisualTimeline, hit_test_key, keyboard_layout,
+    stage_metrics,
+};
 
 /// Caller-selected renderer backend policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -107,6 +110,15 @@ impl StageRenderer {
         }
     }
 
+    /// Resize the renderer's backing surfaces in place without recompiling
+    /// GPU shaders or reinitializing the adapter.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        match &mut self.inner {
+            BackendImpl::Gpu(gpu) => gpu.resize(width, height),
+            BackendImpl::Cpu(cpu) => cpu.resize(width, height),
+        }
+    }
+
     /// Access the underlying `gpu::GpuRenderer` when running on the GPU backend.
     pub fn gpu_mut(&mut self) -> Option<&mut gpu::GpuRenderer> {
         match &mut self.inner {
@@ -133,6 +145,14 @@ impl StageRenderer {
             BackendImpl::Gpu(gpu) => gpu.render_frame_rgba(scene),
             BackendImpl::Cpu(cpu) => Ok(cpu.render_frame_rgba(scene)),
         }
+    }
+
+    /// Render `scene` into tightly packed BGRA8 bytes (`width * height * 4`)
+    /// matching GPUI's `RenderImage` pixel layout.
+    pub fn render_frame_bgra(&mut self, scene: &SceneFrame) -> Result<Vec<u8>> {
+        let mut pixels = self.render_frame_rgba(scene)?;
+        rgba_to_bgra_in_place(&mut pixels);
+        Ok(pixels)
     }
 
     /// Render a single deterministic timestamp of `project` into RGBA8 bytes.
@@ -165,6 +185,14 @@ impl StageRenderer {
         let (w, h) = self.dimensions();
         let rgba = self.render_project_frame(project, time_secs, config)?;
         export::write_png(path, w, h, &rgba)
+    }
+}
+
+/// Swizzle tightly packed RGBA8 pixels into BGRA8 in place (for GPUI `RenderImage`).
+pub fn rgba_to_bgra_in_place(pixels: &mut [u8]) {
+    let (chunks, _) = pixels.as_chunks_mut::<4>();
+    for px in chunks {
+        px.swap(0, 2);
     }
 }
 
@@ -752,5 +780,140 @@ mod tests {
         assert!(args.contains(&"yuv420p".to_string()));
         assert!(args.contains(&"aac".to_string()));
         assert!(args.contains(&"+faststart".to_string()));
+    }
+
+    #[test]
+    fn stage_renderer_resize_and_bgra_swizzle() {
+        let p = demo_project();
+        let cfg = VisualConfig::default();
+        let tl = VisualTimeline::from_project(&p, &cfg);
+
+        for backend in [RendererBackend::Auto, RendererBackend::Cpu] {
+            let mut renderer = StageRenderer::new(320, 180, backend).unwrap();
+            assert_eq!(renderer.dimensions(), (320, 180));
+
+            // Resize to portrait and back to landscape without recreating the device.
+            renderer.resize(180, 320);
+            assert_eq!(renderer.dimensions(), (180, 320));
+            let portrait_cfg = VisualConfig {
+                aspect: AspectPreset::Portrait9x16,
+                ..cfg.clone()
+            };
+            let scene_p = SceneFrame::build(180, 320, 0.65, &tl, &portrait_cfg, Vec::new());
+            let rgba_p = renderer.render_frame_rgba(&scene_p).unwrap();
+            let bgra_p = renderer.render_frame_bgra(&scene_p).unwrap();
+            assert_eq!(rgba_p.len(), 180 * 320 * 4);
+            assert_eq!(bgra_p.len(), rgba_p.len());
+            let mut expected_bgra = rgba_p.clone();
+            rgba_to_bgra_in_place(&mut expected_bgra);
+            assert_eq!(bgra_p, expected_bgra);
+            assert!(avg_luma(&rgba_p) > 10.0);
+
+            renderer.resize(400, 226);
+            assert_eq!(renderer.dimensions(), (400, 226));
+            let scene_l = SceneFrame::build(400, 226, 0.65, &tl, &cfg, Vec::new());
+            let rgba_l = renderer.render_frame_rgba(&scene_l).unwrap();
+            assert_eq!(rgba_l.len(), 400 * 226 * 4);
+            assert!(avg_luma(&rgba_l) > 10.0);
+        }
+    }
+
+    #[test]
+    fn live_overlay_and_live_particles_render_rising_notes_and_sparks() {
+        let p = Project::empty();
+        let cfg = VisualConfig::default();
+        let tl = VisualTimeline::from_project(&p, &cfg);
+        let (hit_y, _) = stage_metrics(640, 360, cfg.aspect);
+        let keys = keyboard_layout(640.0);
+        let live = LiveOverlay {
+            notes: vec![LiveStageNote {
+                id: 42,
+                key: 60,
+                velocity: 112,
+                age_secs: 0.10,
+                released_age_secs: None,
+                hand: Hand::Right,
+                track_color: 0,
+            }],
+            sustained_keys: vec![64],
+            sustain_pedal: true,
+            track_color: 0,
+        };
+
+        let mut live_particles = LiveParticleSystem::new();
+        live_particles.step(1.0 / 60.0, &live, &cfg, 640.0, hit_y, &keys);
+        let burst_count = live_particles.len();
+        assert!(
+            burst_count >= 6,
+            "expected onset spark burst, got {burst_count}"
+        );
+
+        // Stepping again with the same onset ID and zero dt must not re-burst.
+        live_particles.step(0.0, &live, &cfg, 640.0, hit_y, &keys);
+        assert_eq!(live_particles.len(), burst_count);
+
+        let scene = SceneFrame::build_with_live(
+            640,
+            360,
+            0.0,
+            &tl,
+            &cfg,
+            live_particles.instances(),
+            Some(&live),
+        );
+        assert_eq!(scene.notes.len(), 1);
+        assert!(scene.keys[(60 - scene::FIRST_KEY) as usize].pressed > 0.5);
+        assert!(scene.keys[(64 - scene::FIRST_KEY) as usize].sustained > 0.4);
+        assert!(scene.sustain_energy > 0.5);
+        assert!(!scene.glows.is_empty());
+        assert!(!scene.particles.is_empty());
+    }
+
+    #[test]
+    fn hit_test_key_matches_white_and_black_keys() {
+        let (w, h) = (1280.0f32, 720.0f32);
+        let (hit_y, kb_h) = stage_metrics(w as u32, h as u32, AspectPreset::Landscape16x9);
+        let keys = keyboard_layout(w);
+
+        // Above the keyboard must return None.
+        assert_eq!(
+            hit_test_key(w, h, AspectPreset::Landscape16x9, w * 0.5, hit_y - 4.0),
+            None
+        );
+
+        // Center of C#4 (key 61, black) in the upper half of the keyboard hits C#4.
+        let cs4 = keys[(61 - scene::FIRST_KEY) as usize];
+        assert_eq!(
+            hit_test_key(
+                w,
+                h,
+                AspectPreset::Landscape16x9,
+                cs4.center_x(),
+                hit_y + kb_h * 0.30
+            ),
+            Some(61)
+        );
+        // Same X near the bottom of the keyboard falls through to the white key below.
+        let lower_hit = hit_test_key(
+            w,
+            h,
+            AspectPreset::Landscape16x9,
+            cs4.center_x(),
+            hit_y + kb_h * 0.85,
+        );
+        assert!(matches!(lower_hit, Some(60) | Some(62)));
+
+        // Center of middle C (key 60, white) near the bottom hits 60.
+        let c4 = keys[(60 - scene::FIRST_KEY) as usize];
+        assert_eq!(
+            hit_test_key(
+                w,
+                h,
+                AspectPreset::Landscape16x9,
+                c4.center_x(),
+                hit_y + kb_h * 0.85
+            ),
+            Some(60)
+        );
     }
 }

@@ -326,7 +326,7 @@ The host audio thread is described in L3 §3.2.
 | `event_list` | GPUI list | — |
 | `mixer`, `inspector` | GPUI elements | strip widgets (fader, knob, meter) |
 | `library` | GPUI list | scan results, search query |
-| `perform` | `canvas` *(later: `surf-visual`)* | look-ahead window |
+| `perform` | `surf-visual` (`wgpu` / CPU off-UI-thread `StagePreview`) + `Flat` GPUI fallback | live stage worker, 16:9 / 9:16 WYSIWYG preview, click & drag glissando, FX controls |
 | `theme` | — | constants generated from `docs/design/tokens.json` |
 
 `UiState { selection: Regions(Set) | Notes(Set), focus: Tracks | Roll, edit_region, … }` lives in `surf-ui`, not in the project file.
@@ -352,16 +352,17 @@ pub fn editor_parent(window: &impl HasWindowHandle) -> RawWindowHandle;
 
 ### 2.8 `surf-visual` — stage renderer *(phase 4D ✅)*
 
-A pure `wgpu 27` (WGSL) concert-stage renderer with a shared-rule CPU fallback (`StageRenderer` / `GpuStageRenderer` / `cpu::render_frame`), exposing both `render_to_view(&SceneFrame, &wgpu::TextureView)` for live textures and `render_frame_rgba(&SceneFrame)` for headless deterministic rendering.
+A pure `wgpu 27` (WGSL) concert-stage renderer with a shared-rule CPU fallback (`StageRenderer` / `GpuRenderer` / `CpuRenderer`), exposing `render_to_view(&SceneFrame, &wgpu::TextureView)`, `render_frame_rgba(&SceneFrame)`, `render_frame_bgra(&SceneFrame)` (for zero-copy GPUI `RenderImage` upload), and zero-shader-recompile `resize(width, height)` for live interactive preview.
 
 - **Pipeline (linear HDR → ACES filmic tone map):**
-  1. Concert backdrop (theme gradient, warm hit-line ambient wash, sustain bloom, beat grid).
-  2. Upward additive light pillars, SDF rounded falling notes (with velocity brightness, gloss bevel, inner core glow, and active-hit pulse), and deterministic star/bokeh sparks.
-  3. Half-resolution bright-pass threshold + separable 9-tap Gaussian blur (`H` + `V`).
-  4. ACES filmic tone-mapping + bloom composite + subtle vignette into `Rgba8Unorm` sRGB.
-  5. Crisp 88-key 3D concert grand keyboard (crimson keybed felt strip, white/black key relief, luminous active-key shading, CC 64 pedal glow).
-- **Determinism & themes:** `VisualConfig` (`.surf` v5, undoable via `Edit::SetVisual`) persists `AspectPreset` (`16:9` / `9:16`), `VideoResolution` (`720p` / `1080p` / `4K`), `VisualTheme` (`Obsidian` / `Concert` / `Ember` / `Aurora`), `VisualColorMode` (`ByHand` / `ByTrack` / `ByVelocity`), `fps`, `bloom_intensity`, `particle_density`, and `lookahead_secs`. Particle spawning and Euler integration are deterministic by `note_id` and fixed timesteps.
-- **Export & CLI:** `export_video_mp4` shares `Session`'s multi-stem WAV audio bounce (built-in piano, SoundFont 2 / `A320U.sf2` GM, and VST hosts) and streams raw RGBA8 frames into `ffmpeg` (`SURF_FFMPEG` override or `PATH`, H.264 `yuv420p` + AAC + `+faststart`) via a sibling `.part.mp4` temp file with cancellation support. `export_snapshot_png` and `surf --render-frame <out.png>` render single-frame PNGs headlessly; `surf --self-check` verifies the renderer end-to-end.
+  1. Concert backdrop (deep velvet theme gradient, 4-octave FBM volumetric stage mist, 3 sweeping overhead god-ray spotlights, isotropic concert stardust, delicate C-octave piano-harp filaments, plasma hit-line, CC 64 aurora sustain curtain, and beat/bar grid).
+  2. 3D neon-crystal falling notes + rising live-input notes (`LiveOverlay`, with 7px outer neon aura, glass specular catchlight, and molten HDR hit tips), 5-kind additive impact FX (saturated halo, tall volumetric laser pillars, anamorphic lens flares, expanding shockwave ripple rings, billowing FBM mist plumes), and 3-kind deterministic/live particles (velocity-stretched comet sparks, photographic hollow bokeh rings, luminous smoke wisps; `MAX_PARTICLES = 6144`).
+  3. 3-octave progressive bloom pyramid (`1/2`, `1/4`, `1/8` resolution, each with 2× 9-tap separable Gaussian blur `H` + `V`).
+  4. Vibrance-preserving 3-tier bloom composite + ACES filmic tone-mapping into `Rgba8Unorm` sRGB.
+  5. Crisp 88-key 3D concert grand keyboard (ebony fallboard lip, crimson keybed felt strip, white/black key relief, real-time mirrored lacquer reflection of the stage & bloom above the hit line, ±9-key neighbor GI light bleed, CC 64 pedal glow) plus shared `hit_test_key` geometry for exact click and drag-glissando interaction.
+- **Live Perform preview (`surf-ui::stage_preview`):** Perform embeds `StageRenderer` on a dedicated `surf-stage-preview` worker thread with latest-wins frame coalescing, cached `VisualTimeline`, idle throttling, and automatic GPUI `window.drop_image` sprite-atlas reclamation. Users can toggle `Stage | Flat`, switch `16:9` / `9:16` WYSIWYG framing and `24/30/60 fps`, and tune `Look-Ahead`, `Glow`, `Particles`, `Bloom`, `Sustain Glow`, `Beat Grid`, and `Hand Split` from Perform's Inspector `Stage` section.
+- **Determinism & themes:** `VisualConfig` (`.surf` v5, undoable via `Edit::SetVisual`) persists `AspectPreset` (`16:9` / `9:16`), `VideoResolution` (`720p` / `1080p` / `4K`), `VisualTheme` (`Obsidian` / `Concert` / `Ember` / `Aurora`), `VisualColorMode` (`ByHand` / `ByTrack` / `ByVelocity`), `fps`, `bloom_intensity`, `particle_density`, `glow_intensity`, `look_ahead_secs`, `show_sustain_glow`, `show_beat_grid`, and `hand_split_key`. Particle spawning and Euler integration are deterministic by `note_id` and fixed timesteps.
+- **Export & CLI:** `export_video_mp4` shares `Session`'s multi-stem WAV audio bounce (built-in piano, SoundFont 2 / `A320U.sf2` GM, and VST hosts) and streams raw RGBA8 frames into `ffmpeg` (`SURF_FFMPEG` override or `PATH`, H.264 `yuv420p` + AAC + `+faststart`) via a unique sibling `.part.mp4` temp file with cancellation support. `export_snapshot_png` and `surf --render-frame <out.png>` render single-frame PNGs headlessly; `surf --self-check` verifies the renderer end-to-end.
 
 ### 2.9 `surf-score` — notation & engraving bridge *(phase 5, planned)*
 
@@ -521,10 +522,11 @@ Each of these comes from a reproduced failure; details are in [troubleshooting.m
 | `SURF_DEFAULT_SOUNDFONT` | explicit `.sf2` path for the default `Surf Piano`, or `builtin`/`synth`/`none`/`off` to stay on the built-in synth |
 | `SURF_SOUNDFONT_DIRS` | extra `.sf2` scan roots, separated by `;` (Windows) or `:` (Unix) |
 | `SURF_FFMPEG` | explicit path to the `ffmpeg` binary used by MP4 video export (otherwise searched on `PATH`) |
+| `SURF_NO_SETTINGS` | disable reading/writing `data_dir()/settings.json` (also disabled automatically whenever `SURF_UI` is set) |
 | `SURF_ALLOW_TEST_PLUGIN` | set to `1` on helpers spawned by `VstClient::load_test` to enable the opt-in `.surf-test` synthetic plugin backend |
 | `SURF_TEST_CLOSE_EDITOR_AFTER_MS` | test only (macOS): the host presses its editor's close button this long after opening; used by `editor_reopen` |
 
-*Target:* persist user settings (last plugin, audio device, window size) in `data_dir()/settings.json`; keep the environment variables as debug overrides.
+**User preferences (`data_dir()/settings.json`, `surf-ui::settings`):** versioned JSON (`version: 1`) written atomically via a sibling temp file (debounced during interactive edits and flushed on close/quit). Persists pane visibility (`show_library`, `show_inspector`, `show_toolbar`, `show_editor`, `editor_h`, `show_global_tracks`), `perform_live_stage`, `metronome`, `count_in`, `typing_octave`, and `hand_split_key`; missing, corrupt, or future-version files fall back cleanly to defaults, and environment variables remain debug overrides.
 
 ### 3.13 Testing
 

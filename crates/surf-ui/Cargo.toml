@@ -14,6 +14,10 @@ surf-plugin.workspace = true
 surf-visual.workspace = true
 anyhow.workspace = true
 gpui = { workspace = true, features = ["windows-manifest"] }
+image = { version = "0.25", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+smallvec = "1"
 
 [target.'cfg(windows)'.dependencies]
 # MultiByteToWideChar, to decode the helper log's ANSI/GBK plugin output.

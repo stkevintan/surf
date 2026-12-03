@@ -1,12 +1,13 @@
-//! Perform: falling notes onto an 88-key keyboard; live playing rises from
-//! the keys. Flat, as in the prototype. Glow and particles are left for the
-//! wgpu stage renderer (docs/architecture.md §2.8).
+//! Perform: live `surf-visual` wgpu concert stage (glowing falling/rising notes,
+//! sparks, sustain wash, 3D 88-key keyboard, bloom, 16:9 / 9:16 WYSIWYG framing)
+//! plus an optional lightweight 2D Flat preview (`docs/architecture.md §2.8`).
 
 use std::time::Instant;
 
 use gpui::{
-    Bounds, Context, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels,
-    Styled, Window, canvas, div, fill, point, prelude::*, px, size as gsize,
+    Bounds, Context, Corners, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Styled, Window, canvas, div, fill, point, prelude::*, px,
+    size as gsize,
 };
 
 use surf_core::song::Hand;
@@ -15,18 +16,18 @@ use surf_midi::LiveEvent;
 use surf_visual::palette::{
     StagePalette, note_color as stage_note_color, palette as stage_palette,
 };
+use surf_visual::{ActiveBackend, LiveOverlay, LiveStageNote, hit_test_key};
 
 use crate::shell::{
     PerformColorMode, SurfApp, export_stage_png, export_video, on_click, on_click_cx, pane_header,
 };
-use crate::theme::{color, radius};
+use crate::stage_preview::fit_aspect_rect;
+use crate::theme::{color, font, radius};
 use crate::views::{self, is_black, mix, tracks};
 use crate::widgets::{button, label, segment, segmented, separator};
 
-/// Seconds of song visible above the keyboard.
-const LOOK_AHEAD: f64 = 3.0;
-/// Seconds a released live note keeps rising before it is dropped.
-const LIVE_TRAIL: f32 = 4.0;
+/// Minimum seconds a released live note keeps rising before it is dropped.
+const MIN_LIVE_TRAIL: f32 = 4.0;
 
 #[derive(Clone, Copy, Default)]
 struct KeyGeom {
@@ -61,32 +62,84 @@ fn layout(width: f32) -> [KeyGeom; 128] {
     keys
 }
 
+/// Snapshot active live MIDI / mouse notes and pedal state for the off-UI-thread
+/// `surf-visual` concert stage renderer.
+pub(crate) fn build_live_overlay(app: &SurfApp) -> LiveOverlay {
+    let s = &app.session;
+    let p = &s.project;
+    let split_key = p.visual.hand_split_key;
+    let live_trail = p.visual.look_ahead_secs.max(MIN_LIVE_TRAIL);
+    let track = app
+        .ui
+        .edit
+        .track
+        .and_then(|id| p.track(id))
+        .or_else(|| p.tracks.first());
+    let track_hand = track.and_then(|t| t.hand);
+    let track_color = track.map_or(0, |t| t.color);
+    let now = Instant::now();
+    let notes = s
+        .live_notes
+        .iter()
+        .filter_map(|n| {
+            let released = n.end.map(|e| now.duration_since(e).as_secs_f32());
+            if released.is_some_and(|r| r >= live_trail) {
+                return None;
+            }
+            Some(LiveStageNote {
+                id: n.id,
+                key: n.key,
+                velocity: n.velocity,
+                age_secs: now.duration_since(n.start).as_secs_f32(),
+                released_age_secs: released,
+                hand: track_hand.unwrap_or_else(|| Hand::for_key_at(n.key, split_key)),
+                track_color,
+            })
+        })
+        .collect();
+    let mut sustained_keys: Vec<u8> = s.sustained_keys.iter().copied().collect();
+    sustained_keys.sort_unstable();
+    LiveOverlay {
+        notes,
+        sustained_keys,
+        sustain_pedal: s.sustain,
+        track_color,
+    }
+}
+
 pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
     let s = &app.session;
     let position = s.position();
     let (per_bar, _) = s.time_signature();
     let active = s.active_keys();
-    let split_key = app.ui.edit.hand_split_key;
-    // Song notes with their track, hand, or velocity color, muted and soloed-out tracks dropped.
     let p = &s.project;
     let visual = p.visual.clone();
+    let split_key = visual.hand_split_key;
+    let look_ahead = f64::from(visual.look_ahead_secs).clamp(1.0, 6.0);
+    let live_trail = visual.look_ahead_secs.max(MIN_LIVE_TRAIL);
+    let live_stage = app.ui.perform_live_stage;
     let color_mode = PerformColorMode::from_visual(visual.color_mode);
     let palette = stage_palette(visual.theme);
     let stage_bg = lin_to_rgba(palette.bg_top);
     let hit_col = lin_to_rgba(palette.hit_line);
+    let show_beat_grid = visual.show_beat_grid;
     let per_bar = per_bar.max(1) as u64;
     let ticks_per_bar = p.ticks_per_bar().max(1);
     let beat_ticks_f = (ticks_per_bar as f64 / per_bar as f64).max(1.0);
     let first_beat = (p.sec_to_tick_f64(position) / beat_ticks_f).ceil().max(0.0) as u64;
-    let last_beat = (p.sec_to_tick_f64(position + LOOK_AHEAD) / beat_ticks_f)
+    let last_beat = (p.sec_to_tick_f64(position + look_ahead) / beat_ticks_f)
         .floor()
         .max(0.0) as u64;
-    let beat_lines: Vec<(f64, bool)> = (first_beat..=last_beat)
-        .map(|b| {
-            let tick = (b / per_bar) * ticks_per_bar + (b % per_bar) * ticks_per_bar / per_bar;
-            (p.tick_to_sec(tick), b.is_multiple_of(per_bar))
-        })
-        .collect();
+    let beat_lines: Vec<(f64, bool)> = if !live_stage && show_beat_grid {
+        (first_beat..=last_beat)
+            .map(|b| {
+                let tick = (b / per_bar) * ticks_per_bar + (b % per_bar) * ticks_per_bar / per_bar;
+                (p.tick_to_sec(tick), b.is_multiple_of(per_bar))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let track_color_indices: std::collections::HashMap<_, _> = p
         .tracks
         .iter()
@@ -99,49 +152,129 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .filter(|t| p.audible(t))
         .map(|t| (t.id.0, t.color))
         .collect();
-    let active_hands = active_hands_at(&s.timeline, position, split_key);
-    let active_vels = active_velocities_at(&s.timeline, position);
-    let active_tracks = active_tracks_at(&s.timeline, position, &track_color_by_id);
-    let song: Vec<(f64, f64, u8, gpui::Rgba)> = p
-        .timed_notes()
-        .into_iter()
-        .filter(|(_, n)| n.end > position && n.start < position + LOOK_AHEAD)
-        .filter_map(|(t, n)| {
-            let &track_color_idx = track_color_indices.get(&t)?;
-            let hand = n.hand.unwrap_or_else(|| Hand::for_key_at(n.key, split_key));
-            let c = preview_note_color(
-                hand,
-                track_color_idx,
-                n.velocity,
-                visual.color_mode,
-                &palette,
-            );
-            Some((n.start, n.end, n.key, c))
-        })
-        .collect();
+    let active_hands = if !live_stage {
+        active_hands_at(&s.timeline, position, split_key)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let active_vels = if !live_stage {
+        active_velocities_at(&s.timeline, position)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let active_tracks = if !live_stage {
+        active_tracks_at(&s.timeline, position, &track_color_by_id)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let song: Vec<(f64, f64, u8, gpui::Rgba)> = if !live_stage {
+        p.timed_notes()
+            .into_iter()
+            .filter(|(_, n)| n.end > position && n.start < position + look_ahead)
+            .filter_map(|(t, n)| {
+                let &track_color_idx = track_color_indices.get(&t)?;
+                let hand = n.hand.unwrap_or_else(|| Hand::for_key_at(n.key, split_key));
+                let c = preview_note_color(
+                    hand,
+                    track_color_idx,
+                    n.velocity,
+                    visual.color_mode,
+                    &palette,
+                );
+                Some((n.start, n.end, n.key, c))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let now = Instant::now();
-    let live: Vec<(f32, Option<f32>, u8)> = s
-        .live_notes
-        .iter()
-        .map(|n| {
-            (
-                now.duration_since(n.start).as_secs_f32(),
-                n.end.map(|e| now.duration_since(e).as_secs_f32()),
-                n.key,
-            )
-        })
-        .filter(|(_, released, _)| released.is_none_or(|r| r < LIVE_TRAIL))
-        .collect();
+    let live: Vec<(f32, Option<f32>, u8)> = if !live_stage {
+        s.live_notes
+            .iter()
+            .map(|n| {
+                (
+                    now.duration_since(n.start).as_secs_f32(),
+                    n.end.map(|e| now.duration_since(e).as_secs_f32()),
+                    n.key,
+                )
+            })
+            .filter(|(_, released, _)| released.is_none_or(|r| r < live_trail))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let bounds_cell = app.ui.perform_bounds.clone();
+    let stage_bounds_cell = app.ui.perform_stage_bounds.clone();
+    let presented = app.ui.stage_preview.current().cloned();
+    let stage_aspect = visual.aspect;
+    let backend_badge = app.ui.stage_preview.backend().map(|b| match b {
+        ActiveBackend::Gpu { .. } => ("GPU", true),
+        ActiveBackend::Cpu => ("CPU", false),
+    });
 
     let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut gpui::App| {
         bounds_cell.set(bounds);
+        if live_stage {
+            // Deep letterbox/pillarbox surround so 16:9 and 9:16 WYSIWYG frames
+            // match the exact video export framing.
+            window.paint_quad(fill(
+                bounds,
+                gpui::Rgba {
+                    r: 0.025,
+                    g: 0.028,
+                    b: 0.042,
+                    a: 1.0,
+                },
+            ));
+            let stage_rect = fit_aspect_rect(bounds, stage_aspect);
+            stage_bounds_cell.set(stage_rect);
+
+            // Crisp 1 px stage border.
+            let frame_rect = Bounds::new(
+                point(stage_rect.origin.x - px(1.0), stage_rect.origin.y - px(1.0)),
+                gsize(
+                    stage_rect.size.width + px(2.0),
+                    stage_rect.size.height + px(2.0),
+                ),
+            );
+            window.paint_quad(fill(frame_rect, color::LINE));
+
+            if let Some(frame) = presented.as_ref() {
+                let _ = window.paint_image(
+                    stage_rect,
+                    Corners::default(),
+                    frame.image.clone(),
+                    0,
+                    false,
+                );
+            } else {
+                window.paint_quad(fill(stage_rect, stage_bg));
+                let cx_pos =
+                    stage_rect.origin.x + px(f32::from(stage_rect.size.width) * 0.5 - 66.0);
+                let cy_pos =
+                    stage_rect.origin.y + px(f32::from(stage_rect.size.height) * 0.5 - 7.0);
+                tracks::text(
+                    window,
+                    cx,
+                    "Initializing stage…",
+                    cx_pos,
+                    cy_pos,
+                    12.0,
+                    color::TEXT_TERTIARY,
+                    font::UI,
+                    false,
+                );
+            }
+            return;
+        }
+
+        stage_bounds_cell.set(bounds);
         let o = bounds.origin;
         let w = f32::from(bounds.size.width);
         let h = f32::from(bounds.size.height);
         let kb_h = (h * 0.18).clamp(56.0, 110.0);
         let hit = h - kb_h;
-        let px_per_sec = hit / LOOK_AHEAD as f32;
+        let px_per_sec = hit / look_ahead as f32;
         let keys = layout(w);
 
         window.paint_quad(fill(Bounds::new(o, gsize(px(w), px(hit))), stage_bg));
@@ -360,6 +493,43 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .min_h(px(0.0))
         .child(
             pane_header()
+                .child(
+                    segmented()
+                        .child(on_click(
+                            segment("Stage", live_stage).id("perform-mode-stage"),
+                            cx,
+                            |a| a.ui.perform_live_stage = true,
+                        ))
+                        .child(on_click(
+                            segment("Flat", !live_stage).id("perform-mode-flat"),
+                            cx,
+                            |a| a.ui.perform_live_stage = false,
+                        )),
+                )
+                .when(live_stage, |d| {
+                    d.when_some(backend_badge, |d, (tag, is_gpu)| {
+                        d.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(radius::SM))
+                                .bg(if is_gpu {
+                                    color::ACCENT_BG
+                                } else {
+                                    color::FIELD
+                                })
+                                .text_size(px(10.0))
+                                .font_family(font::MONO)
+                                .text_color(if is_gpu {
+                                    color::ACCENT_FG
+                                } else {
+                                    color::TEXT_TERTIARY
+                                })
+                                .child(tag),
+                        )
+                    })
+                })
+                .child(separator())
                 .child(label("Color"))
                 .child(segmented().children(PerformColorMode::ALL.iter().map(|m| {
                     let m = *m;
@@ -403,6 +573,15 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                         move |app| app.session.set_visual_config(|v| v.resolution = r),
                     )
                 })))
+                .child(separator())
+                .child(segmented().children([30u32, 60u32].into_iter().map(|fps| {
+                    on_click(
+                        segment(format!("{fps}"), visual.fps == fps)
+                            .id(gpui::SharedString::from(format!("vf-{fps}"))),
+                        cx,
+                        move |app| app.session.set_visual_config(|v| v.fps = fps),
+                    )
+                })))
                 .child(div().flex_1())
                 .child(on_click_cx(
                     button("PNG").id("perform-export-png"),
@@ -419,30 +598,24 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
                 .flex_1()
                 .min_h(px(0.0))
                 .child(canvas(|_, _, _| {}, paint).size_full())
-                // Click the on-screen keys to play.
+                // Click or drag across the on-screen 88-key keyboard to play.
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        if let Some(key) = key_at(this, e.position) {
-                            this.ui.mouse_key = Some(key);
-                            this.session.handle_live(
-                                LiveEvent::NoteOn { key, velocity: 96 },
-                                Instant::now(),
-                                true,
-                            );
-                            cx.notify();
-                        }
+                        pointer_down(this, e.position);
+                        cx.notify();
                     }),
                 )
+                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                    if e.pressed_button == Some(MouseButton::Left) && pointer_drag(this, e.position)
+                    {
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                        if let Some(key) = this.ui.mouse_key.take() {
-                            this.session.handle_live(
-                                LiveEvent::NoteOff { key },
-                                Instant::now(),
-                                true,
-                            );
+                        if pointer_up(this) {
                             cx.notify();
                         }
                     }),
@@ -450,11 +623,83 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         )
 }
 
+pub(crate) fn pointer_down(app: &mut SurfApp, p: gpui::Point<Pixels>) {
+    if let Some(prev) = app.ui.mouse_key.take() {
+        app.session
+            .handle_live(LiveEvent::NoteOff { key: prev }, Instant::now(), true);
+    }
+    if let Some(key) = key_at(app, p) {
+        app.ui.mouse_keyboard_active = true;
+        app.ui.mouse_key = Some(key);
+        app.session.handle_live(
+            LiveEvent::NoteOn { key, velocity: 96 },
+            Instant::now(),
+            true,
+        );
+    } else {
+        app.ui.mouse_keyboard_active = false;
+    }
+}
+
+/// Glissando across keys while holding the left mouse button.
+pub(crate) fn pointer_drag(app: &mut SurfApp, p: gpui::Point<Pixels>) -> bool {
+    if !app.ui.mouse_keyboard_active {
+        return false;
+    }
+    let next = key_at(app, p);
+    if next == app.ui.mouse_key {
+        return false;
+    }
+    let now = Instant::now();
+    if let Some(prev) = app.ui.mouse_key.take() {
+        app.session
+            .handle_live(LiveEvent::NoteOff { key: prev }, now, true);
+    }
+    if let Some(key) = next {
+        app.ui.mouse_key = Some(key);
+        app.session
+            .handle_live(LiveEvent::NoteOn { key, velocity: 96 }, now, true);
+    }
+    true
+}
+
+pub(crate) fn pointer_up(app: &mut SurfApp) -> bool {
+    let was_active = std::mem::take(&mut app.ui.mouse_keyboard_active);
+    if let Some(key) = app.ui.mouse_key.take() {
+        app.session
+            .handle_live(LiveEvent::NoteOff { key }, Instant::now(), true);
+        true
+    } else {
+        was_active
+    }
+}
+
 /// Which key of the on-screen keyboard is under a window point.
-fn key_at(app: &SurfApp, p: gpui::Point<Pixels>) -> Option<u8> {
+pub(crate) fn key_at(app: &SurfApp, p: gpui::Point<Pixels>) -> Option<u8> {
+    if app.ui.perform_live_stage {
+        let b = app.ui.perform_stage_bounds.get();
+        let w = f32::from(b.size.width);
+        let h = f32::from(b.size.height);
+        if w < 1.0 || h < 1.0 {
+            return None;
+        }
+        let x = f32::from(p.x - b.origin.x);
+        let y = f32::from(p.y - b.origin.y);
+        if let Some(frame) = app.ui.stage_preview.current() {
+            let fw = frame.width as f32;
+            let fh = frame.height as f32;
+            let px = x * (fw / w);
+            let py = y * (fh / h);
+            return hit_test_key(fw, fh, frame.aspect, px, py);
+        }
+        return hit_test_key(w, h, app.session.project.visual.aspect, x, y);
+    }
     let b = app.ui.perform_bounds.get();
     let w = f32::from(b.size.width);
     let h = f32::from(b.size.height);
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
     let kb_h = (h * 0.18).clamp(56.0, 110.0);
     let x = f32::from(p.x - b.origin.x);
     let y = f32::from(p.y - b.origin.y);

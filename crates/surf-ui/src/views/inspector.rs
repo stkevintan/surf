@@ -5,9 +5,10 @@ use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude
 use surf_audio::soundfont::is_soundfont_path;
 use surf_core::gm;
 use surf_core::song::DRUM_CHANNEL;
+use surf_core::visual::VisualConfig;
 
 use crate::icons;
-use crate::shell::{SurfApp, on_click};
+use crate::shell::{MainView, SurfApp, on_click};
 use crate::theme::{color, font, size};
 use crate::views::{self, strip};
 use crate::widgets::{field, segment, segmented};
@@ -111,6 +112,8 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         )
     });
 
+    let stage_section = (ui.main == MainView::Perform).then(|| stage_controls(app, cx));
+
     div()
         .id("inspector")
         .flex()
@@ -121,6 +124,7 @@ pub fn render(app: &SurfApp, cx: &mut Context<SurfApp>) -> impl IntoElement {
         .border_r_1()
         .border_color(color::LINE)
         .overflow_y_scroll()
+        .when_some(stage_section, |d, sec| d.child(sec))
         .child(region)
         .child(instrument_actions(app, cx))
         .child(track_section)
@@ -367,4 +371,179 @@ fn hand_picker(
             },
         )
     }))
+}
+
+/// Collapsible concert stage & video FX controls shown in Perform view.
+fn stage_controls(app: &SurfApp, cx: &mut Context<SurfApp>) -> gpui::Div {
+    let ui = &app.ui;
+    let v = &app.session.project.visual;
+    let live_stage = ui.perform_live_stage;
+    let look_ahead_label = format!("{:.1}s", v.look_ahead_secs);
+    let glow_label = format!("{}%", (v.glow_intensity * 100.0).round() as i32);
+    let particles_label = format!("{}%", (v.particle_density * 100.0).round() as i32);
+    let bloom_label = format!("{}%", (v.bloom_strength * 100.0).round() as i32);
+    let split_label = views::note_name(v.hand_split_key);
+    let sustain_glow = v.show_sustain_glow;
+    let beat_grid = v.show_beat_grid;
+    let fps = v.fps;
+
+    section("ins-stage", "Stage".to_string(), ui.stage_open, cx, |a| {
+        a.ui.stage_open = !a.ui.stage_open
+    })
+    .when(ui.stage_open, |d| {
+        d.child(
+            params()
+                .child(param(
+                    "Preview",
+                    segmented()
+                        .child(on_click(
+                            segment("Stage", live_stage).id("ins-stage-gpu").flex_1(),
+                            cx,
+                            |a| a.ui.perform_live_stage = true,
+                        ))
+                        .child(on_click(
+                            segment("Flat", !live_stage).id("ins-stage-flat").flex_1(),
+                            cx,
+                            |a| a.ui.perform_live_stage = false,
+                        )),
+                ))
+                .child(param(
+                    "FPS",
+                    segmented().children([24u32, 30, 60].into_iter().map(|val| {
+                        on_click(
+                            segment(format!("{val}"), fps == val)
+                                .id(gpui::SharedString::from(format!("ins-fps-{val}")))
+                                .flex_1(),
+                            cx,
+                            move |a| a.session.set_visual_config(|cfg| cfg.fps = val),
+                        )
+                    })),
+                ))
+                .child(param(
+                    "Look-Ahead",
+                    stage_stepper(cx, "ins-look", look_ahead_label, |a, dir| {
+                        a.session.set_visual_config(|cfg| {
+                            let next = (cfg.look_ahead_secs + dir as f32 * 0.5).clamp(1.0, 6.0);
+                            cfg.look_ahead_secs = (next * 2.0).round() / 2.0;
+                        });
+                    }),
+                ))
+                .child(param(
+                    "Glow",
+                    stage_stepper(cx, "ins-glow", glow_label, |a, dir| {
+                        a.session.set_visual_config(|cfg| {
+                            let next = (cfg.glow_intensity + dir as f32 * 0.2).clamp(0.0, 2.0);
+                            cfg.glow_intensity = (next * 10.0).round() / 10.0;
+                        });
+                    }),
+                ))
+                .child(param(
+                    "Particles",
+                    stage_stepper(cx, "ins-part", particles_label, |a, dir| {
+                        a.session.set_visual_config(|cfg| {
+                            let next = (cfg.particle_density + dir as f32 * 0.2).clamp(0.0, 2.0);
+                            cfg.particle_density = (next * 10.0).round() / 10.0;
+                        });
+                    }),
+                ))
+                .child(param(
+                    "Bloom",
+                    stage_stepper(cx, "ins-bloom", bloom_label, |a, dir| {
+                        a.session.set_visual_config(|cfg| {
+                            let next = (cfg.bloom_strength + dir as f32 * 0.15).clamp(0.0, 1.5);
+                            cfg.bloom_strength = (next * 20.0).round() / 20.0;
+                        });
+                    }),
+                ))
+                .child(param(
+                    "Sustain Glow",
+                    on_off_toggle(cx, "ins-sust", sustain_glow, |a, on| {
+                        a.session
+                            .set_visual_config(|cfg| cfg.show_sustain_glow = on);
+                    }),
+                ))
+                .child(param(
+                    "Beat Grid",
+                    on_off_toggle(cx, "ins-grid", beat_grid, |a, on| {
+                        a.session.set_visual_config(|cfg| cfg.show_beat_grid = on);
+                    }),
+                ))
+                .child(param(
+                    "Hand Split",
+                    stage_stepper(cx, "ins-split", split_label, |a, dir| {
+                        let cur = a.session.project.visual.hand_split_key as i16;
+                        let next = (cur + dir as i16).clamp(21, 108) as u8;
+                        a.set_hand_split_key(next);
+                    }),
+                ))
+                .child(on_click(
+                    crate::widgets::button("Reset Stage FX")
+                        .id("ins-stage-reset")
+                        .mt(px(2.0)),
+                    cx,
+                    |a| {
+                        let def = VisualConfig::default();
+                        a.session.set_visual_config(|cfg| {
+                            cfg.look_ahead_secs = def.look_ahead_secs;
+                            cfg.glow_intensity = def.glow_intensity;
+                            cfg.particle_density = def.particle_density;
+                            cfg.bloom_strength = def.bloom_strength;
+                            cfg.show_sustain_glow = def.show_sustain_glow;
+                            cfg.show_beat_grid = def.show_beat_grid;
+                            cfg.hand_split_key = def.hand_split_key;
+                        });
+                        a.ui.edit.hand_split_key = def.hand_split_key;
+                    },
+                )),
+        )
+    })
+}
+
+fn stage_stepper(
+    cx: &mut Context<SurfApp>,
+    id_prefix: &'static str,
+    value: String,
+    step_fn: impl Fn(&mut SurfApp, i8) + Copy + 'static,
+) -> gpui::Div {
+    let mk = |cx: &mut Context<SurfApp>, text: &'static str, suffix: &'static str, dir: i8| {
+        on_click(
+            crate::widgets::button(text)
+                .id(gpui::SharedString::from(format!("{id_prefix}-{suffix}")))
+                .px(px(6.0))
+                .h(px(20.0)),
+            cx,
+            move |a| step_fn(a, dir),
+        )
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(mk(cx, "−", "dec", -1))
+        .child(field(value).font_family(font::MONO).flex_1())
+        .child(mk(cx, "+", "inc", 1))
+}
+
+fn on_off_toggle(
+    cx: &mut Context<SurfApp>,
+    id_prefix: &'static str,
+    enabled: bool,
+    set: impl Fn(&mut SurfApp, bool) + Copy + 'static,
+) -> gpui::Div {
+    segmented()
+        .child(on_click(
+            segment("Off", !enabled)
+                .id(gpui::SharedString::from(format!("{id_prefix}-off")))
+                .flex_1(),
+            cx,
+            move |a| set(a, false),
+        ))
+        .child(on_click(
+            segment("On", enabled)
+                .id(gpui::SharedString::from(format!("{id_prefix}-on")))
+                .flex_1(),
+            cx,
+            move |a| set(a, true),
+        ))
 }

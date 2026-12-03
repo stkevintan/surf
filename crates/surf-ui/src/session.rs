@@ -43,6 +43,8 @@ static NEXT_SAVE_TMP: AtomicU64 = AtomicU64::new(1);
 
 /// A note the user is playing (or just played), for the rising-note view.
 pub struct LiveNote {
+    /// Monotonic onset identifier for live stage particle bursts.
+    pub id: u64,
     pub key: u8,
     pub velocity: u8,
     pub start: Instant,
@@ -232,6 +234,11 @@ pub struct Session {
     /// Incremented whenever the whole project is replaced (`set_project` or
     /// `open_project`) so a late async save cannot mark the new project clean.
     save_gen: u64,
+    /// Monotonic counter incremented inside [`Session::project_changed`] so
+    /// asynchronous consumers (such as the live Perform stage preview) only
+    /// re-snapshot the project when it actually changes.
+    pub project_rev: u64,
+    next_live_note_id: u64,
     pub audio: AudioEngine,
     pub midi: MidiHub,
     recorder: Recorder,
@@ -403,6 +410,8 @@ impl Session {
             plugin_backend,
             project_gen: 0,
             save_gen: 0,
+            project_rev: 1,
+            next_live_note_id: 1,
             audio,
             midi,
             recorder: Recorder::new(),
@@ -734,6 +743,7 @@ impl Session {
     /// audio-thread command so track deletions/reorders never chase an old
     /// timeline through reindexed routes.
     pub fn project_changed(&mut self) {
+        self.project_rev = self.project_rev.wrapping_add(1).max(1);
         let timeline = self.project.timeline();
         let next = (timeline != self.timeline).then(|| timeline.clone());
         self.sync_instruments_inner(next);
@@ -1769,6 +1779,7 @@ impl Session {
     /// Apply a drag's current state; see [`History::preview`].
     pub fn preview(&mut self, label: &str, edit: Edit) {
         self.history.preview(&mut self.project, label, edit);
+        self.project_rev = self.project_rev.wrapping_add(1).max(1);
         // Drags are heard while they move: notes and regions where they are
         // now, and a fader at its current level.
         let timeline = self.project.timeline();
@@ -3464,7 +3475,10 @@ impl Session {
                 if self.recorder.is_recording() {
                     self.recorder.note_on(key, velocity, at);
                 }
+                let id = self.next_live_note_id;
+                self.next_live_note_id = self.next_live_note_id.wrapping_add(1).max(1);
                 self.live_notes.push(LiveNote {
+                    id,
                     key,
                     velocity,
                     start: at,
@@ -3547,9 +3561,10 @@ impl Session {
     }
 
     fn trim_live_notes(&mut self, now: Instant) {
+        let max_age = self.project.visual.look_ahead_secs.max(4.0);
         self.live_notes.retain(|n| {
             n.end
-                .map(|end| now.duration_since(end).as_secs_f32() < 4.0)
+                .map(|end| now.duration_since(end).as_secs_f32() < max_age)
                 .unwrap_or(true)
         });
         if self.live_notes.len() > 512 {
