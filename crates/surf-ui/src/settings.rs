@@ -16,6 +16,9 @@ use crate::theme::size;
 
 /// Current on-disk schema version for `settings.json`.
 pub const SETTINGS_VERSION: u32 = 1;
+/// Inclusive bounds for Musical Typing octave transpose (`C0..=C7` around `C3`).
+pub const TYPING_OCTAVE_MIN: i8 = -3;
+pub const TYPING_OCTAVE_MAX: i8 = 4;
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -64,7 +67,9 @@ impl UiSettings {
             self.editor_h = size::EDITOR_H;
         }
         self.editor_h = self.editor_h.clamp(size::EDITOR_MIN_H, 1200.0);
-        self.typing_octave = self.typing_octave.clamp(-3, 3);
+        self.typing_octave = self
+            .typing_octave
+            .clamp(TYPING_OCTAVE_MIN, TYPING_OCTAVE_MAX);
         self.hand_split_key = self.hand_split_key.clamp(21, 108);
     }
 
@@ -176,7 +181,7 @@ mod tests {
             perform_live_stage: false,
             metronome: true,
             count_in: true,
-            typing_octave: 9, // out of range -> clamped to 3
+            typing_octave: 9, // out of range -> clamped to TYPING_OCTAVE_MAX (4)
             hand_split_key: 55,
         };
         s.save_to(&path).unwrap();
@@ -190,7 +195,7 @@ mod tests {
         assert!(loaded.metronome);
         assert!(loaded.count_in);
         assert_eq!(loaded.editor_h, 1200.0);
-        assert_eq!(loaded.typing_octave, 3);
+        assert_eq!(loaded.typing_octave, TYPING_OCTAVE_MAX);
         assert_eq!(loaded.hand_split_key, 55);
 
         // Clean up temp directory.

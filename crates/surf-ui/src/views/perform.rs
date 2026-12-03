@@ -681,6 +681,13 @@ pub(crate) fn key_at(app: &SurfApp, p: gpui::Point<Pixels>) -> Option<u8> {
         }
         let x = f32::from(p.x - b.origin.x);
         let y = f32::from(p.y - b.origin.y);
+        if let Some(frame) = app.ui.stage_preview.current() {
+            let fw = frame.width as f32;
+            let fh = frame.height as f32;
+            let px = x * (fw / w);
+            let py = y * (fh / h);
+            return hit_test_key(fw, fh, frame.aspect, px, py);
+        }
         return hit_test_key(w, h, app.session.project.visual.aspect, x, y);
     }
     let b = app.ui.perform_bounds.get();

@@ -173,6 +173,11 @@ pub struct Ui {
     pub pencil_hover: Option<(u64, u8)>,
     /// Whether UI preference changes should be persisted to `settings.json`.
     pub persist_settings: bool,
+    /// User-level default LH/RH split key persisted to `settings.json`.
+    /// Applied to newly created or demo projects; opening an existing `.surf`
+    /// file keeps that file's own `visual.hand_split_key` without overwriting
+    /// this preference.
+    pub default_hand_split_key: u8,
     last_saved_settings: Option<UiSettings>,
     settings_dirty_since: Option<Instant>,
 }
@@ -293,6 +298,7 @@ impl Default for Ui {
             marquee: None,
             pencil_hover: None,
             persist_settings: false,
+            default_hand_split_key: surf_core::song::DEFAULT_HAND_SPLIT_KEY,
             last_saved_settings: None,
             settings_dirty_since: None,
         }
@@ -368,7 +374,7 @@ impl SurfApp {
             metronome: self.ui.metronome,
             count_in: self.ui.count_in,
             typing_octave: self.ui.typing_octave,
-            hand_split_key: self.ui.edit.hand_split_key,
+            hand_split_key: self.ui.default_hand_split_key,
         };
         s.repair();
         s
@@ -387,6 +393,7 @@ impl SurfApp {
         self.ui.metronome = settings.metronome;
         self.ui.count_in = settings.count_in;
         self.ui.typing_octave = settings.typing_octave;
+        self.ui.default_hand_split_key = settings.hand_split_key;
         self.ui.edit.hand_split_key = settings.hand_split_key;
         self.session.project.visual.hand_split_key = settings.hand_split_key;
     }
@@ -411,10 +418,11 @@ impl SurfApp {
         }
     }
 
-    /// Update the LH/RH split key across both the Piano Roll editor and the
-    /// project's persisted `VisualConfig`.
+    /// Update the LH/RH split key across the user default, Piano Roll editor,
+    /// and the current project's persisted `VisualConfig`.
     pub fn set_hand_split_key(&mut self, key: u8) {
         let key = key.clamp(21, 108);
+        self.ui.default_hand_split_key = key;
         self.ui.edit.hand_split_key = key;
         self.session.set_visual_config(|v| v.hand_split_key = key);
     }
@@ -651,13 +659,15 @@ impl SurfApp {
             }
             match key.as_str() {
                 "z" => {
-                    self.ui.typing_octave = (self.ui.typing_octave - 1).max(-3);
+                    self.ui.typing_octave =
+                        (self.ui.typing_octave - 1).max(crate::settings::TYPING_OCTAVE_MIN);
                     self.session.status =
                         format!("Musical Typing octave C{}", 3 + self.ui.typing_octave);
                     return;
                 }
                 "x" => {
-                    self.ui.typing_octave = (self.ui.typing_octave + 1).min(4);
+                    self.ui.typing_octave =
+                        (self.ui.typing_octave + 1).min(crate::settings::TYPING_OCTAVE_MAX);
                     self.session.status =
                         format!("Musical Typing octave C{}", 3 + self.ui.typing_octave);
                     return;
@@ -1174,8 +1184,9 @@ pub fn pane_header() -> gpui::Div {
 /// File ▸ New: an empty project with one track, after unsaved changes.
 pub fn new_project(app: &mut SurfApp, window: &mut Window, cx: &mut Context<SurfApp>) {
     app.leave(window, cx, |app, _| {
-        app.session
-            .set_project(surf_core::project::Project::empty());
+        let mut project = surf_core::project::Project::empty();
+        project.visual.hand_split_key = app.ui.default_hand_split_key;
+        app.session.set_project(project);
         app.after_project_replaced();
         app.session.status = "New project".to_string();
     });
@@ -1186,6 +1197,7 @@ pub fn new_project(app: &mut SurfApp, window: &mut Window, cx: &mut Context<Surf
 pub fn load_demo(app: &mut SurfApp, window: &mut Window, cx: &mut Context<SurfApp>) {
     app.leave(window, cx, |app, _| {
         app.session.load_demo();
+        app.session.project.visual.hand_split_key = app.ui.default_hand_split_key;
         app.after_project_replaced();
     });
 }

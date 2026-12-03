@@ -1729,4 +1729,50 @@ fn ui_settings_apply_and_snapshot_round_trip(cx: &mut TestAppContext) {
     app.apply_ui_settings(custom.clone());
     assert_eq!(app.session.project.visual.hand_split_key, 65);
     assert_eq!(app.ui_settings(), custom);
+
+    // Replacing the project with another file's split key updates the editor
+    // without clobbering the user's persisted default in settings.json.
+    let mut opened = Project::empty();
+    opened.visual.hand_split_key = 52;
+    app.session.set_project(opened);
+    app.after_project_replaced();
+    assert_eq!(app.ui.edit.hand_split_key, 52);
+    assert_eq!(app.ui_settings().hand_split_key, 65);
+
+    // Explicitly changing the split key updates both current project and default.
+    app.set_hand_split_key(67);
+    assert_eq!(app.session.project.visual.hand_split_key, 67);
+    assert_eq!(app.ui_settings().hand_split_key, 67);
+}
+
+#[gpui::test]
+fn session_preview_bumps_project_rev_and_live_notes_honor_look_ahead(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    let rev0 = app.session.project_rev;
+    let rid = app.session.project.tracks[0].regions[0].id;
+    let nid = app.session.project.tracks[0].regions[0].notes[0].id;
+    app.session.preview(
+        "Move Note",
+        surf_core::edit::Edit::MoveNotes {
+            region: rid,
+            notes: vec![nid],
+            ticks: 120,
+            keys: 0,
+        },
+    );
+    assert!(app.session.project_rev > rev0);
+
+    // Released live notes survive beyond 4s when look_ahead_secs is larger.
+    app.session.set_visual_config(|v| v.look_ahead_secs = 6.0);
+    let now = std::time::Instant::now();
+    app.session.live_notes.push(crate::session::LiveNote {
+        id: 1,
+        key: 60,
+        velocity: 100,
+        start: now - std::time::Duration::from_secs(6),
+        end: Some(now - std::time::Duration::from_secs(5)),
+    });
+    app.session.tick();
+    assert_eq!(app.session.live_notes.len(), 1);
+    assert_eq!(app.session.live_notes[0].key, 60);
 }

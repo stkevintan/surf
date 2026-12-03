@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{Bounds, Pixels, RenderImage, Window, point, px, size as gsize};
 use image::{Frame, RgbaImage};
@@ -85,6 +85,7 @@ pub struct PresentedFrame {
     pub image: Arc<RenderImage>,
     pub width: u32,
     pub height: u32,
+    pub aspect: AspectPreset,
     pub backend: ActiveBackend,
 }
 
@@ -101,6 +102,7 @@ struct FrameKey {
 struct ConfigKey {
     theme: u8,
     aspect: u8,
+    fps: u32,
     color_mode: u8,
     hand_split_key: u8,
     look_ahead: u32,
@@ -116,6 +118,7 @@ impl ConfigKey {
         Self {
             theme: c.theme as u8,
             aspect: c.aspect as u8,
+            fps: c.fps,
             color_mode: c.color_mode as u8,
             hand_split_key: c.hand_split_key,
             look_ahead: c.look_ahead_secs.to_bits(),
@@ -178,6 +181,7 @@ pub struct StagePreview {
     retired: Vec<Arc<RenderImage>>,
     last_project_rev_sent: u64,
     last_submitted: Option<FrameKey>,
+    last_submit_at: Option<Instant>,
     last_live_active: bool,
     live_particles_active: bool,
     backend_hint: Option<ActiveBackend>,
@@ -197,6 +201,7 @@ impl StagePreview {
             retired: Vec::new(),
             last_project_rev_sent: 0,
             last_submitted: None,
+            last_submit_at: None,
             last_live_active: false,
             live_particles_active: false,
             backend_hint: None,
@@ -283,14 +288,35 @@ impl StagePreview {
             time_ms: (time_secs * 1000.0).round() as i64,
             config_bits: ConfigKey::from_config(config),
         };
-        if !playing
-            && !live_active
-            && !self.last_live_active
-            && self.last_submitted.as_ref() == Some(&key)
-        {
-            return;
+        let static_changed = match self.last_submitted.as_ref() {
+            None => true,
+            Some(prev) => {
+                prev.project_rev != key.project_rev
+                    || prev.width != key.width
+                    || prev.height != key.height
+                    || prev.config_bits != key.config_bits
+                    || (!playing && prev.time_ms != key.time_ms)
+            }
+        };
+        let live_edge = live_active != self.last_live_active;
+        let animating = playing || live_active;
+
+        if !static_changed && !live_edge {
+            if !animating {
+                return;
+            }
+            if let Some(last) = self.last_submit_at {
+                let fps = config.fps.clamp(24, 120) as f64;
+                let min_interval =
+                    Duration::from_secs_f64(1.0 / fps).saturating_sub(Duration::from_millis(1));
+                if last.elapsed() < min_interval {
+                    return;
+                }
+            }
         }
+        let now = Instant::now();
         self.last_submitted = Some(key);
+        self.last_submit_at = Some(now);
         self.last_live_active = live_active;
 
         let needs_project = self.last_project_rev_sent != project_rev;
@@ -309,7 +335,7 @@ impl StagePreview {
             live,
             width,
             height,
-            requested_at: Instant::now(),
+            requested_at: now,
         });
         worker.shared.1.notify_one();
     }
@@ -346,12 +372,33 @@ struct TimelineKey {
     show_beat_grid: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ParticleCacheKey {
+    project_rev: u64,
+    theme: u8,
+    color_mode: u8,
+    particle_density_bits: u32,
+    show_sustain_glow: bool,
+    hand_split_key: u8,
+    fps: u32,
+    width: u32,
+    height: u32,
+    aspect: u8,
+}
+
+fn quantize_particle_time(time_secs: f64, fps: u32) -> f64 {
+    let fps_f = fps.clamp(24, 120) as f64;
+    (time_secs.max(0.0) * fps_f).round() / fps_f
+}
+
 fn worker_loop(shared: Arc<(Mutex<Mailbox>, Condvar)>) {
     let mut renderer: Option<StageRenderer> = None;
     let mut cached_project: Option<(u64, Project)> = None;
     let mut cached_timeline: Option<(TimelineKey, VisualTimeline)> = None;
     let mut song_particles = ParticleSystem::new();
+    let mut last_song_particle_key: Option<ParticleCacheKey> = None;
     let mut live_particles = LiveParticleSystem::new();
+    let mut last_live_geom: Option<(u32, u32, u8)> = None;
     let mut last_tick: Option<Instant> = None;
 
     loop {
@@ -444,8 +491,31 @@ fn worker_loop(shared: Arc<(Mutex<Mailbox>, Condvar)>) {
 
         let (hit_y, _) = stage_metrics(w, h, cfg.aspect);
         let keys = keyboard_layout(w as f32);
-        song_particles.advance_to(req.time_secs, timeline, &cfg, w as f32, hit_y, &keys);
 
+        let song_particle_key = ParticleCacheKey {
+            project_rev: *cached_rev,
+            theme: cfg.theme as u8,
+            color_mode: cfg.color_mode as u8,
+            particle_density_bits: cfg.particle_density.to_bits(),
+            show_sustain_glow: cfg.show_sustain_glow,
+            hand_split_key: cfg.hand_split_key,
+            fps: cfg.fps,
+            width: w,
+            height: h,
+            aspect: cfg.aspect as u8,
+        };
+        if last_song_particle_key != Some(song_particle_key) {
+            song_particles.reset();
+            last_song_particle_key = Some(song_particle_key);
+        }
+        let particle_time = quantize_particle_time(req.time_secs, cfg.fps);
+        song_particles.advance_to(particle_time, timeline, &cfg, w as f32, hit_y, &keys);
+
+        let live_geom = (w, h, cfg.aspect as u8);
+        if last_live_geom != Some(live_geom) {
+            live_particles.clear();
+            last_live_geom = Some(live_geom);
+        }
         let dt = last_tick
             .map(|prev| {
                 req.requested_at
@@ -486,6 +556,7 @@ fn worker_loop(shared: Arc<(Mutex<Mailbox>, Condvar)>) {
                 image: render_image,
                 width: w,
                 height: h,
+                aspect: cfg.aspect,
                 backend: r.backend().clone(),
             },
             live_particles_active: !live_particles.is_empty(),
@@ -653,5 +724,56 @@ mod tests {
 
         // Drop must join cleanly without blocking.
         drop(preview);
+    }
+
+    #[test]
+    fn submit_throttles_animation_by_fps_and_quantizes_particle_time() {
+        assert!((quantize_particle_time(1.0 / 60.0 + 0.002, 60) - 1.0 / 60.0).abs() < 1e-9);
+        assert_eq!(quantize_particle_time(-0.5, 60), 0.0);
+
+        let mut preview = StagePreview::new();
+        let project = Project::from_song(&Song::demo());
+        let cfg = VisualConfig {
+            fps: 24,
+            ..VisualConfig::default()
+        };
+
+        preview.submit(
+            &project,
+            1,
+            0.5,
+            true,
+            &cfg,
+            LiveOverlay::default(),
+            320,
+            180,
+        );
+        let first_at = preview.last_submit_at.expect("first submit recorded");
+
+        // Immediate second animated tick well within 1/24s (~41.7ms) is throttled.
+        preview.submit(
+            &project,
+            1,
+            0.505,
+            true,
+            &cfg,
+            LiveOverlay::default(),
+            320,
+            180,
+        );
+        assert_eq!(preview.last_submit_at, Some(first_at));
+
+        // A static change (project_rev bump) bypasses the FPS throttle immediately.
+        preview.submit(
+            &project,
+            2,
+            0.505,
+            true,
+            &cfg,
+            LiveOverlay::default(),
+            320,
+            180,
+        );
+        assert_eq!(preview.last_project_rev_sent, 2);
     }
 }

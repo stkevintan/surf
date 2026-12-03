@@ -1779,6 +1779,7 @@ impl Session {
     /// Apply a drag's current state; see [`History::preview`].
     pub fn preview(&mut self, label: &str, edit: Edit) {
         self.history.preview(&mut self.project, label, edit);
+        self.project_rev = self.project_rev.wrapping_add(1).max(1);
         // Drags are heard while they move: notes and regions where they are
         // now, and a fader at its current level.
         let timeline = self.project.timeline();
@@ -3560,9 +3561,10 @@ impl Session {
     }
 
     fn trim_live_notes(&mut self, now: Instant) {
+        let max_age = self.project.visual.look_ahead_secs.max(4.0);
         self.live_notes.retain(|n| {
             n.end
-                .map(|end| now.duration_since(end).as_secs_f32() < 4.0)
+                .map(|end| now.duration_since(end).as_secs_f32() < max_age)
                 .unwrap_or(true)
         });
         if self.live_notes.len() > 512 {
