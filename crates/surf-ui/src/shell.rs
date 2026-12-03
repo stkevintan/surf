@@ -17,7 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton,
@@ -33,6 +33,8 @@ use crate::dialogs::Unsaved;
 use crate::editing::{self, Editing, Focus};
 use crate::menu;
 use crate::session::{SaveOutcome, Saved, Session};
+use crate::settings::UiSettings;
+use crate::stage_preview::{StagePreview, preview_render_size};
 use crate::theme::{color, font, size};
 use crate::views;
 
@@ -115,8 +117,15 @@ pub struct Ui {
     /// Selected tempo point in the Global Tempo track, identified by its tick.
     pub selected_tempo: Option<u64>,
     pub tab: EditorTab,
+    pub stage_open: bool,
     pub region_open: bool,
     pub track_open: bool,
+    /// When true, the Perform view renders the live `surf-visual` GPU concert
+    /// stage; when false, it draws the lightweight 2D flat preview.
+    pub perform_live_stage: bool,
+    /// Off-UI-thread live `surf-visual` stage preview renderer and GPUI atlas
+    /// lifecycle manager.
+    pub stage_preview: StagePreview,
     /// Tracks-area zoom: pixels per beat.
     pub tracks_beat_w: f32,
     /// Tracks-area scroll, in pixels: right of bar 1, and below the first lane.
@@ -149,6 +158,9 @@ pub struct Ui {
     pub tracks_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub roll_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub perform_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Aspect-fitted stage rectangle inside Perform when `perform_live_stage`
+    /// is active (used for hit-testing the 3D keyboard and sizing previews).
+    pub perform_stage_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Key held down with the mouse on an on-screen keyboard.
     pub mouse_key: Option<u8>,
     /// Selection, focus, tools and snap for the editors.
@@ -159,6 +171,10 @@ pub struct Ui {
     pub marquee: Option<(Point<Pixels>, Point<Pixels>)>,
     /// Pencil hover cell in the piano roll: (tick, key).
     pub pencil_hover: Option<(u64, u8)>,
+    /// Whether UI preference changes should be persisted to `settings.json`.
+    pub persist_settings: bool,
+    last_saved_settings: Option<UiSettings>,
+    settings_dirty_since: Option<Instant>,
 }
 
 /// What a pointer drag is doing, with the state it started from.
@@ -239,8 +255,11 @@ impl Default for Ui {
             show_global_tracks: false,
             selected_tempo: None,
             tab: EditorTab::PianoRoll,
+            stage_open: true,
             region_open: true,
             track_open: false,
+            perform_live_stage: true,
+            stage_preview: StagePreview::new(),
             tracks_beat_w: size::TRACKS_BEAT_W,
             tracks_scroll_x: 0.0,
             tracks_scroll_y: 0.0,
@@ -261,6 +280,7 @@ impl Default for Ui {
             tracks_bounds: Rc::default(),
             roll_bounds: Rc::default(),
             perform_bounds: Rc::default(),
+            perform_stage_bounds: Rc::default(),
             mouse_key: None,
             edit: Editing::default(),
             menus: menu::owned_menus(),
@@ -272,6 +292,9 @@ impl Default for Ui {
             drag: None,
             marquee: None,
             pencil_hover: None,
+            persist_settings: false,
+            last_saved_settings: None,
+            settings_dirty_since: None,
         }
     }
 }
@@ -304,6 +327,7 @@ impl SurfApp {
                 )
             });
             if closing {
+                entity.update(cx, |app, _| app.flush_settings(true));
                 return true;
             }
             if saving {
@@ -313,12 +337,86 @@ impl SurfApp {
                 return false;
             }
             if !dirty {
+                entity.update(cx, |app, _| app.flush_settings(true));
                 return true;
             }
             entity.update(cx, |app, cx| app.confirm_close(window, cx));
             false
         });
-        Self::with_session(Session::new(), focus)
+        let mut app = Self::with_session(Session::new(), focus);
+        if UiSettings::persistence_enabled() {
+            app.ui.persist_settings = true;
+            if let Some(saved) = UiSettings::load_default() {
+                app.apply_ui_settings(saved);
+            }
+            app.ui.last_saved_settings = Some(app.ui_settings());
+        }
+        app
+    }
+
+    /// Snapshot current user-level UI preferences for `settings.json`.
+    pub fn ui_settings(&self) -> UiSettings {
+        let mut s = UiSettings {
+            version: crate::settings::SETTINGS_VERSION,
+            show_library: self.ui.show_library,
+            show_inspector: self.ui.show_inspector,
+            show_toolbar: self.ui.show_toolbar,
+            show_editor: self.ui.show_editor,
+            editor_h: self.ui.editor_h,
+            show_global_tracks: self.ui.show_global_tracks,
+            perform_live_stage: self.ui.perform_live_stage,
+            metronome: self.ui.metronome,
+            count_in: self.ui.count_in,
+            typing_octave: self.ui.typing_octave,
+            hand_split_key: self.ui.edit.hand_split_key,
+        };
+        s.repair();
+        s
+    }
+
+    /// Apply persisted user preferences to this window and audio session.
+    pub fn apply_ui_settings(&mut self, mut settings: UiSettings) {
+        settings.repair();
+        self.ui.show_library = settings.show_library;
+        self.ui.show_inspector = settings.show_inspector;
+        self.ui.show_toolbar = settings.show_toolbar;
+        self.ui.show_editor = settings.show_editor;
+        self.ui.editor_h = settings.editor_h;
+        self.ui.show_global_tracks = settings.show_global_tracks;
+        self.ui.perform_live_stage = settings.perform_live_stage;
+        self.ui.metronome = settings.metronome;
+        self.ui.count_in = settings.count_in;
+        self.ui.typing_octave = settings.typing_octave;
+        self.ui.edit.hand_split_key = settings.hand_split_key;
+        self.session.project.visual.hand_split_key = settings.hand_split_key;
+    }
+
+    /// Persist `settings.json` when user preferences have changed (debounced
+    /// during interactive drags, immediate when `force` is true on exit).
+    pub fn flush_settings(&mut self, force: bool) {
+        if !self.ui.persist_settings {
+            return;
+        }
+        let current = self.ui_settings();
+        if self.ui.last_saved_settings.as_ref() == Some(&current) {
+            self.ui.settings_dirty_since = None;
+            return;
+        }
+        let now = Instant::now();
+        let dirty_since = *self.ui.settings_dirty_since.get_or_insert(now);
+        if force || now.saturating_duration_since(dirty_since) >= Duration::from_millis(400) {
+            current.save_default();
+            self.ui.last_saved_settings = Some(current);
+            self.ui.settings_dirty_since = None;
+        }
+    }
+
+    /// Update the LH/RH split key across both the Piano Roll editor and the
+    /// project's persisted `VisualConfig`.
+    pub fn set_hand_split_key(&mut self, key: u8) {
+        let key = key.clamp(21, 108);
+        self.ui.edit.hand_split_key = key;
+        self.session.set_visual_config(|v| v.hand_split_key = key);
     }
 
     /// The project's name for titles and prompts.
@@ -340,6 +438,7 @@ impl SurfApp {
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
         self.leave(window, cx, move |app, cx| {
+            app.flush_settings(true);
             app.ui.closing = true;
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         });
@@ -355,6 +454,7 @@ impl SurfApp {
         if self.session.is_dirty() {
             self.confirm_close(window, cx);
         } else {
+            self.flush_settings(true);
             self.ui.closing = true;
             window.remove_window();
         }
@@ -366,8 +466,12 @@ impl SurfApp {
             return;
         }
         if self.session.is_dirty() {
-            self.leave(window, cx, |_, cx| cx.quit());
+            self.leave(window, cx, |app, cx| {
+                app.flush_settings(true);
+                cx.quit();
+            });
         } else {
+            self.flush_settings(true);
             cx.quit();
         }
     }
@@ -414,6 +518,7 @@ impl SurfApp {
     /// Reset the editors after the whole project was replaced.
     pub fn after_project_replaced(&mut self) {
         self.ui.edit = Editing::default();
+        self.ui.edit.hand_split_key = self.session.project.visual.hand_split_key;
         self.ui.selected_tempo = None;
         // A new project starts at bar 1 and its first track.
         self.ui.tracks_scroll_x = 0.0;
@@ -438,6 +543,14 @@ impl SurfApp {
             for part in spec.split(',').map(str::trim) {
                 match part {
                     "perform" => app.ui.main = MainView::Perform,
+                    "stage" => {
+                        app.ui.main = MainView::Perform;
+                        app.ui.perform_live_stage = true;
+                    }
+                    "flat" => {
+                        app.ui.main = MainView::Perform;
+                        app.ui.perform_live_stage = false;
+                    }
                     "mixer" => app.ui.tab = EditorTab::Mixer,
                     "events" => app.ui.tab = EditorTab::EventList,
                     "library" => app.ui.show_library = true,
@@ -756,6 +869,7 @@ impl Render for SurfApp {
             .detach();
         }
         self.ui.edit.reconcile(&self.session.project);
+        self.ui.edit.hand_split_key = self.session.project.visual.hand_split_key;
         // Live input and the instrument commands follow the selected track.
         self.session.set_input_track(self.ui.edit.track);
         if let Some(region) = self.session.record_region.take() {
@@ -763,6 +877,50 @@ impl Render for SurfApp {
                 .edit
                 .select_region(&self.session.project, region, false);
         }
+
+        let live_stage_visible = self.ui.main == MainView::Perform
+            && !(self.ui.show_editor && self.ui.editor_max)
+            && self.ui.perform_live_stage;
+        if live_stage_visible {
+            self.ui.stage_preview.poll(window);
+            let aspect = self.session.project.visual.aspect;
+            let stage_bounds = self.ui.perform_stage_bounds.get();
+            let sw = f32::from(stage_bounds.size.width);
+            let sh = f32::from(stage_bounds.size.height);
+            let (base_w, base_h) = if sw >= 32.0 && sh >= 32.0 {
+                (sw, sh)
+            } else {
+                match aspect {
+                    surf_core::visual::AspectPreset::Landscape16x9 => (960.0, 540.0),
+                    surf_core::visual::AspectPreset::Portrait9x16 => (540.0, 960.0),
+                }
+            };
+            let (rw, rh) = preview_render_size(
+                base_w,
+                base_h,
+                window.scale_factor(),
+                aspect,
+                self.ui.stage_preview.max_long_edge(),
+            );
+            let live = views::perform::build_live_overlay(self);
+            let time_secs = self.session.position();
+            let playing = self.session.engine.playing;
+            let project_rev = self.session.project_rev;
+            let config = self.session.project.visual.clone();
+            self.ui.stage_preview.submit(
+                &self.session.project,
+                project_rev,
+                time_secs,
+                playing,
+                &config,
+                live,
+                rw,
+                rh,
+            );
+        } else {
+            self.ui.stage_preview.clear_presentation(window);
+        }
+        self.flush_settings(false);
 
         let main_view: AnyElement = match self.ui.main {
             MainView::Tracks => views::tracks::render(self, cx).into_any_element(),
@@ -816,6 +974,14 @@ impl Render for SurfApp {
                     // A fader released outside its strip still ends its drag.
                     if this.ui.fader_drag.take().is_some() {
                         this.session.commit();
+                    }
+                    // An on-screen keyboard press released outside the Perform
+                    // canvas still stops sounding.
+                    if this.ui.main == MainView::Perform
+                        && let Some(key) = this.ui.mouse_key.take()
+                    {
+                        this.session
+                            .handle_live(LiveEvent::NoteOff { key }, Instant::now(), true);
                     }
                 }),
             )

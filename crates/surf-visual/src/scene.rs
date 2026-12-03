@@ -86,6 +86,65 @@ pub fn stage_metrics(width: u32, height: u32, aspect: AspectPreset) -> (f32, f32
     (hit_y, kb_h)
 }
 
+/// Hit-test a stage-local coordinate `(x, y)` against the 88-key keyboard
+/// drawn by [`SceneFrame::key_instances`] (black keys take precedence over
+/// white keys in the upper 63% of the keyboard strip).
+pub fn hit_test_key(width: f32, height: f32, aspect: AspectPreset, x: f32, y: f32) -> Option<u8> {
+    if width < 2.0 || height < 2.0 || x < 0.0 || x > width || y < 0.0 || y > height {
+        return None;
+    }
+    let (hit_y, keyboard_h) = stage_metrics(width.round() as u32, height.round() as u32, aspect);
+    let kb_top = hit_y + 1.0;
+    if y < kb_top || y > height {
+        return None;
+    }
+    let white_h = (keyboard_h - 1.0).max(8.0);
+    let black_h = (white_h * 0.63).max(6.0);
+    let keys = keyboard_layout(width);
+    if y <= kb_top + black_h {
+        for (idx, geom) in keys.iter().enumerate() {
+            if geom.black && x >= geom.x && x <= geom.x + geom.w {
+                return Some(FIRST_KEY + idx as u8);
+            }
+        }
+    }
+    for (idx, geom) in keys.iter().enumerate() {
+        if !geom.black && x >= geom.x && x <= geom.x + geom.w {
+            return Some(FIRST_KEY + idx as u8);
+        }
+    }
+    None
+}
+
+/// A live-played note (MIDI keyboard, Musical Typing, or on-screen piano)
+/// rising upward from the hit line in real time.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveStageNote {
+    /// Monotonic identifier unique to this live note onset (for particle bursts).
+    pub id: u64,
+    pub key: u8,
+    pub velocity: u8,
+    /// Seconds since this note was pressed.
+    pub age_secs: f32,
+    /// Seconds since this note was released (`None` while physically held).
+    pub released_age_secs: Option<f32>,
+    pub hand: Hand,
+    pub track_color: usize,
+}
+
+/// Live-input overlay rendered on top of the song timeline during interactive
+/// `Perform` sessions.
+#[derive(Clone, Debug, Default)]
+pub struct LiveOverlay {
+    pub notes: Vec<LiveStageNote>,
+    /// Keys currently kept ringing by the live CC 64 sustain pedal.
+    pub sustained_keys: Vec<u8>,
+    /// Whether the live CC 64 sustain pedal is currently depressed.
+    pub sustain_pedal: bool,
+    /// Track color index of the active live input track (for sustained keys).
+    pub track_color: usize,
+}
+
 /// One audible falling note pre-resolved into seconds and visual attributes.
 #[derive(Clone, Copy, Debug)]
 pub struct VisualNote {
@@ -344,7 +403,8 @@ pub struct NoteInstance {
     pub params: [f32; 4],
 }
 
-/// GPU/CPU shared additive glow sprite (key impact halo, sustain aura, light beam).
+/// GPU/CPU shared additive glow sprite (impact halo, volumetric light pillar,
+/// anamorphic lens flare, expanding shockwave ring, or illuminated stage mist).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct GlowInstance {
@@ -352,7 +412,12 @@ pub struct GlowInstance {
     pub center_size: [f32; 4],
     /// `[r, g, b, intensity]` linear HDR color & energy.
     pub color: [f32; 4],
-    /// `[falloff_exp, core_boost, kind (0=radial, 1=vertical_pillar), 0.0]`.
+    /// `[param_a, param_b, kind, phase]` where:
+    /// - `kind = 0`: saturated radial impact aura (`param_a = falloff`, `param_b = core_boost`)
+    /// - `kind = 1`: tall volumetric concert laser/light pillar (`param_a = width_sharpness`)
+    /// - `kind = 2`: anamorphic horizontal cinema lens flare (`param_a = streak_sharpness`)
+    /// - `kind = 3`: expanding concentric shockwave ripple ring (`param_a = ring_radius_norm`, `param_b = ring_thickness`)
+    /// - `kind = 4`: billowing illuminated FBM stage smoke/nebula plume (`phase = noise_seed`)
     pub params: [f32; 4],
 }
 
@@ -374,10 +439,13 @@ pub struct KeyVisualState {
 pub struct KeyInstance {
     /// `[x, y, w, h]` in pixels.
     pub rect: [f32; 4],
-    /// `[r, g, b, alpha]` accent color when active.
+    /// `[r, g, b, alpha]` accent color when active (sRGB).
     pub color: [f32; 4],
     /// `[pressed (0..1), sustained (0..1), is_black (0|1), radius_px]`.
     pub params: [f32; 4],
+    /// `[r, g, b, strength]` real-time global illumination light spill from
+    /// adjacent struck/sustained keys (sRGB).
+    pub spill: [f32; 4],
 }
 
 /// Complete, self-contained visual state for one frame at timestamp `time`.
@@ -412,6 +480,20 @@ impl SceneFrame {
         timeline: &VisualTimeline,
         config: &VisualConfig,
         particles: Vec<ParticleInstance>,
+    ) -> Self {
+        Self::build_with_live(width, height, time, timeline, config, particles, None)
+    }
+
+    /// Build a complete [`SceneFrame`] at `time`, optionally overlaying
+    /// interactive live-played notes, sustained keys, and live pedal glow.
+    pub fn build_with_live(
+        width: u32,
+        height: u32,
+        time: f64,
+        timeline: &VisualTimeline,
+        config: &VisualConfig,
+        particles: Vec<ParticleInstance>,
+        live: Option<&LiveOverlay>,
     ) -> Self {
         let pal = palette::palette(config.theme);
         let (hit_y, keyboard_h) = stage_metrics(width, height, config.aspect);
@@ -449,7 +531,8 @@ impl SceneFrame {
         let mut glows = Vec::new();
         let mut total_energy = 0.0f32;
         let glow_mul = config.glow_intensity.clamp(0.0, 2.0);
-        let sustain_on = config.show_sustain_glow && timeline.any_sustain_active(time);
+        let sustain_on = config.show_sustain_glow
+            && (timeline.any_sustain_active(time) || live.is_some_and(|l| l.sustain_pedal));
 
         for n in &timeline.notes {
             let sustain_end = if config.show_sustain_glow {
@@ -459,8 +542,8 @@ impl SceneFrame {
             };
             let audible_end = sustain_end.unwrap_or(n.end);
 
-            // Skip notes completely in the past (after sustain release) or far in the future.
-            if audible_end < time - 0.15 || n.start > time + look_ahead {
+            // Skip notes completely in the past (after sustain release & impact ripple) or far in the future.
+            if audible_end.max(n.start + 0.65) < time || n.start > time + look_ahead {
                 continue;
             }
 
@@ -477,30 +560,29 @@ impl SceneFrame {
                 let bottom = (hit_y - ((n.start - time) as f32) * px_per_sec).min(hit_y);
                 let bar_h = (bottom - top).max(3.0);
                 let pad_x = if geom.black {
-                    (geom.w * 0.06).min(1.5)
+                    (geom.w * 0.05).min(1.4)
                 } else {
-                    (geom.w * 0.09).min(2.5)
+                    (geom.w * 0.08).min(2.2)
                 };
                 let bar_x = geom.x + pad_x;
                 let bar_w = (geom.w - 2.0 * pad_x).max(2.5);
-                let radius = (bar_w * 0.32).clamp(2.5, 9.0).min(bar_h * 0.45);
+                let radius = (bar_w * 0.36).clamp(3.0, 10.0).min(bar_h * 0.45);
                 let active_hit = if active {
-                    // Bright flash on attack that settles to a strong sustained glow.
+                    // Crisp neon flash on attack settling into rich incandescent energy.
                     let age = (time - n.start) as f32;
-                    let strike_flash = (-age * 9.0).exp() * 0.45;
-                    (0.55 + strike_flash).min(1.0)
+                    let strike_flash = (-age * 8.5).exp() * 0.42;
+                    (0.58 + strike_flash).min(1.0)
                 } else {
                     0.0
                 };
-                // Slight shading contrast so black-key notes read distinctly over white lanes.
                 let shaded = if geom.black {
-                    lerp3(base_col, [1.0, 1.0, 1.0], 0.08)
+                    lerp3(base_col, [1.0, 1.0, 1.0], 0.06)
                 } else {
                     base_col
                 };
                 notes.push(NoteInstance {
                     rect: [bar_x, top, bar_w, bar_h],
-                    color: [shaded[0], shaded[1], shaded[2], 0.96],
+                    color: [shaded[0], shaded[1], shaded[2], 0.98],
                     params: [
                         vel_norm,
                         active_hit,
@@ -510,71 +592,304 @@ impl SceneFrame {
                 });
             }
 
+            // Expanding concentric shockwave ripple & brief anamorphic flare on onset
+            // (persists ~0.6s even for crisp staccato strikes).
+            if glow_mul > 0.01 && time >= n.start && time < n.start + 0.60 {
+                let age = (time - n.start) as f32;
+                let prog = (age / 0.60).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - prog).powi(3);
+                let scale = ((width as f32).min(hit_y) / 900.0).clamp(0.45, 2.0);
+                let cx = geom.center_x();
+                let ring_r = ((18.0 + 105.0 * ease) * (0.75 + 0.55 * vel_norm)) * scale;
+                let ring_alpha = (1.0 - prog).powf(1.35) * (0.72 + 0.78 * vel_norm) * glow_mul;
+                let ring_col = lerp3(base_col, [1.0, 0.98, 0.95], 0.16 * (1.0 - prog));
+                glows.push(GlowInstance {
+                    center_size: [cx, hit_y, ring_r * 1.32, ring_r * 0.90],
+                    color: [ring_col[0], ring_col[1], ring_col[2], ring_alpha],
+                    params: [0.76, 0.08 + 0.05 * (1.0 - prog), 3.0, n.id as f32],
+                });
+
+                // Anamorphic horizontal cinema lens flare right along the hit line.
+                if age < 0.36 {
+                    let flare_env = (-age * 9.5).exp();
+                    let flare_rx = geom.w * (6.2 + 8.0 * vel_norm * flare_env);
+                    let flare_ry = (8.0 + 11.0 * vel_norm) * scale;
+                    let flare_col = lerp3(base_col, [1.0, 0.98, 0.94], 0.16 * flare_env);
+                    glows.push(GlowInstance {
+                        center_size: [cx, hit_y, flare_rx, flare_ry],
+                        color: [
+                            flare_col[0],
+                            flare_col[1],
+                            flare_col[2],
+                            glow_mul * flare_env * (0.55 + 0.68 * vel_norm),
+                        ],
+                        params: [2.6, 0.38, 2.0, n.id as f32],
+                    });
+                }
+            }
+
             // Key state & additive impact/sustain glows.
             if active {
                 let age = (time - n.start).max(0.0) as f32;
-                let impact = (-age * 7.5).exp();
-                let press_strength = (0.55 + 0.45 * vel_norm).min(1.0);
+                let impact = (-age * 7.0).exp();
+                let press_strength = (0.60 + 0.40 * vel_norm).min(1.0);
                 if press_strength >= keys[idx].pressed {
                     keys[idx].pressed = press_strength;
                     keys[idx].color = base_col;
                 }
-                total_energy += vel_norm * (0.7 + 0.6 * impact);
+                total_energy += vel_norm * (0.75 + 0.65 * impact);
 
                 if glow_mul > 0.01 {
                     let cx = geom.center_x();
-                    let base_rx = geom.w * (2.6 + 1.8 * vel_norm + 1.2 * impact);
-                    let base_ry = hit_y * (0.075 + 0.055 * vel_norm + 0.045 * impact);
-                    let halo_intensity = glow_mul * (0.55 + 0.65 * vel_norm + 0.55 * impact);
-                    // Hot white-tinted impact bloom at the hit line.
-                    let hot_col = lerp3(base_col, [1.0, 0.98, 0.94], 0.35 + 0.35 * impact);
+                    let base_rx = geom.w * (3.0 + 2.0 * vel_norm + 1.2 * impact);
+                    let base_ry = hit_y * (0.085 + 0.055 * vel_norm + 0.042 * impact);
+                    // Preserve rich neon saturation so multi-note chords stay
+                    // vivid electric color instead of clipping flat white.
+                    let halo_intensity = glow_mul * (0.36 + 0.36 * vel_norm + 0.32 * impact);
+                    let hot_col = lerp3(base_col, [1.0, 0.98, 0.94], 0.06 + 0.10 * impact);
                     glows.push(GlowInstance {
                         center_size: [cx, hit_y, base_rx, base_ry],
                         color: [hot_col[0], hot_col[1], hot_col[2], halo_intensity],
-                        params: [2.1, 0.65 + 0.35 * impact, 0.0, 0.0],
+                        params: [2.5, 0.24 + 0.20 * impact, 0.0, n.id as f32],
                     });
-                    // Subtle upward vertical light pillar rising behind the struck note.
-                    let pillar_h = hit_y * (0.20 + 0.16 * vel_norm + 0.10 * impact);
+                    // Tall volumetric concert laser/light pillar rising behind the struck note.
+                    let pillar_h = hit_y * (0.38 + 0.24 * vel_norm + 0.16 * impact);
                     glows.push(GlowInstance {
-                        center_size: [cx, hit_y - pillar_h * 0.48, geom.w * 1.45, pillar_h * 0.55],
+                        center_size: [cx, hit_y - pillar_h * 0.49, geom.w * 2.0, pillar_h * 0.54],
                         color: [
                             base_col[0],
                             base_col[1],
                             base_col[2],
-                            glow_mul * (0.24 + 0.24 * vel_norm + 0.20 * impact),
+                            glow_mul * (0.26 + 0.24 * vel_norm + 0.18 * impact),
                         ],
-                        params: [1.6, 0.18, 1.0, 0.0],
+                        params: [3.4, 0.22, 1.0, n.id as f32 * 0.37],
+                    });
+                    // Illuminated billowing stage-mist plume rising above the hit point.
+                    let mist_rx = geom.w * (4.4 + 3.0 * vel_norm);
+                    let mist_ry = hit_y * (0.17 + 0.11 * vel_norm);
+                    glows.push(GlowInstance {
+                        center_size: [cx, hit_y - mist_ry * 0.42, mist_rx, mist_ry],
+                        color: [
+                            base_col[0],
+                            base_col[1],
+                            base_col[2],
+                            glow_mul * (0.20 + 0.20 * vel_norm),
+                        ],
+                        params: [1.5, 0.0, 4.0, (n.key as f32) * 1.73 + (n.id as f32) * 0.29],
                     });
                 }
             } else if sustained {
                 let decay_age = (time - n.end).max(0.0) as f32;
-                let sustain_level = (0.62 * (-decay_age * 0.45).exp() + 0.18) * vel_norm;
+                let sustain_level = (0.65 * (-decay_age * 0.42).exp() + 0.20) * vel_norm;
                 if sustain_level > keys[idx].sustained {
-                    keys[idx].sustained = sustain_level.min(0.85);
+                    keys[idx].sustained = sustain_level.min(0.88);
                     if keys[idx].pressed < 0.01 {
                         keys[idx].color = base_col;
                     }
                 }
-                total_energy += sustain_level * 0.35;
+                total_energy += sustain_level * 0.38;
                 if glow_mul > 0.01 {
                     let cx = geom.center_x();
-                    let aura_col = lerp3(base_col, pal.sustain_tint, 0.25);
+                    let aura_col = lerp3(base_col, pal.sustain_tint, 0.22);
                     glows.push(GlowInstance {
-                        center_size: [cx, hit_y, geom.w * 2.2, hit_y * 0.055],
+                        center_size: [cx, hit_y, geom.w * 2.8, hit_y * 0.075],
                         color: [
                             aura_col[0],
                             aura_col[1],
                             aura_col[2],
                             glow_mul * sustain_level * 0.48,
                         ],
-                        params: [2.0, 0.20, 0.0, 0.0],
+                        params: [2.0, 0.18, 0.0, n.id as f32],
+                    });
+                    let mist_ry = hit_y * 0.14;
+                    glows.push(GlowInstance {
+                        center_size: [cx, hit_y - mist_ry * 0.45, geom.w * 3.8, mist_ry],
+                        color: [
+                            aura_col[0],
+                            aura_col[1],
+                            aura_col[2],
+                            glow_mul * sustain_level * 0.18,
+                        ],
+                        params: [1.5, 0.0, 4.0, (n.key as f32) * 1.31],
                     });
                 }
             }
         }
 
+        // Overlay live MIDI / Musical Typing / mouse notes rising from `hit_y`.
+        if let Some(live) = live {
+            for ln in &live.notes {
+                if ln.key < FIRST_KEY || ln.key > LAST_KEY {
+                    continue;
+                }
+                let idx = (ln.key - FIRST_KEY) as usize;
+                let geom = key_geoms[idx];
+                let vel_norm = (ln.velocity as f32 / 127.0).clamp(0.15, 1.0);
+                let base_col = note_color(
+                    ln.hand,
+                    ln.track_color,
+                    ln.velocity,
+                    config.color_mode,
+                    &pal,
+                );
+                let live_col = lerp3(base_col, [1.0, 0.98, 0.94], 0.10);
+
+                let top = (hit_y - ln.age_secs.max(0.0) * px_per_sec).max(0.0);
+                let bottom = ln
+                    .released_age_secs
+                    .map_or(hit_y, |r| hit_y - r.max(0.0) * px_per_sec)
+                    .min(hit_y);
+                if bottom > 0.0 {
+                    let bar_h = (bottom - top).max(3.5);
+                    let pad_x = if geom.black {
+                        (geom.w * 0.05).min(1.4)
+                    } else {
+                        (geom.w * 0.08).min(2.2)
+                    };
+                    let bar_x = geom.x + pad_x;
+                    let bar_w = (geom.w - 2.0 * pad_x).max(2.5);
+                    let radius = (bar_w * 0.36).clamp(3.0, 10.0).min(bar_h * 0.45);
+                    let active_hit = if ln.released_age_secs.is_none() {
+                        let strike_flash = (-ln.age_secs.max(0.0) * 8.5).exp() * 0.42;
+                        (0.60 + strike_flash).min(1.0)
+                    } else {
+                        0.15
+                    };
+                    notes.push(NoteInstance {
+                        rect: [bar_x, top, bar_w, bar_h],
+                        color: [live_col[0], live_col[1], live_col[2], 0.98],
+                        params: [
+                            vel_norm,
+                            active_hit,
+                            if geom.black { 1.0 } else { 0.0 },
+                            radius,
+                        ],
+                    });
+                }
+
+                // Shockwave & anamorphic lens flare on live note onset.
+                if glow_mul > 0.01 && ln.age_secs >= 0.0 && ln.age_secs < 0.60 {
+                    let age = ln.age_secs;
+                    let prog = (age / 0.60).clamp(0.0, 1.0);
+                    let ease = 1.0 - (1.0 - prog).powi(3);
+                    let scale = (hit_y / 900.0).clamp(0.45, 2.4);
+                    let cx = geom.center_x();
+                    let ring_r = ((16.0 + 96.0 * ease) * (0.75 + 0.55 * vel_norm)) * scale;
+                    let ring_alpha = (1.0 - prog).powf(1.6) * (0.58 + 0.65 * vel_norm) * glow_mul;
+                    let ring_col = lerp3(live_col, [1.0, 0.98, 0.95], 0.22 * (1.0 - prog));
+                    glows.push(GlowInstance {
+                        center_size: [cx, hit_y, ring_r * 1.35, ring_r * 0.92],
+                        color: [ring_col[0], ring_col[1], ring_col[2], ring_alpha],
+                        params: [0.72, 0.14 + 0.08 * (1.0 - prog), 3.0, ln.id as f32],
+                    });
+                    if age < 0.36 {
+                        let flare_env = (-age * 9.5).exp();
+                        let flare_rx = geom.w * (6.5 + 8.5 * vel_norm * flare_env);
+                        let flare_ry = (9.0 + 13.0 * vel_norm) * scale;
+                        let flare_col = lerp3(live_col, [1.0, 0.98, 0.94], 0.28 * flare_env);
+                        glows.push(GlowInstance {
+                            center_size: [cx, hit_y, flare_rx, flare_ry],
+                            color: [
+                                flare_col[0],
+                                flare_col[1],
+                                flare_col[2],
+                                glow_mul * flare_env * (0.72 + 0.85 * vel_norm),
+                            ],
+                            params: [2.4, 0.45, 2.0, ln.id as f32],
+                        });
+                    }
+                }
+
+                if ln.released_age_secs.is_none() {
+                    let age = ln.age_secs.max(0.0);
+                    let impact = (-age * 7.0).exp();
+                    let press_strength = (0.62 + 0.38 * vel_norm).min(1.0);
+                    if press_strength >= keys[idx].pressed {
+                        keys[idx].pressed = press_strength;
+                        keys[idx].color = live_col;
+                    }
+                    total_energy += vel_norm * (0.75 + 0.65 * impact);
+
+                    if glow_mul > 0.01 {
+                        let cx = geom.center_x();
+                        let base_rx = geom.w * (3.2 + 2.2 * vel_norm + 1.4 * impact);
+                        let base_ry = hit_y * (0.095 + 0.065 * vel_norm + 0.050 * impact);
+                        let halo_intensity = glow_mul * (0.50 + 0.54 * vel_norm + 0.45 * impact);
+                        let hot_col = lerp3(live_col, [1.0, 0.98, 0.94], 0.14 + 0.18 * impact);
+                        glows.push(GlowInstance {
+                            center_size: [cx, hit_y, base_rx, base_ry],
+                            color: [hot_col[0], hot_col[1], hot_col[2], halo_intensity],
+                            params: [2.2, 0.36 + 0.28 * impact, 0.0, ln.id as f32],
+                        });
+                        let pillar_h = hit_y * (0.36 + 0.24 * vel_norm + 0.16 * impact);
+                        glows.push(GlowInstance {
+                            center_size: [
+                                cx,
+                                hit_y - pillar_h * 0.49,
+                                geom.w * 2.1,
+                                pillar_h * 0.54,
+                            ],
+                            color: [
+                                live_col[0],
+                                live_col[1],
+                                live_col[2],
+                                glow_mul * (0.28 + 0.26 * vel_norm + 0.22 * impact),
+                            ],
+                            params: [3.2, 0.24, 1.0, ln.id as f32 * 0.37],
+                        });
+                        let mist_rx = geom.w * (4.6 + 3.2 * vel_norm);
+                        let mist_ry = hit_y * (0.17 + 0.11 * vel_norm);
+                        glows.push(GlowInstance {
+                            center_size: [cx, hit_y - mist_ry * 0.42, mist_rx, mist_ry],
+                            color: [
+                                live_col[0],
+                                live_col[1],
+                                live_col[2],
+                                glow_mul * (0.22 + 0.22 * vel_norm),
+                            ],
+                            params: [1.5, 0.0, 4.0, (ln.key as f32) * 1.73],
+                        });
+                    }
+                }
+            }
+
+            if config.show_sustain_glow {
+                for &key in &live.sustained_keys {
+                    if !(FIRST_KEY..=LAST_KEY).contains(&key) {
+                        continue;
+                    }
+                    let idx = (key - FIRST_KEY) as usize;
+                    if keys[idx].pressed >= 0.01 {
+                        continue;
+                    }
+                    let geom = key_geoms[idx];
+                    let hand = Hand::for_key_at(key, config.hand_split_key);
+                    let base_col = note_color(hand, live.track_color, 90, config.color_mode, &pal);
+                    let sustain_level = 0.60f32;
+                    if sustain_level > keys[idx].sustained {
+                        keys[idx].sustained = sustain_level;
+                        keys[idx].color = base_col;
+                    }
+                    total_energy += sustain_level * 0.32;
+                    if glow_mul > 0.01 {
+                        let aura_col = lerp3(base_col, pal.sustain_tint, 0.22);
+                        glows.push(GlowInstance {
+                            center_size: [geom.center_x(), hit_y, geom.w * 2.8, hit_y * 0.075],
+                            color: [
+                                aura_col[0],
+                                aura_col[1],
+                                aura_col[2],
+                                glow_mul * sustain_level * 0.46,
+                            ],
+                            params: [2.0, 0.18, 0.0, key as f32],
+                        });
+                    }
+                }
+            }
+        }
+
         let hit_line_energy = (1.0 - (-total_energy * 0.45).exp()).clamp(0.0, 1.0);
-        let sustain_energy = if sustain_on { 0.85 } else { 0.0 };
+        let sustain_energy = if sustain_on { 0.88 } else { 0.0 };
 
         Self {
             width,
@@ -596,18 +911,56 @@ impl SceneFrame {
     }
 
     /// Build ordered piano key draw instances (52 white keys first, then 36
-    /// black keys on top) shared by both GPU and CPU renderers.
+    /// black keys on top) with real-time neighbor GI light spill, shared by
+    /// both GPU and CPU renderers.
     pub fn key_instances(&self) -> Vec<KeyInstance> {
         let mut out = Vec::with_capacity(KEY_COUNT);
         let y = self.hit_y + 1.0;
         let white_h = (self.keyboard_h - 1.0).max(8.0);
         let black_h = (white_h * 0.63).max(6.0);
+        let white_w = (self.width as f32 / WHITE_KEY_COUNT as f32).max(2.0);
+        let spill_sigma = white_w * 2.6;
+        let inv_2sigma2 = 1.0 / (2.0 * spill_sigma * spill_sigma);
+        let glow_mul = self.glow_intensity.clamp(0.0, 2.0);
 
-        for k in &self.keys {
+        // Compute real-time neon GI light spill onto each key from nearby
+        // struck & sustained keys.
+        let mut spills = [[0.0f32; 4]; KEY_COUNT];
+        if glow_mul > 0.01 {
+            for (i, ki) in self.keys.iter().enumerate() {
+                let cx = ki.geom.center_x();
+                let mut acc = [0.0f32; 3];
+                let mut w_sum = 0.0f32;
+                let lo = i.saturating_sub(9);
+                let hi = (i + 9).min(KEY_COUNT - 1);
+                for (j, kj) in self.keys[lo..=hi].iter().enumerate() {
+                    let src_idx = lo + j;
+                    let energy = kj.pressed.max(kj.sustained * 0.55);
+                    if energy <= 0.01 {
+                        continue;
+                    }
+                    let dx = cx - kj.geom.center_x();
+                    let self_boost = if src_idx == i { 1.0 } else { 0.85 };
+                    let w = (-(dx * dx) * inv_2sigma2).exp() * energy * self_boost;
+                    acc[0] += kj.color[0] * w;
+                    acc[1] += kj.color[1] * w;
+                    acc[2] += kj.color[2] * w;
+                    w_sum += w;
+                }
+                if w_sum > 0.01 {
+                    let norm = [acc[0] / w_sum, acc[1] / w_sum, acc[2] / w_sum];
+                    let srgb = crate::palette::linear3_to_srgb(norm);
+                    let strength = (w_sum * 0.62 * glow_mul).min(1.0);
+                    spills[i] = [srgb[0], srgb[1], srgb[2], strength];
+                }
+            }
+        }
+
+        for (idx, k) in self.keys.iter().enumerate() {
             if k.geom.black {
                 continue;
             }
-            let gap = (k.geom.w * 0.045).clamp(0.6, 1.6);
+            let gap = (k.geom.w * 0.055).clamp(0.7, 1.8);
             let srgb = crate::palette::linear3_to_srgb(k.color);
             out.push(KeyInstance {
                 rect: [k.geom.x + gap * 0.5, y, (k.geom.w - gap).max(1.5), white_h],
@@ -618,9 +971,10 @@ impl SceneFrame {
                     0.0,
                     (k.geom.w * 0.16).clamp(1.5, 4.5),
                 ],
+                spill: spills[idx],
             });
         }
-        for k in &self.keys {
+        for (idx, k) in self.keys.iter().enumerate() {
             if !k.geom.black {
                 continue;
             }
@@ -634,6 +988,7 @@ impl SceneFrame {
                     1.0,
                     (k.geom.w * 0.20).clamp(1.2, 3.8),
                 ],
+                spill: spills[idx],
             });
         }
         out

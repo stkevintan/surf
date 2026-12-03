@@ -335,11 +335,7 @@ pub(crate) fn apply_inspector_hand(app: &mut SurfApp, hand: Option<Hand>) {
 
 pub(crate) fn apply_inspector_split_hand(app: &mut SurfApp) {
     app.ui.edit.focus = Focus::Roll;
-    editing::split_notes_by_hand(
-        &mut app.session,
-        &app.ui.edit,
-        surf_core::song::DEFAULT_HAND_SPLIT_KEY,
-    );
+    editing::split_notes_by_hand(&mut app.session, &app.ui.edit, app.ui.edit.hand_split_key);
 }
 
 pub(crate) fn apply_inspector_voice(app: &mut SurfApp, voice: u8) {

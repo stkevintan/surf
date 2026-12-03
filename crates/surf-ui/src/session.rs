@@ -43,6 +43,8 @@ static NEXT_SAVE_TMP: AtomicU64 = AtomicU64::new(1);
 
 /// A note the user is playing (or just played), for the rising-note view.
 pub struct LiveNote {
+    /// Monotonic onset identifier for live stage particle bursts.
+    pub id: u64,
     pub key: u8,
     pub velocity: u8,
     pub start: Instant,
@@ -232,6 +234,11 @@ pub struct Session {
     /// Incremented whenever the whole project is replaced (`set_project` or
     /// `open_project`) so a late async save cannot mark the new project clean.
     save_gen: u64,
+    /// Monotonic counter incremented inside [`Session::project_changed`] so
+    /// asynchronous consumers (such as the live Perform stage preview) only
+    /// re-snapshot the project when it actually changes.
+    pub project_rev: u64,
+    next_live_note_id: u64,
     pub audio: AudioEngine,
     pub midi: MidiHub,
     recorder: Recorder,
@@ -403,6 +410,8 @@ impl Session {
             plugin_backend,
             project_gen: 0,
             save_gen: 0,
+            project_rev: 1,
+            next_live_note_id: 1,
             audio,
             midi,
             recorder: Recorder::new(),
@@ -734,6 +743,7 @@ impl Session {
     /// audio-thread command so track deletions/reorders never chase an old
     /// timeline through reindexed routes.
     pub fn project_changed(&mut self) {
+        self.project_rev = self.project_rev.wrapping_add(1).max(1);
         let timeline = self.project.timeline();
         let next = (timeline != self.timeline).then(|| timeline.clone());
         self.sync_instruments_inner(next);
@@ -3464,7 +3474,10 @@ impl Session {
                 if self.recorder.is_recording() {
                     self.recorder.note_on(key, velocity, at);
                 }
+                let id = self.next_live_note_id;
+                self.next_live_note_id = self.next_live_note_id.wrapping_add(1).max(1);
                 self.live_notes.push(LiveNote {
+                    id,
                     key,
                     velocity,
                     start: at,

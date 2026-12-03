@@ -5892,9 +5892,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui",
+ "image",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "serde",
+ "serde_json",
+ "smallvec",
  "surf-audio",
  "surf-core",
  "surf-midi",
